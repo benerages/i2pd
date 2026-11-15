@@ -1196,6 +1196,8 @@ namespace torrents
 						else
 							UpdatePeersPerPiece (torrent);
 					}
+					else
+						torrent->ReleaseInactivePieces (ts); // stopped or idle complete torrent
 					boost::asio::post (GetDiskIOService (), [torrent, ts]()
 					{
 						for (auto it: torrent->GetFiles ())
