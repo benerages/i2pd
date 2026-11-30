@@ -1164,6 +1164,13 @@ namespace torrents
 		return complete;
 	}
 
+	void Torrent::ReleaseInactivePieces (uint64_t ts)
+	{
+		for (auto& it: m_Pieces)
+			if (it.GetData () && (m_IsStopped || ts > it.GetLastActivityTimestamp () + PIECE_INACTIVITY_TIMEOUT))
+				it.Reset ();
+	}
+
 	void Torrent::SetComplete ()
 	{
 		m_IsComplete = true;

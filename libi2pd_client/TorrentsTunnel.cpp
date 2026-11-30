@@ -1183,6 +1183,8 @@ namespace torrents
 						else
 							UpdatePeersPerPiece (it.second);
 					}
+					else
+						it.second->ReleaseInactivePieces (ts); // pieces loaded for seeding might still hold data
 					boost::asio::post (GetDiskIOService (), [torrent = it.second, ts]()
 					{
 						for (auto it: torrent->GetFiles ())
