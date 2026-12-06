@@ -1,1480 +1,353 @@
-window.util = {
-    tr: {
-        all: {
-            get(ids = []) {
-                return ids.length 
-                    ? gl.torrents.filter(item => ids.includes(item.id))
-                    : gl.torrents;
-            },
-            get_ids()         { return this.get().map(item => item.id) },
-            count()           { return this.get().length },
-            idx(id)           { return this.get().findIndex(item => item.id === id) },
-            find_by_id(id)    { return this.get().find(item => item.id == id) },
-            find_by_hash(hex) { return this.get().find(item => item.hashString == hex) },
-            size_sum()        { return this.get().reduce((size_sum, { totalSize }) => size_sum + totalSize, 0)},
+(() => {
+    "use strict";
 
-            some_running() { return this.get().some(item => item.status > 0) },
-            some_stopped() { return this.get().some(item => item.status == 0) }
-        },
+    // Pure-JS SHA-256 fallback so password hashing works even over plain HTTP LAN / I2P origins
+    function sha256Fallback(str) {
+        const bytes = new TextEncoder().encode(str);
+        const K = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+        ];
+        const H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+        const bitLen = bytes.length * 8;
+        const padLen = ((bytes.length + 9 + 63) & ~63);
+        const buf = new Uint8Array(padLen);
+        buf.set(bytes);
+        buf[bytes.length] = 0x80;
+        const view = new DataView(buf.buffer);
+        view.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+        view.setUint32(padLen - 4, bitLen >>> 0, false);
 
-        sel: {
-            get(ids = []) { 
-                const objs = util.tr.all.get().filter(item => this.get_ids().includes(item.id));
-                return ids.length 
-                    ? objs.filter(item => ids.includes(item.id))
-                    : objs;
-            },
-            get_ids()         { return gl.selected },
-            count()           { return this.get_ids().length },
-            idx(id)           { return this.get().findIndex(item => item.id === id) },
-            find_by_id(id)    { return this.get().find(item => item.id == id) },
-            find_by_hash(hex) { return this.get().find(item => item.hashString == hex) },
-            size_sum()        { return this.get().reduce((size_sum, { totalSize }) => size_sum + totalSize, 0)},
-
-            some_running() { return this.get().some(item => item.status > 0) },
-            some_stopped() { return this.get().some(item => item.status == 0) }
-        },
-
-        _redup(arr) { return [...new Set(arr)] },
-
-        // clean non-exist ids
-        mrproper()  { gl.selected = this._redup( this.sel.get_ids().filter(n => this.all.get_ids().includes(n)) ) },
-
-        selected()      { return this.sel.count() > 0 },
-        id_selected(id) { return this.sel.get_ids().includes(id) },
-        all_selected()  { return this.sel.count() >= this.all.count() },
-
-        select_id(id)        { gl.selected = this._redup( [...this.sel.get_ids(), id] )},
-        select_ids(ids = []) { ids.forEach(id => this.select_id(id)) },
-        select_all()         { gl.selected = this.all.get_ids() },
-
-        deselect_id(id)        { gl.selected = this._redup( this.sel.get_ids().filter(n => n !== id) ) },
-        deselect_ids(ids = []) { ids.forEach(id => this.deselect_id(id)) },
-        deselect_all()         { gl.selected = [] },
-
-        toggle_id(id)        { this.id_selected(id) ? this.deselect_id(id) : this.select_id(id) },
-        toggle_ids(ids = []) { ids.forEach(id => this.toggle_id(id)) },
-        toggle_all()         { this.all_selected() ? this.deselect_all() : this.select_all() }
-    },
-
-    copy: {
-        text(text) {
-            const textarea = document.createElement("textarea");
-            textarea.value = text;
-            textarea.style.cssText = "position:fixed;opacity:0";
-            document.body.appendChild(textarea);
-            textarea.select();
-
-            try {
-                document.execCommand("copy");
-            } finally {
-                textarea.remove();
+        const W = new Uint32Array(64);
+        for (let off = 0; off < padLen; off += 64) {
+            for (let i = 0; i < 16; i++) W[i] = view.getUint32(off + i * 4, false);
+            for (let i = 16; i < 64; i++) {
+                const s0 = ((W[i - 15] >>> 7) | (W[i - 15] << 25)) ^ ((W[i - 15] >>> 18) | (W[i - 15] << 14)) ^ (W[i - 15] >>> 3);
+                const s1 = ((W[i - 2] >>> 17) | (W[i - 2] << 15)) ^ ((W[i - 2] >>> 19) | (W[i - 2] << 13)) ^ (W[i - 2] >>> 10);
+                W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
             }
-        },
-
-        magnets(torrents) {
-            this.text(torrents.map(item => item.magnetLink).join("\n"));
+            let [a, b, c, d, e, f, g, h] = H;
+            for (let i = 0; i < 64; i++) {
+                const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+                const ch = (e & f) ^ (~e & g);
+                const temp1 = (h + S1 + ch + K[i] + W[i]) >>> 0;
+                const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+                const maj = (a & b) ^ (a & c) ^ (b & c);
+                const temp2 = (S0 + maj) >>> 0;
+                h = g; g = f; f = e; e = (d + temp1) >>> 0;
+                d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+            }
+            H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+            H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
         }
-    },
-
-    fmt: {
-        bytes(bps) {
-            if (!Number.isFinite(bps) || bps <= 0)
-                return "0 B/s";
-
-            const units = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
-            const i = Math.min(
-                Math.floor(Math.log(bps) / Math.log(1024)),
-                units.length - 1
-            );
-
-            return `${(bps / 1024 ** i).toFixed(2)} ${units[i]}`;
-        },
-
-        eta(torrent) {
-            const speed = torrent.rateDownload || 0;
-            const remaining = (torrent.totalSize || 0) * (1 - (torrent.percentDone || 0));
-
-            if (speed <= 0) return "";
-
-            const seconds = remaining / speed;
-
-            switch (true) {
-                case seconds < 60:
-                    return `${Math.ceil(seconds)} sec`;
-
-                case seconds < 3600:
-                    return `${(seconds / 60).toFixed(1)} min`;
-
-                case seconds < 86400:
-                    return `${(seconds / 3600).toFixed(1)} h`;
-
-                default:
-                    return `${(seconds / 86400).toFixed(1)} days`;
-            }
-        },
-
-        size(bytes) {
-            if (!bytes) return "0 B";
-
-            const units = ["B", "KB", "MB", "GB", "TB"];
-            const i = Math.floor(Math.log(bytes) / Math.log(1024));
-
-            return `${(bytes / Math.pow(1024, i)).toFixed(1)} ${units[i]}`;
-        }
-    },
-
-    rpc: {
-        endpoint: "../rpc",
-
-        async request(method, args = {}) {
-            const res = await fetch(this.endpoint, {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json"
-                },
-                body: JSON.stringify({
-                    method,
-                    arguments: args
-                })
-            });
-
-            return res.json();
-        },
-
-        stats: {
-            dht_fields: [
-                "numNodes", "numBuckets", "numTorrents", "numHeardFrom", "numFailedPeers"
-            ],
-
-            async session()    { return util.rpc.request("session-stats") },
-            async dht()        { return util.rpc.request("dht-stats", { fields: this.dht_fields }) },
-            async dht_hashes() { return util.rpc.request("dht-stats", { fields: ["torrentHashes"] }) }
-        },
-
-        torrent: {
-            fields: [
-                "id", "name", "status",
-                "pieces", "pieceCount", "pieceSize", "piecesAvailable",
-                "rateDownload", "rateUpload",
-                "downloadedEver", "uploadedEver",
-                "totalSize", "haveValid", "percentDone",
-                "files", "peers", "trackers", "trackerStats",
-                "magnetLink", "hashString", "metadataPercentComplete"
-            ],
-
-            async get()                { return util.rpc.request("torrent-get", { fields: this.fields }) },
-            async stop(ids = [])       { return util.rpc.request("torrent-stop", { ids }) },
-            async start(ids = [])      { return util.rpc.request("torrent-start", { ids }) },
-            async reannounce(ids = []) { return util.rpc.request("torrent-reannounce", { ids }) },
-            async addUrl(url)          { return util.rpc.request("torrent-add", { filename: url }) },
-            async addFile(b64)         { return util.rpc.request("torrent-add", { metainfo: b64 }) },
-
-            async remove(ids = [], withFiles = false) {
-                if (!ids.length) // we don't want to remove all torrents
-                    return;
-
-                return util.rpc.request("torrent-remove", {
-                    ids: ids.length === 1 ? ids[0] : ids,
-                    "delete-local-data": withFiles
-                });
-            }
-        }
-    },
-
-    bitfield: {
-        bytes(b64) {
-            if (!b64) 
-                return;
-
-            const decoded = window.atob(b64);
-            const bytes = new Uint8Array(decoded.length);
-            for (let i = 0; i < decoded.length; i++)
-                bytes[i] = decoded.charCodeAt(i);
-            return bytes
-        },
-
-        pieces(pieceCount = 0, bytesHave, bytesAvailable) {
-            if (!pieceCount || !bytesHave) 
-                return [];
-
-            const pieces = [];
-            for (let i = 0; i < pieceCount; i++) {
-                const mask = 0x80 >> (i & 7);
-                const byte = i >> 3;
-
-                pieces[i] = bytesHave?.[byte] & mask
-                    ? true // downloaded
-                    : bytesAvailable == null || bytesAvailable[byte] & mask
-                        ? false // not downloaded, but available
-                        : null; // not available (stalled)
-            }
-            return pieces;
-        },
-
-        stats(pieces) {
-            return pieces.reduce((stats, piece) => {
-                switch (piece) {
-                    case true:  stats[0]++; break; // downloaded
-                    case false: stats[1]++; break; // not downloaded, but available
-                    case null:  stats[2]++; break; // not available (stalled)
-                }
-                return stats;
-            }, [0, 0, 0]);
-        },
-
-        // [true,true,true,false,false,null] => [[3, true], [2, false], [1, null]]
-        compress(pieces) {
-            const compressed = [];
-            for (const n of pieces) {
-                compressed.length && compressed[compressed.length - 1][1] == n
-                    ? compressed[compressed.length - 1][0]++
-                    : compressed.push([1, n]);
-            }
-            return compressed
-        },
-
-        line(pieces, width) {
-            const height = 40;
-            const colors = ["#3a72ff", "#06d6a0"];
-            
-            const compressed = this.compress(pieces);
-
-            const canvas = document.createElement("canvas");
-            const ctx = canvas.getContext("2d");
-            const dpr = window.devicePixelRatio || 1;
-
-            canvas.width = Math.round(width * dpr);
-            canvas.height = Math.round(height * dpr);
-
-            canvas.style.width = "100%";
-            canvas.style.height = `${height}px`;
-            canvas.style.display = "block";
-
-            ctx.scale(dpr, dpr);
-
-            let x = 0;
-            for (const [amount, status] of compressed) {
-                const rectWidth = width * amount / pieces.length;
-
-                ctx.fillStyle = status === null
-                    ? "#555555"
-                    : colors[Number(status)];
-
-                ctx.fillRect(x, 0, rectWidth, height);
-                x += rectWidth;
-            };
-
-            return canvas;
-        },
-
-
-        grid(pieces, fs_width) {
-            const compressed = this.compress(pieces);
-
-            const canvas = document.createElement("canvas");
-            const ctx = canvas.getContext("2d");
-            const dpr = window.devicePixelRatio || 1;
-            
-            const cols = pieces.length > 1000
-                ? 200
-                : pieces.length > 500
-                    ? 100
-                    : 50;
-
-            const rows = Math.ceil(pieces.length / cols);
-            const cellSize = fs_width / cols;
-
-            const width = fs_width;
-            const height = rows * cellSize;
-
-            const colors = ["#3a72ff", "#06d6a0"];
-            
-            canvas.width = Math.round(width * dpr);
-            canvas.height = Math.round(height * dpr);
-
-            canvas.style.width = "100%";
-            canvas.style.height = "auto";
-            canvas.style.display = "block";
-
-            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-            // draw consecutive cells of the same color as one rectangle
-            let position = 0;
-
-            for (const [amount, status] of compressed) {
-                let remaining = amount;
-
-                ctx.fillStyle = status === null
-                    ? "#555555"
-                    : colors[Number(status)];
-
-                while (remaining > 0) {
-                    const col = position % cols;
-                    const row = Math.floor(position / cols);
-
-                    const length = Math.min(remaining, cols - col);
-
-                    const x1 = Math.round(col * cellSize * dpr) / dpr;
-                    const y1 = Math.round(row * cellSize * dpr) / dpr;
-                    const x2 = Math.round((col + length) * cellSize * dpr) / dpr;
-                    const y2 = Math.round((row + 1) * cellSize * dpr) / dpr;
-
-                    ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
-
-                    position += length;
-                    remaining -= length;
-                }
-            }
-
-            // borders
-            ctx.fillStyle = "#000000";
-
-            const border = 1 / dpr;
-
-            const fullRows = Math.floor(pieces.length / cols);
-            const actualRows = Math.ceil(pieces.length / cols);
-            const remainder = pieces.length % cols;
-
-            const bottomWidth = (remainder || cols) * cellSize;
-            const bottomY = actualRows * cellSize;
-            const rightX = Math.min(pieces.length, cols) * cellSize;
-
-            // vertical borders
-            for (let col = 1; col < cols; col++) {
-                const x = Math.round(col * cellSize * dpr) / dpr;
-                const h = (fullRows + (col <= remainder && remainder > 0 ? 1 : 0)) * cellSize;
-                ctx.fillRect(x - border / 2, 0, border, h);
-            }
-
-            // horizontal borders
-            for (let row = 1; row < actualRows; row++) {
-                const y = Math.round(row * cellSize * dpr) / dpr;
-                ctx.fillRect(0, y - border / 2, width, border);
-            }
-
-            // bottom
-            ctx.fillRect(0, bottomY - border / 2, bottomWidth, border);
-
-            // top
-            ctx.fillRect(0, 0, rightX, border);
-
-            // left
-            ctx.fillRect(0, 0, border, rows * cellSize);
-
-            // right
-            ctx.fillRect(rightX - border, 0, border, fullRows * cellSize);
-
-            return canvas;
-        },
-
-        torrent(torrent) {
-            if (!torrent?.pieceCount) 
-                return document.createElement("div"); 
-
-            const bytesHave = this.bytes(torrent.pieces);
-            if (!bytesHave)
-                return document.createElement("div");
-
-            const bytesAvailable = this.bytes(torrent.piecesAvailable);
-
-            const pieces = this.pieces(torrent.pieceCount, bytesHave, bytesAvailable);
-            if (!pieces)
-                return document.createElement("div");
-            
-            const cvs = gl.bitfield_grid
-                ? this.grid(pieces, el.details.clientWidth)
-                : this.line(pieces, el.details.clientWidth)
-                
-            cvs.style.cursor = "pointer";
-            cvs.addEventListener("click", () => {
-                gl.bitfield_grid = !gl.bitfield_grid;
-                refreshTable({ fetchTorrents: false });
-            });
-
-            const lable = document.createElement("legend");
-            lable.textContent = 
-                `Pieces: ${torrent.pieceCount} x ${util.fmt.size(torrent.pieceSize)}`;
-            
-            const stats = this.stats(pieces);
-            if (stats[1] || stats[2]) {
-                const unavailable = stats[2] ? `, not available: ${stats[2]}` : "";
-                lable.textContent += ` (have: ${stats[0]}, remaining: ${stats[1] + stats[2]}${unavailable})`;
-            }
-
-            const fs = document.createElement("fieldset");
-            fs.append(lable, cvs);
-            return fs
-        }
-    },
-
-    dialog: {
-        async addMagnet() {
-            const input = prompt("enter the magnet link:", "");
-
-            if (!input) 
-                return;
-
-            const magnets = input.split(" ");
-
-            const results = await Promise.all(
-                magnets.map(magnet => util.rpc.torrent.addUrl(magnet))
-            );
-
-            if (magnets.length === 1 && results[0].result !== "success")
-                alert(results[0].result);
-
-            await refreshTable({ fetchTorrents: true });
-        },
-
-        async torrentRemove(ids = [], withFiles = false) {
-            if (!ids.length) return;
-
-            let warn = `remove the following torrents${withFiles ? ' WITH FILES' : ""}?\n\n`
-
-            const all = util.tr.all.get(ids)
-            all.forEach(obj => {
-                warn += `#${obj.id} | ${obj.name}\n`
-            });
-
-            const confirmed = confirm(warn);
-            if (!confirmed)
-                return;
-
-            const is_selected = util.tr.id_selected(gl.selector);
-            if (is_selected)
-                util.tr.deselect_all();
-
-            await util.rpc.torrent.remove(ids, withFiles);
-            await refreshTable({
-                fetchTorrents: true,
-                closeDetails:
-                    gl.selector === ids[0] || is_selected
-            });
-        },
-
-        async showDhtHashes() {
-            const r = await util.rpc.stats.dht_hashes();
-            if (!r?.arguments?.torrentHashes)
-                return;
-
-            const hashes = r.arguments.torrentHashes
-            if (!hashes.length)
-                return;
-
-            let known = [], unknown = [];
-            hashes.forEach(hash => {
-                const q = util.tr.all.find_by_hash(hash);
-                q ? known.push(`#${q.id}:\t${hash}`) : unknown.push(hash);
-            });
-
-            let result = '';
-            if (known.length)
-                result += `Known hashes:\n${known.join("\n")}`;
-            if (unknown.length) {
-                if (known.length) 
-                    result += '\n\n'
-
-                result += `Unknown hashes:\n${unknown.join("\n")}`;
-            }
-
-            if (result)
-                alert(result);
-        }
-    },
-
-    list: {
-        session(args) {
-            const list = document.createElement("div");
-
-            const fields = {
-                downloadedBytes: "Downloaded",
-                uploadedBytes: "Uploaded"
-            };
-
-            Object.keys(args).forEach(key => {
-                if (!(key in fields)) return;
-
-                const cell = document.createElement("li");
-                cell.textContent = `${fields[key]}: ${util.fmt.size(args[key])}`;
-                list.appendChild(cell);
-            });
-
-            return list
-        },
-
-        dht(args) {
-            const list = document.createElement("div");
-
-            const fields = {
-                supported: "Enabled",
-                numNodes: "Nodes",
-                numBuckets: "Buckets",
-                numTorrents: "Torrents",
-                numHeardFrom: "Heard from",
-                numFailedPeers: "Failed peers"
-            };
-
-            Object.keys(args).forEach(key => {
-                if (!(key in fields)) return;
-
-                const cell = document.createElement("li");
-                const text = `${fields[key]}: ${args[key]}`;
-
-                if (key === "numTorrents" && args[key] > 0) {
-                    const span = document.createElement("span");
-                    span.textContent = text;
-                    span.style.cssText = "cursor:pointer; text-decoration:underline";
-                    span.onclick = util.dialog.showDhtHashes;
-                    cell.appendChild(span);
-                } else {
-                    cell.textContent = text;
-                }
-
-                list.appendChild(cell);
-            });
-
-            return list
-        },
-
-        torrent(torrent) {
-            if (!torrent) 
-                return document.createElement("div"); 
-
-            const keys = ["errorString", "status", "hashString", "magnetLink", "totalSize", "downloadedEver", "uploadedEver", "ratio"];
-            const list = document.createElement("ul");
-
-            const is_magnet = torrent.metadataPercentComplete < 1
-
-            keys.forEach(key => {
-                const cell = document.createElement("li");
-                const value = torrent[key];
-
-                switch (key) {
-                    case "ratio":
-                        const ratio = torrent.downloadedEver > 0
-                            ? torrent.uploadedEver / torrent.downloadedEver
-                            : 0;
-
-                        if (ratio)
-                            cell.textContent = `Ratio: ${ratio.toFixed(2)}`;
-                        break;
-
-                    case "totalSize":
-                        if (!value)
-                            break;
-                            
-                        cell.textContent =
-                            `Total size: ${util.fmt.size(torrent.totalSize)}`;
-
-                        if (torrent.haveValid === 0 || torrent.haveValid === torrent.totalSize)
-                            break;
-
-                        cell.textContent += 
-                            ` (have: ${util.fmt.size(torrent.haveValid)}, remaining: ${util.fmt.size(torrent.totalSize - torrent.haveValid)})`
-                        break;
-
-                    case "downloadedEver":
-                        if (value)
-                            cell.textContent = `Downloaded: ${util.fmt.size(value)}`;
-                        break;
-
-                    case "uploadedEver":
-                        if (value)
-                            cell.textContent = `Uploaded: ${util.fmt.size(value)}`;
-                        break;
-
-                    case "hashString":
-                        if (value)
-                            cell.textContent = `Hash: ${value}`;
-                        break;
-
-                    case "magnetLink":
-                        cell.textContent = `Magnet: `;
-
-                        const link = document.createElement('a');
-                        link.href = value;
-                        link.textContent = value.length > 60 
-                            ? value.slice(0, 60) + '...' 
-                            : value;
-
-                        link.addEventListener("click", event => {
-                            event.preventDefault();
-                            util.copy.magnets([torrent])
-                        });
-                        cell.appendChild(link);
-
-                        break;
-
-                    case "status":
-                        const enumStatus = [
-                            "Stopped",
-                            "QueuedToVerifyLocalData",
-                            "VerifyingLocalData",
-                            "QueuedToDownload",
-                            "Downloading",
-                            "QueuedToSeed",
-                            "Seeding"
-                        ];
-
-                        cell.textContent = `Status: ${enumStatus[value] || value}`;
-                        if (value === 4 && is_magnet)
-                            cell.textContent = 'Status: Retrieving metadata'
-                        break;
-
-                    case "errorString":
-                        if (value) {
-                            cell.textContent = `Error: ${value || "None"}`;
-                            cell.style.fontWeight = "bold";
-                            cell.style.color = "#ff3333";
-                        }
-                        break;
-                }
-
-                if (cell.textContent)
-                    list.appendChild(cell);
-            });
-
-            return list
-        }
-    },
-
-    table: {
-        eta_sec(torrent) {
-            const speed = torrent.rateDownload || 0;
-            const remaining = (torrent.totalSize || 0) * (1 - (torrent.percentDone || 0));
-            return speed <= 0 
-                ? 0 
-                : remaining / speed
-        },
-
-        file_progress(file) {
-            return file.length > 0 
-                ? Math.min(
-                    1,
-                    Math.max(
-                        0, 
-                        file.bytesCompleted / file.length
-                    )
-                ) : 0;
-        },
-
-        torrents(torrents, sorting) {
-            if (!torrents.length) 
-                return document.createElement("div")
-
-            const table_cols = ["_select_", "id", "name", "progress", "S / L", "speedDw", "speedUp", "size", "have", "eta"];
-            const locale_row = 
-                sorting.row === 2; // "name"
-
-            if (sorting.enabled) {
-                const dir = locale_row ^ sorting.reverse ? 1 : -1;
-
-                torrents.sort((a, b) => {
-                    switch (sorting.row) {
-                        case 1: // id
-                            return (a.id - b.id) * dir;
-
-                        case 2: // name
-                            return a.name.localeCompare(b.name) * dir;
-
-                        case 3: // progress
-                            return (a.percentDone - b.percentDone) * dir;
-
-                        case 4: // S / L
-                            return (a.peers.length - b.peers.length) * dir;
-
-                        case 5: // speedDw
-                            return (a.rateDownload - b.rateDownload) * dir;
-
-                        case 6: // speedUp
-                            return (a.rateUpload - b.rateUpload) * dir;
-
-                        case 7: // size
-                            return (a.totalSize - b.totalSize) * dir;
-
-                        case 8: // have
-                            // skip empty rows
-                            const a_hv = a.haveValid == a.totalSize ? 0 : a.haveValid;
-                            const b_hv = b.haveValid == b.totalSize ? 0 : b.haveValid;
-                        
-                            return (a_hv - b_hv) * dir;
-
-                        case 9: // eta
-                            return (this.eta_sec(a) - this.eta_sec(b)) * dir;
-
-                        default:
-                            return 0;
-                    }
-                });
-            }
-
-            let allDw = allUp = allSize = 0;
-
-            const table = document.createElement("table");
-            table.className = "compact-table";
-
-            table_cols.forEach((item, index) => {
-                const th = document.createElement("th");
-                th.style.whiteSpace = 'nowrap'
-
-                if (item === "_select_")
-                {
-                    if (!util.tr.selected())
-                        return;
-
-                    const checkbox = document.createElement("input");
-                    checkbox.type = "checkbox";
-                    th.style.textAlign = "center";
-                    
-                    if (util.tr.all_selected())
-                        checkbox.checked = true;
-
-                    checkbox.addEventListener("change", () => {
-                        util.tr.toggle_all();
-                        refreshTable({ fetchTorrents: false });
-                    });
-
-                    th.append(checkbox);
-                    table.appendChild(th);
-
-                    return;
-                }
-
-                th.textContent = item;
-                th.style.cursor = "pointer";
-                th.addEventListener("mouseenter", () => { th.style.textDecoration = "underline" });
-                th.addEventListener("mouseleave", () => { th.style.textDecoration = "none" });
-                th.addEventListener("mousedown", event => { event.preventDefault() });
-                th.addEventListener("click", event => {
-                    event.preventDefault();
-                    let fetchTorrents = false;
-
-                    if (sorting.enabled && index === sorting.row) {
-                        if (!sorting.reverse)
-                            sorting.reverse = true;
-                        else {
-                            sorting.enabled = false;
-                            sorting.reverse = false;
-                            fetchTorrents = true; // fetch original order
-                        }
-                    } else {
-                        sorting.enabled = true;
-                        sorting.reverse = false;
-                        sorting.row = index;
-                    }
-
-                    refreshTable({ fetchTorrents: fetchTorrents });
-                });
-
-                if (sorting.enabled && index === sorting.row)
-                    th.textContent += locale_row ^ sorting.reverse ? '↑' : '↓'
-
-                table.appendChild(th);
-            });
-
-            torrents.forEach((torrent, index) => {
-                const tr = document.createElement("tr");
-                const is_magnet = torrent.metadataPercentComplete < 1
-                
-                table_cols.forEach(key => {
-                    if (key === "_select_" && !util.tr.selected())
-                        return;
-
-                    const cell = document.createElement("td");
-
-                    switch (key) {
-                        case "_select_":
-                            const checkbox = document.createElement("input");
-                            checkbox.type = "checkbox";
-
-                            if (util.tr.id_selected(torrent.id))
-                                checkbox.checked = true;
-
-                            checkbox.addEventListener("change", () => {
-                                util.tr.toggle_id(torrent.id);
-                                refreshTable({ fetchTorrents: false });
-                            });
-                            
-                            cell.style.textAlign = "center";
-                            cell.append(checkbox);
-                            break;
-
-                        case "id":
-                            cell.textContent = torrent.id || "?";
-                            break;
-
-                        case "name":
-                            cell.textContent = torrent.name || "__none__";
-                            if (torrent.errorString) {
-                                cell.style.fontWeight = "bold";
-                                cell.style.color = "#ff3333";
-                            }
-                            break;
-
-                        case "progress": {
-                            cell.className = "progress-cell";
-
-                            const progress = is_magnet ? torrent.metadataPercentComplete : torrent.percentDone;
-                            const percent = Math.max(
-                                0, 
-                                Math.min(
-                                    100,
-                                    (progress * 100).toFixed(1)
-                                )
-                            )
-
-                            let pr_color = "#E5E7EB"
-                            let pr_lable = is_magnet ? '🧲' : `${percent}%`;
-                            switch (torrent.status) {
-                                case 4:
-                                    // downloading
-                                    pr_color = "#44abff";
-                                    if (!torrent.rateDownload && !is_magnet) {
-                                        // stalled or idle
-                                        pr_color = "#0072cf";
-                                        pr_lable += torrent.peers.length 
-                                            ? ', stalled'
-                                            : ', idle'
-                                    }
-                                    break;
-                                case 6:
-                                    // seeding
-                                    pr_color = "#00FF5A";
-                                    break;
-                                case 0:
-                                    // paused + done
-                                    pr_color = "#009133";
-                                    if (torrent.percentDone < 1) {
-                                        // paused
-                                        pr_color = "#ffd000";
-                                        pr_lable += ', paused'
-                                    }
-                                    break;
-                            }
-
-                            const progressBar = document.createElement("div");
-                            progressBar.className = "progress-bar";
-
-                            const progressFill = document.createElement("div");
-                            progressFill.className = "progress-fill";
-                            progressFill.style.width = `${percent}%`;
-                            progressFill.style.backgroundColor = pr_color;
-                            progressBar.appendChild(progressFill);
-
-                            const progressText = document.createElement("div");
-                            progressText.className = "progress-text";
-                            progressText.textContent = pr_lable
-
-                            cell.append(progressBar, progressText);
-                            break;
-                        }
-
-                        case "S / L":
-                            let seeders = leechers = 0;
-
-                            torrent.peers.forEach(peer => {
-                                if (peer.progress !== 0)
-                                    peer.progress === 1 ? seeders++ : leechers++
-                            });
-
-                            if (torrent.status === 6) // seeding
-                                cell.textContent = leechers || "" 
-                            else if (seeders || leechers) // leeching
-                                cell.textContent = `${seeders} / ${leechers}`;
-
-                            break;
-
-                        case "speedDw":
-                            cell.textContent = torrent.rateDownload 
-                                ? util.fmt.bytes(torrent.rateDownload) 
-                                : "";
-
-                            allDw += torrent.rateDownload;
-                            break;
-
-                        case "speedUp":
-                            cell.textContent = torrent.rateUpload 
-                                ? util.fmt.bytes(torrent.rateUpload)
-                                : "";
-
-                            allUp += torrent.rateUpload;
-                            break;
-
-                        case "size":
-                            cell.textContent = torrent.totalSize
-                                ? util.fmt.size(torrent.totalSize) 
-                                : "";
-
-                            allSize += torrent.totalSize
-                            break;
-
-                        case "have":
-                            cell.textContent = (torrent.haveValid === 0 || torrent.haveValid === torrent.totalSize) 
-                                ? "" 
-                                : util.fmt.size(torrent.haveValid);
-
-                            break;
-
-                        case "eta":
-                            cell.textContent = util.fmt.eta(torrent);
-                            break;
-                    }
-
-                    if (key !== "name")
-                        cell.style.whiteSpace = 'nowrap'
-
-                    tr.appendChild(cell);
-                });
-
-                // zebra
-                if (index % 2)
-                    tr.style.backgroundColor = "#ebebeb";
-
-                const is_selector = gl.selector === torrent.id;
-                const is_selected = util.tr.id_selected(torrent.id);
-
-                if (is_selector)
-                    tr.style.backgroundColor = "#ff9900ce";
-
-                if (is_selected) {
-                    tr.style.backgroundColor = "#0000a1";
-                    tr.style.color = "#fff";
-                }
-
-                if (is_selector && is_selected)
-                    tr.style.backgroundColor = "#8050d0";
-
-                tr.dataset.id = torrent.id
-                tr.classList.add("highlight-row");
-
-                table.appendChild(tr);
-            });
-
-            // bottom row
-            const tr = document.createElement("tr");
-            table_cols.forEach(key => {
-                if (key === "_select_" && !util.tr.selected())
-                    return;
-
-                const cell = document.createElement("td");
-
-                switch (key) {
-                    case "speedDw":
-                        cell.textContent = allDw 
-                            ? util.fmt.bytes(allDw) 
-                            : "";
-
-                        break;
-
-                    case "speedUp":
-                        cell.textContent = allUp 
-                            ? util.fmt.bytes(allUp) 
-                            : "";
-
-                        break;
-
-                    case "size":
-                        cell.textContent = allSize 
-                            ? util.fmt.size(allSize) 
-                            : "";
-
-                        break;
-                }
-                
-                cell.style.fontWeight = "bold";
-                cell.style.whiteSpace = 'nowrap'
-                tr.appendChild(cell);
-            });
-            table.appendChild(tr);
-
-            document.title = `↓${util.fmt.bytes(allDw)} ↑${util.fmt.bytes(allUp)}`;
-            
-            const lable = document.createElement("legend");
-            
-            if (util.tr.selected()) {
-                lable.textContent = `Selected: ${util.tr.sel.count()} / ${util.tr.all.count()}`
-                const size_sum = util.tr.sel.size_sum();
-                if (size_sum)
-                    lable.textContent += ` (${util.fmt.size(size_sum)})`
-            } else
-                lable.textContent = `Torrents: ${util.tr.all.count()}`
-
-            const fs = document.createElement("fieldset");
-            fs.append(lable, table);
-            return fs
-        },
-
-        files(files_, sorting) {
-            if (!files_?.length) 
-                return document.createElement("div"); 
-
-            let files = files_.slice() // keep original order
-
-            // files fields
-            const table_cols = ["name", "progress", "size", "have", "left"];
-            const locale_row = 
-                sorting.row === 0; // "name"
-
-            if (sorting.enabled) {
-                const dir = locale_row ^ sorting.reverse ? 1 : -1;
-
-                files.sort((a, b) => {
-                    switch (sorting.row) {
-                        case 0: // name
-                            return a.name.localeCompare(b.name) * dir;
-
-                        case 1: // progress
-                            return (this.file_progress(a) - this.file_progress(b)) * dir;
-
-                        case 2: // size
-                            return (a.length - b.length) * dir;
-
-                        case 3: // have
-                            return (a.length - b.length) * dir;
-
-                        case 4: // left
-                            const a_bc = a.length - a.bytesCompleted;
-                            const b_bc = b.length - b.bytesCompleted;
-
-                            return (a_bc - b_bc) * dir;
-
-                        default:
-                            return 0;
-                    }
-                });
-            }
-
-            // files table
-            const table = document.createElement("table");
-            table.className = "compact-table";
-
-            // files table header
-            table_cols.forEach((item, index) => {
-                const th = document.createElement("th");
-                th.style.whiteSpace = 'nowrap'
-
-                th.textContent = item;
-                th.style.cursor = "pointer";
-                th.addEventListener("mouseenter", () => { th.style.textDecoration = "underline" });
-                th.addEventListener("mouseleave", () => { th.style.textDecoration = "none" });
-                th.addEventListener("mousedown", event => { event.preventDefault() });
-                th.addEventListener("click", event => {
-                    event.preventDefault();
-
-                    if (sorting.enabled && index === sorting.row) {
-                        if (!sorting.reverse)
-                            sorting.reverse = true;
-                        else {
-                            sorting.enabled = false;
-                            sorting.reverse = false;
-                        }
-                    } else {
-                        sorting.enabled = true;
-                        sorting.reverse = false;
-                        sorting.row = index;
-                    }
-
-                    refreshTable({ fetchTorrents: false });
-                });
-
-                if (sorting.enabled && index === sorting.row)
-                    th.textContent += locale_row ^ sorting.reverse ? '↑' : '↓'
-
-                table.appendChild(th);
-            });
-
-            // files table data
-            files.forEach((file, index) => {
-                const tr = document.createElement("tr");
-
-                table_cols.forEach(key => {
-                    const cell = document.createElement("td");
-                    const value = file[key];
-
-                    switch (key) {
-                        case "name":
-                            cell.textContent = value || "__none__";
-                            break;
-                        case "progress":
-                            cell.className = "progress-cell";
-
-                            const progress = this.file_progress(file)
-
-                            const percent = +(progress * 100).toFixed(1);
-
-                            const progressFill = document.createElement("div");
-                            progressFill.className = "progress-fill";
-                            progressFill.style.width = `${percent}%`;
-                            progressFill.style.backgroundColor = progress === 1 ? "#00FF5A" : "#4DAFFF";
-
-                            const progressBar = document.createElement("div");
-                            progressBar.className = "progress-bar";
-                            progressBar.appendChild(progressFill);
-
-                            const progressText = document.createElement("div");
-                            progressText.className = "progress-text";
-                            progressText.textContent = `${percent}%`;
-
-                            cell.append(progressBar, progressText);
-                            break;
-
-                        case "size":
-                            cell.textContent = util.fmt.size(file.length);
-                            break;
-
-                        case "have":
-                            cell.textContent = file.bytesCompleted 
-                                ? util.fmt.size(file.bytesCompleted) 
-                                : "";
-                            break;
-
-                        case "left":
-                            cell.textContent = (file.length - file.bytesCompleted) 
-                                ? util.fmt.size(file.length - file.bytesCompleted) 
-                                : "";
-                            break;
-                    }
-
-                    if (key !== "name")
-                        cell.style.whiteSpace = 'nowrap'
-
-                    tr.appendChild(cell);
-                });
-
-                // zebra
-                if (index % 2)
-                    tr.style.backgroundColor = "#ebebeb";
-
-                table.appendChild(tr);
-            });
-
-            const lable = document.createElement("legend");
-            lable.textContent = `Files: ${files.length}`
-
-            const fs = document.createElement("fieldset");
-            fs.append(table, lable);
-            return fs
-        },
-
-        trackers(trackerStats_, sorting) {
-            if (!trackerStats_?.length) 
-                return document.createElement("div"); 
-
-            let trackerStats = trackerStats_.slice() // keep original order
-
-            // trackers fields
-            const table_cols = [
-                "id", "announce", 
-                "peers", "seeders", "leechers", 
-                "lastAnnounceResult", "lastAnnounceTime", "nextAnnounceTime"
-            ];
-            const locale_row = 
-                sorting.row === 1 || sorting.row === 5; // "announce", "lastAnnounceResult"
-
-            if (sorting.enabled) {
-                const dir = locale_row ^ sorting.reverse ? 1 : -1;
-
-                trackerStats.sort((a, b) => {
-                    switch (sorting.row) {
-                        case 0: // id
-                            return (a.id - b.id) * dir;
-
-                        case 1: // announce
-                            return a.announce.localeCompare(b.announce) * dir;
-
-                        case 2: // peers
-                            return (a.lastAnnouncePeerCount - b.lastAnnouncePeerCount) * dir;
-
-                        case 3: // seeders
-                            return (a.seederCount - b.seederCount) * dir;
-
-                        case 4: // leechers
-                            return (a.leecherCount - b.leecherCount) * dir;
-
-                        case 5: // lastAnnounceResult
-                            return a.lastAnnounceResult.localeCompare(b.lastAnnounceResult) * dir;
-
-                        case 6: // lastAnnounceTime
-                            return (a.lastAnnounceTime - b.lastAnnounceTime) * dir;
-
-                        case 7: // nextAnnounceTime
-                            return (a.nextAnnounceTime - b.nextAnnounceTime) * dir;
-
-                        default:
-                            return 0;
-                    }
-                });
-            }
-
-            // trackers table
-            const table = document.createElement("table");
-            table.className = "compact-table";
-
-            // trackers table header
-            table_cols.forEach((item, index) => {
-                const th = document.createElement("th");
-                th.style.whiteSpace = 'nowrap'
-
-                th.textContent = item;
-                th.style.cursor = "pointer";
-                th.addEventListener("mouseenter", () => { th.style.textDecoration = "underline" });
-                th.addEventListener("mouseleave", () => { th.style.textDecoration = "none" });
-                th.addEventListener("mousedown", event => { event.preventDefault() });
-                th.addEventListener("click", event => {
-                    event.preventDefault();
-
-                    if (sorting.enabled && index === sorting.row) {
-                        if (!sorting.reverse)
-                            sorting.reverse = true;
-                        else {
-                            sorting.enabled = false;
-                            sorting.reverse = false;
-                        }
-                    } else {
-                        sorting.enabled = true;
-                        sorting.reverse = false;
-                        sorting.row = index;
-                    }
-
-                    refreshTable({ fetchTorrents: false });
-                });
-
-                if (sorting.enabled && index === sorting.row)
-                    th.textContent += locale_row ^ sorting.reverse ? '↑' : '↓'
-
-                table.appendChild(th);
-            });
-
-            trackerStats.forEach((tracker, index) => {
-                const tr = document.createElement("tr");
-
-                table_cols.forEach(key => {
-                    const cell = document.createElement("td");
-                    const value = tracker[key];
-
-                    switch (key) {
-                        case "announce":
-                        case "lastAnnounceResult":
-                            cell.textContent = value || "";
-                            break;
-                        case "id":
-                            cell.textContent = value;
-                            break;
-                        case "seeders":
-                            cell.textContent = tracker.seederCount || 0;
-                            break;
-                        case "leechers":
-                            cell.textContent = tracker.leecherCount || 0;
-                            break;
-                        case "peers":
-                            cell.textContent = tracker.lastAnnouncePeerCount || 0;
-                            break;
-                        case "lastAnnounceTime":
-                        case "nextAnnounceTime":
-                            cell.textContent = new Date(value * 1000).toLocaleTimeString();
-                            break;
-                    }
-
-                    if (key !== "announce")
-                        cell.style.whiteSpace = 'nowrap'
-
-                    tr.appendChild(cell);
-                });
-
-                // zebra
-                if (index % 2)
-                    tr.style.backgroundColor = "#ebebeb";
-                
-                table.appendChild(tr);
-            });
-
-            const lable = document.createElement("legend");
-            lable.textContent = `Trackers: ${trackerStats.length}`
-
-            const fs = document.createElement("fieldset");
-            fs.append(lable, table);
-            return fs
-        },
-
-        peer_from(flagStr) {
-            switch (true) {
-                case flagStr.includes("I"):
-                    return "Incoming";
-                case flagStr.includes("X"):
-                    return "PEX";
-                case flagStr.includes("H"):
-                    return "DHT";
-                default:
-                    return "Tracker";
-            }
-        },
-        
-        peers(peers_, sorting) {
-            if (!peers_?.length) 
-                return document.createElement("div"); 
-
-            let peers = peers_.slice() // keep original order
-
-            // peer fields
-            const table_cols = [
-                "address", "client", "flags", "from", "progress", "speedDw", "speedUp"
-            ];
-            const locale_row = 
-                sorting.row === 0 || sorting.row === 1 || sorting.row === 3; // "address", "client", "from"
-
-            if (sorting.enabled) {
-                const dir = locale_row ^ sorting.reverse ? 1 : -1;
-
-                peers.sort((a, b) => {
-                    switch (sorting.row) {
-                        case 0: // address
-                            return a.address.localeCompare(b.address) * dir;
-
-                        case 1: // client
-                            return a.clientName.localeCompare(b.clientName) * dir;
-
-                        case 2: // flags
-                            return (a.flagStr.length - b.flagStr.length) * dir;
-
-                        case 3: // from
-                            return this.peer_from(a.flagStr).localeCompare(this.peer_from(b.flagStr)) * dir;
-
-                        case 4: // progress
-                            return (a.progress - b.progress) * dir;
-
-                        case 5: // speedDw
-                            return (a.rateToClient - b.rateToClient) * dir;
-
-                        case 6: // speedUp
-                            return (a.rateToPeer - b.rateToPeer) * dir;
-
-                        default:
-                            return 0;
-                    }
-                });
-            }
-
-            // peer table
-            const table = document.createElement("table");
-            table.className = "compact-table";
-
-            // peer table header
-            table_cols.forEach((item, index) => {
-                const th = document.createElement("th");
-                th.style.whiteSpace = 'nowrap'
-
-                th.textContent = item;
-                th.style.cursor = "pointer";
-                th.addEventListener("mouseenter", () => { th.style.textDecoration = "underline" });
-                th.addEventListener("mouseleave", () => { th.style.textDecoration = "none" });
-                th.addEventListener("mousedown", event => { event.preventDefault() });
-                th.addEventListener("click", event => {
-                    event.preventDefault();
-
-                    if (sorting.enabled && index === sorting.row) {
-                        if (!sorting.reverse)
-                            sorting.reverse = true;
-                        else {
-                            sorting.enabled = false;
-                            sorting.reverse = false;
-                        }
-                    } else {
-                        sorting.enabled = true;
-                        sorting.reverse = false;
-                        sorting.row = index;
-                    }
-
-                    refreshTable({ fetchTorrents: false });
-                });
-
-                if (sorting.enabled && index === sorting.row)
-                    th.textContent += locale_row ^ sorting.reverse ? '↑' : '↓'
-
-                table.appendChild(th);
-            });
-
-            // peer table data
-            peers.forEach((peer, index) => {
-                const tr = document.createElement("tr");
-
-                table_cols.forEach(key => {
-                    const cell = document.createElement("td");
-                    const value = peer[key];
-
-                    switch (key) {
-                        case "address":
-                            cell.textContent = value;
-                            break;
-
-                        case "client":
-                            cell.textContent = peer.clientName || "";
-                            break;
-
-                        case "flags":
-                            cell.textContent = peer.flagStr || "";
-                            break;
-
-                        case "from":
-                            cell.textContent = this.peer_from(peer.flagStr);
-                            break;
-
-                        case "progress":
-                            cell.className = "progress-cell";
-
-                            const percent = Math.max(
-                                0, 
-                                Math.min(
-                                    100, 
-                                    (peer.progress * 100).toFixed(1)
-                                )
-                            )
-
-                            const progressBar = document.createElement("div");
-                            progressBar.className = "progress-bar";
-
-                            const progressFill = document.createElement("div");
-                            progressFill.className = "progress-fill";
-                            progressFill.style.width = `${percent}%`;
-                            progressFill.style.backgroundColor = peer.progress >= 1 ? "#00FF5A" : "#4DAFFF";
-                            progressBar.appendChild(progressFill);
-
-                            const progressText = document.createElement("div");
-                            progressText.className = "progress-text";
-                            progressText.textContent = `${percent}%`;
-
-                            cell.append(progressBar, progressText);
-                            break;
-
-                        case "speedDw":
-                            cell.textContent = peer.rateToClient 
-                                ? util.fmt.bytes(peer.rateToClient) 
-                                : "";
-                            break;
-
-                        case "speedUp":
-                            cell.textContent = peer.rateToPeer 
-                                ? util.fmt.bytes(peer.rateToPeer) 
-                                : "";
-                            break;
-                    }
-
-                    tr.appendChild(cell);
-                });
-
-                // zebra
-                if (index % 2)
-                    tr.style.backgroundColor = "#ebebeb";
-
-                table.appendChild(tr);
-            });
-
-            const lable = document.createElement("legend");
-            lable.textContent = `Peers: ${peers.length}`
-
-            const fs = document.createElement("fieldset");
-            fs.append(lable, table);
-            return fs
-        }
+        return H.map(v => v.toString(16).padStart(8, "0")).join("");
     }
-};
+
+    function encodeBasicAuth(user, pass) {
+        const bytes = new TextEncoder().encode(`${user}:${pass}`);
+        let bin = "";
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return `Basic ${btoa(bin)}`;
+    }
+
+    const AUTH_KEY = `i2pd_torrents_auth:${window.location.pathname}`;
+
+    window.util = {
+        auth: {
+            getHeader() {
+                return sessionStorage.getItem(AUTH_KEY) || localStorage.getItem(AUTH_KEY) || "";
+            },
+            hasCredentials() {
+                return Boolean(this.getHeader());
+            },
+            setCredentials(user, pass, remember = false) {
+                const header = encodeBasicAuth(user, pass);
+                sessionStorage.removeItem(AUTH_KEY);
+                localStorage.removeItem(AUTH_KEY);
+                if (remember) localStorage.setItem(AUTH_KEY, header);
+                else sessionStorage.setItem(AUTH_KEY, header);
+                return header;
+            },
+            clear() {
+                sessionStorage.removeItem(AUTH_KEY);
+                localStorage.removeItem(AUTH_KEY);
+            },
+            async sha256Hex(str) {
+                if (window.crypto?.subtle) {
+                    const data = new TextEncoder().encode(str);
+                    const hash = await window.crypto.subtle.digest("SHA-256", data);
+                    return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
+                }
+                return sha256Fallback(str);
+            },
+            randomHex(bytesLen = 8) {
+                const arr = new Uint8Array(bytesLen);
+                if (window.crypto?.getRandomValues) window.crypto.getRandomValues(arr);
+                else for (let i = 0; i < bytesLen; i++) arr[i] = Math.floor(Math.random() * 256);
+                return Array.from(arr, b => b.toString(16).padStart(2, "0")).join("");
+            },
+            randomPassword(len = 24) {
+                const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_!@#%";
+                const arr = new Uint8Array(len);
+                if (window.crypto?.getRandomValues) window.crypto.getRandomValues(arr);
+                else for (let i = 0; i < len; i++) arr[i] = Math.floor(Math.random() * 256);
+                return Array.from(arr, b => chars[b % chars.length]).join("");
+            }
+        },
+
+        copy: {
+            async text(text) {
+                if (!text) return false;
+                if (navigator.clipboard?.writeText) {
+                    try {
+                        await navigator.clipboard.writeText(text);
+                        return true;
+                    } catch (_) {
+                        // fallback below
+                    }
+                }
+                const ta = document.createElement("textarea");
+                ta.value = text;
+                ta.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+                document.body.appendChild(ta);
+                ta.select();
+                let ok = false;
+                try {
+                    ok = document.execCommand("copy");
+                } finally {
+                    ta.remove();
+                }
+                return ok;
+            }
+        },
+
+        fmt: {
+            speed(bps) {
+                if (!Number.isFinite(bps) || bps <= 0) return "0 B/s";
+                const units = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"];
+                const i = Math.min(Math.floor(Math.log(bps) / Math.log(1024)), units.length - 1);
+                return `${(bps / (1024 ** i)).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+            },
+            size(bytes) {
+                if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+                const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+                const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+                return `${(bytes / (1024 ** i)).toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
+            },
+            ratio(downloaded, uploaded) {
+                if (!Number.isFinite(uploaded) || uploaded <= 0) return "0.00";
+                if (!Number.isFinite(downloaded) || downloaded <= 0) return "∞";
+                return (uploaded / downloaded).toFixed(2);
+            },
+            eta(torrent) {
+                if (torrent.status === 0 || (torrent.percentDone || 0) >= 1) return "—";
+                const speed = torrent.rateDownload || 0;
+                const remaining = Math.max(0, (torrent.totalSize || 0) * (1 - (torrent.percentDone || 0)));
+                if (speed <= 0 || remaining <= 0) return "∞";
+                const sec = remaining / speed;
+                if (sec < 60) return `${Math.ceil(sec)}s`;
+                if (sec < 3600) return `${Math.floor(sec / 60)}m ${Math.floor(sec % 60)}s`;
+                if (sec < 86400) return `${(sec / 3600).toFixed(1)}h`;
+                return `${(sec / 86400).toFixed(1)}d`;
+            },
+            status(torrent) {
+                if ((torrent.metadataPercentComplete ?? 1) < 1 && torrent.status > 0) {
+                    return { label: "Metadata", cls: "badge-checking" };
+                }
+                switch (torrent.status) {
+                    case 0: return { label: "Stopped", cls: "badge-stopped" };
+                    case 1: return { label: "Verify queued", cls: "badge-checking" };
+                    case 2: return { label: "Verifying", cls: "badge-checking" };
+                    case 3: return { label: "Queued", cls: "badge-downloading" };
+                    case 4: return { label: "Downloading", cls: "badge-downloading" };
+                    case 5: return { label: "Seed queued", cls: "badge-seeding" };
+                    case 6: return { label: "Seeding", cls: "badge-seeding" };
+                    default: return { label: `Status ${torrent.status}`, cls: "badge-stopped" };
+                }
+            },
+            relativeTime(unixSec) {
+                if (!unixSec) return "Never";
+                const diff = Math.floor(Date.now() / 1000) - unixSec;
+                if (diff < 0) return `in ${Math.abs(diff)}s`;
+                if (diff < 60) return `${diff}s ago`;
+                if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+                if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+                return `${Math.floor(diff / 86400)}d ago`;
+            }
+        },
+
+        rpc: {
+            endpoint: "../rpc",
+            onUnauthorized: null,
+
+            fullEndpointUrl() {
+                return new URL(this.endpoint, window.location.href).href;
+            },
+
+            async request(method, args = {}, { authOverride = null, silentAuth = false } = {}) {
+                const headers = {
+                    "Content-Type": "application/json",
+                    "X-Requested-With": "i2pd-web"
+                };
+                const auth = authOverride !== null ? authOverride : util.auth.getHeader();
+                if (auth) headers["Authorization"] = auth;
+
+                const res = await fetch(this.endpoint, {
+                    method: "POST",
+                    headers,
+                    body: JSON.stringify({ method, arguments: args })
+                });
+
+                if (res.status === 401) {
+                    if (!silentAuth && typeof this.onUnauthorized === "function") {
+                        this.onUnauthorized();
+                    }
+                    const err = new Error("Authentication required");
+                    err.status = 401;
+                    throw err;
+                }
+
+                if (!res.ok) {
+                    const text = await res.text().catch(() => "");
+                    const err = new Error(`HTTP ${res.status} ${res.statusText}`);
+                    err.details = text;
+                    err.status = res.status;
+                    throw err;
+                }
+
+                return res.json();
+            },
+
+            session: {
+                get(opts) { return util.rpc.request("session-get", {}, opts); },
+                set(args) { return util.rpc.request("session-set", args); },
+                stats() { return util.rpc.request("session-stats"); }
+            },
+
+            dht: {
+                fields: ["numNodes", "numBuckets", "numTorrents", "numHeardFrom", "numFailedPeers"],
+                stats() { return util.rpc.request("dht-stats", { fields: this.fields }); },
+                hashes() { return util.rpc.request("dht-stats", { fields: ["torrentHashes"] }); }
+            },
+
+            torrent: {
+                fields: [
+                    "id", "name", "status", "error", "errorString",
+                    "pieces", "pieceCount", "pieceSize", "piecesAvailable",
+                    "rateDownload", "rateUpload",
+                    "downloadedEver", "uploadedEver",
+                    "totalSize", "haveValid", "percentDone",
+                    "files", "fileStats", "peers", "trackers", "trackerStats",
+                    "magnetLink", "hashString", "metadataPercentComplete"
+                ],
+                get() { return util.rpc.request("torrent-get", { fields: this.fields }); },
+                start(ids = []) { return util.rpc.request("torrent-start", { ids }); },
+                stop(ids = []) { return util.rpc.request("torrent-stop", { ids }); },
+                verify(ids = []) { return util.rpc.request("torrent-verify", { ids }); },
+                reannounce(ids = []) { return util.rpc.request("torrent-reannounce", { ids }); },
+                addTracker(ids = [], url) { return util.rpc.request("torrent-set", { ids, trackerAdd: [url] }); },
+                addUrl(url) { return util.rpc.request("torrent-add", { filename: url }); },
+                addFile(b64) { return util.rpc.request("torrent-add", { metainfo: b64 }); },
+                remove(ids = [], withFiles = false) {
+                    if (!ids.length) return Promise.resolve(null);
+                    return util.rpc.request("torrent-remove", {
+                        ids: ids.length === 1 ? ids[0] : ids,
+                        "delete-local-data": Boolean(withFiles)
+                    });
+                }
+            }
+        },
+
+        bitfield: {
+            decode(b64) {
+                if (!b64) return null;
+                try {
+                    const bin = window.atob(b64);
+                    const out = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+                    return out;
+                } catch (_) {
+                    return null;
+                }
+            },
+
+            pieces(pieceCount, haveB64, availB64) {
+                const have = this.decode(haveB64);
+                const avail = this.decode(availB64);
+                if (!pieceCount || !have) return [];
+                const res = new Array(pieceCount);
+                for (let i = 0; i < pieceCount; i++) {
+                    const mask = 0x80 >> (i & 7);
+                    const idx = i >> 3;
+                    if (have[idx] & mask) res[i] = 2; // downloaded
+                    else if (!avail || (avail[idx] & mask)) res[i] = 1; // available
+                    else res[i] = 0; // unavailable
+                }
+                return res;
+            },
+
+            stats(pieces) {
+                let have = 0, avail = 0, missing = 0;
+                for (let i = 0; i < pieces.length; i++) {
+                    if (pieces[i] === 2) have++;
+                    else if (pieces[i] === 1) avail++;
+                    else missing++;
+                }
+                return { have, avail, missing };
+            },
+
+            draw(pieces, width, gridMode) {
+                const canvas = document.createElement("canvas");
+                canvas.className = "piece-canvas";
+                const w = Math.max(240, Math.floor(width || 600));
+                const ctx = canvas.getContext("2d");
+                const styles = getComputedStyle(document.documentElement);
+                const colHave = styles.getPropertyValue("--green").trim() || "#22c55e";
+                const colAvail = styles.getPropertyValue("--blue").trim() || "#38bdf8";
+                const colMiss = styles.getPropertyValue("--border").trim() || "#334155";
+
+                if (!gridMode) {
+                    canvas.width = w;
+                    canvas.height = 18;
+                    const step = pieces.length / w;
+                    for (let x = 0; x < w; x++) {
+                        const start = Math.floor(x * step);
+                        const end = Math.max(start + 1, Math.floor((x + 1) * step));
+                        let hasMiss = false, hasAvail = false, hasHave = false;
+                        for (let j = start; j < end && j < pieces.length; j++) {
+                            if (pieces[j] === 2) hasHave = true;
+                            else if (pieces[j] === 1) hasAvail = true;
+                            else hasMiss = true;
+                        }
+                        ctx.fillStyle = hasHave && !hasAvail && !hasMiss
+                            ? colHave
+                            : hasMiss && !hasHave
+                                ? colMiss
+                                : hasHave ? colHave : colAvail;
+                        ctx.fillRect(x, 0, 1, canvas.height);
+                    }
+                } else {
+                    const cell = pieces.length > 4000 ? 4 : pieces.length > 1200 ? 6 : 9;
+                    const gap = cell > 4 ? 1 : 0;
+                    const cols = Math.max(1, Math.floor(w / (cell + gap)));
+                    const rows = Math.ceil(pieces.length / cols);
+                    canvas.width = cols * (cell + gap);
+                    canvas.height = Math.max(18, rows * (cell + gap));
+                    for (let i = 0; i < pieces.length; i++) {
+                        const c = i % cols;
+                        const r = Math.floor(i / cols);
+                        ctx.fillStyle = pieces[i] === 2 ? colHave : pieces[i] === 1 ? colAvail : colMiss;
+                        ctx.fillRect(c * (cell + gap), r * (cell + gap), cell, cell);
+                    }
+                }
+                return canvas;
+            }
+        }
+    };
+})();

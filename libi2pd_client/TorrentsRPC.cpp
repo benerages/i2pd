@@ -23,6 +23,8 @@
 #include <numeric>
 #include <functional>
 #include <filesystem>
+#include <openssl/crypto.h>
+#include <openssl/sha.h>
 #include "Base.h"
 #include "Log.h"
 #include "HTTP.h"
@@ -186,7 +188,9 @@ namespace torrents
 
 		response["dht-enabled"] = m_Tunnel->SupportsDHT ();
 		response["download-dir"] = m_Tunnel->GetTorrentsDir ().string ();
-		response["download-dir-free-space"] = 9999999999; // TODO:
+		std::error_code spaceEc;
+		auto spaceInfo = std::filesystem::space (m_Tunnel->GetTorrentsDir (), spaceEc);
+		response["download-dir-free-space"] = spaceEc ? static_cast<int64_t>(-1) : static_cast<int64_t>(spaceInfo.available);
 		response["download-queue-enabled"] = true; // TODO:
 		response["download-queue-size"] = 5; // TODO:
 		response["encryption"] = "required";
@@ -256,7 +260,8 @@ namespace torrents
 				return ErrorResponse (GetTag (jsonRequest), "invalid or corrupt torrent file");
 			std::string torrentFileContent;
 			torrentFileContent.resize (boost::beast::detail::base64::decoded_size (b64torrent.size ()));
-			boost::beast::detail::base64::decode (torrentFileContent.data (), b64torrent.data (), b64torrent.size ());
+			auto decoded = boost::beast::detail::base64::decode (torrentFileContent.data (), b64torrent.data (), b64torrent.size ());
+			torrentFileContent.resize (decoded.first);
 			std::tie (torrent, id) = m_Tunnel->AddTorrent (torrentFileContent);
 		}
 		else if (arguments.contains ("filename"))
@@ -797,8 +802,8 @@ namespace torrents
 	{
 		auto arguments = jsonRequest.at ("arguments").as_object ();
 		auto torrentIds = GetTorrentIds (arguments);
-		if (!torrentIds.empty ())
-			m_Tunnel->VerifyTorrent (torrentIds[0]); // TODO
+		for (auto id: torrentIds)
+			m_Tunnel->VerifyTorrent (id);
 		boost::json::object response; // always empty
 		return SuccessResponse (GetTag (jsonRequest), std::move (response));
 	}
@@ -935,16 +940,36 @@ namespace torrents
 					auto tunnel = m_Server.GetTunnel ( {path.data (), path.size ()}); // boost::beast::string_view to std::string_view
 					if (tunnel)
 					{
-						auto [authRequired, authString] = m_Server.GetAuth ({path.data (), path.size ()});
-						if (authRequired && request[boost::beast::http::field::authorization] != authString)
+						auto authHeader = request[boost::beast::http::field::authorization];
+						if (!m_Server.CheckAuth ({path.data (), path.size ()}, {authHeader.data (), authHeader.size ()}))
 						{
-							SendUnauthorizedResponse ();
+							auto xrw = request["X-Requested-With"];
+							bool suppressPrompt = (xrw == "i2pd-web");
+							SendUnauthorizedResponse (suppressPrompt);
 							return;
 						}
 
+						// Reject cross-origin browser requests (CSRF protection)
+						auto originIt = request.find (boost::beast::http::field::origin);
+						if (originIt != request.end ())
+						{
+							std::string_view origin { originIt->value ().data (), originIt->value ().size () };
+							auto hostIt = request.find (boost::beast::http::field::host);
+							std::string_view host = (hostIt != request.end ()) ?
+								std::string_view { hostIt->value ().data (), hostIt->value ().size () } : std::string_view {};
+							bool sameOrigin = !host.empty () &&
+								(origin == std::string ("http://") + std::string (host) ||
+								 origin == std::string ("https://") + std::string (host));
+							if (!sameOrigin)
+							{
+								LogPrint (eLogWarning, "TorrentsRPC: Rejected cross-origin POST from ", origin);
+								SendResponse (boost::beast::http::status::forbidden);
+								return;
+							}
+						}
+
 						static constexpr std::string_view appjson { "application/json" };
-						if (request[boost::beast::http::field::content_type].starts_with (appjson) || // starts with
-							request[boost::beast::http::field::content_type] == "application/x-www-form-urlencoded")
+						if (request[boost::beast::http::field::content_type].starts_with (appjson))
 						{
 
 							JSONRPCHandler jsonHandler (tunnel);
@@ -953,7 +978,7 @@ namespace torrents
 								SendResponse (boost::beast::http::status::ok, response);
 						}
 						else
-							SendResponse (boost::beast::http::status::no_content);
+							SendResponse (boost::beast::http::status::unsupported_media_type);
 					}
 					else
 					{
@@ -982,11 +1007,7 @@ namespace torrents
 		m_Response.version (11); // HTTP/1.1
 		m_Response.result (result);
 		m_Response.set (boost::beast::http::field::server, "i2pd torrents RPC");
-		m_Response.set (boost::beast::http::field::access_control_allow_origin, "*");
-		m_Response.set (boost::beast::http::field::access_control_allow_headers, "Content-Type, Authorization");
-		if (isOptions)
-			m_Response.set (boost::beast::http::field::access_control_allow_methods, "GET, POST, OPTIONS");
-		else
+		if (!isOptions)
 			m_Response.set(boost::beast::http::field::content_type, (result == boost::beast::http::status::ok) ? "application/json; charset=UTF-8" : "text/plain");
 		m_Response.body () = data;
 		m_Response.prepare_payload ();
@@ -998,18 +1019,38 @@ namespace torrents
 			});
 	}
 
-	void TorrentsRPCSession::SendUnauthorizedResponse ()
+	void TorrentsRPCSession::SendUnauthorizedResponse (bool suppressWwwAuthenticate)
 	{
+		m_Response = {};
 		m_Response.version (11); // HTTP/1.1
 		m_Response.result (boost::beast::http::status::unauthorized);
 		m_Response.set (boost::beast::http::field::server, "i2pd torrents RPC");
-		m_Response.set (boost::beast::http::field::www_authenticate, "Basic realm=\"i2pd torrents RPC\"");
+		m_Response.set (boost::beast::http::field::content_type, "application/json; charset=UTF-8");
+		if (!suppressWwwAuthenticate)
+			m_Response.set (boost::beast::http::field::www_authenticate, "Basic realm=\"i2pd torrents RPC\"");
+		m_Response.body () = "{\"result\":\"unauthorized\",\"authRequired\":true}";
 		m_Response.prepare_payload ();
 		boost::beast::http::async_write (m_Socket, m_Response,
 			[s = shared_from_this ()](const boost::system::error_code& ecode, size_t bytes_transferred)
 			{
 				if (ecode)
 					LogPrint (eLogWarning, "TorrentsRPC: Failed to send response: ", ecode.message ());
+			});
+	}
+
+	void TorrentsRPCSession::SendRedirectResponse (std::string_view location)
+	{
+		m_Response = {};
+		m_Response.version (11);
+		m_Response.result (boost::beast::http::status::found);
+		m_Response.set (boost::beast::http::field::server, "i2pd torrents web");
+		m_Response.set (boost::beast::http::field::location, location);
+		m_Response.prepare_payload ();
+		boost::beast::http::async_write (m_Socket, m_Response,
+			[s = shared_from_this ()](const boost::system::error_code& ecode, size_t bytes_transferred)
+			{
+				if (ecode)
+					LogPrint (eLogWarning, "TorrentsRPC: Failed to send redirect: ", ecode.message ());
 			});
 	}
 
@@ -1041,6 +1082,9 @@ namespace torrents
 		};
 
 		std::string target {req.target ()};
+		auto queryPos = target.find ('?');
+		if (queryPos != std::string::npos)
+			target.resize (queryPos);
 		std::filesystem::path urlPath (target), fileSubUrl;
 		bool isPathValid = false;
 		auto subUrlPath = urlPath.begin ();
@@ -1068,6 +1112,11 @@ namespace torrents
 				auto tunnel = m_Server.GetTunnel (tunnelPath);
 				if (tunnel && tunnel->SupportsWeb ())
 				{
+					if (!target.empty () && target.back () != '/' && std::next (subUrlPath) == urlPath.end ())
+					{
+						SendRedirectResponse (target + "/");
+						return;
+					}
 					subUrlPath++;
 					fileSubUrl = std::accumulate (subUrlPath, urlPath.end (), std::filesystem::path{}, std::divides{});
 				}
@@ -1085,15 +1134,19 @@ namespace torrents
 		}
 
 		std::string contentType ("");
-		auto filePath = i2p::fs::GetDataDir () / "torrents" / "web";
-		if (fileSubUrl.empty ())
+		std::filesystem::path relFile = fileSubUrl.empty () ? std::filesystem::path ("index.html") : fileSubUrl;
+		auto filePath = i2p::fs::GetDataDir () / "torrents" / "web" / relFile;
+		std::error_code fsEc;
+		if (!std::filesystem::exists (filePath, fsEc))
 		{
-			filePath /= "index.html";
-			contentType = "text/html; charset=utf-8";
+			std::filesystem::path systemPath = std::filesystem::path ("/usr/share/i2pd/torrents/web") / relFile;
+			if (std::filesystem::exists (systemPath, fsEc))
+				filePath = std::move (systemPath);
 		}
+		if (fileSubUrl.empty ())
+			contentType = "text/html; charset=utf-8";
 		else
 		{
-			filePath /= fileSubUrl;
 			std::string ext = urlPath.extension ().string ();
 			boost::to_lower (ext);
 			auto it = contentTypes.find (ext);
@@ -1125,6 +1178,9 @@ namespace torrents
 		m_WebResponse->result (boost::beast::http::status::ok);
 		m_WebResponse->version(11);
 		m_WebResponse->set (boost::beast::http::field::server, "i2pd torrents web");
+		m_WebResponse->set ("X-Content-Type-Options", "nosniff");
+		m_WebResponse->set ("X-Frame-Options", "SAMEORIGIN");
+		m_WebResponse->set (boost::beast::http::field::cache_control, "no-cache");
 		if (!contentType.empty ())
 			m_WebResponse->set (boost::beast::http::field::content_type, contentType);
 		m_WebResponse->content_length (body.size());
@@ -1164,19 +1220,50 @@ namespace torrents
 	void TorrentsRPCServer::AddTunnel (std::string_view path, std::shared_ptr<TorrentsTunnel> tunnel,
 		bool auth, const std::string& user, const std::string& pass)
 	{
+		AuthEntry entry;
+		if (auth)
+		{
+			entry.user = user;
+			entry.basicHeader = i2p::http::CreateBasicAuthorizationString (user, pass);
+			// Support optional hashed passwords in tunnels.conf:
+			//   rpcpass = sha256:<64-hex>
+			//   rpcpass = sha256:<salt>:<64-hex>
+			static constexpr std::string_view sha256Prefix = "sha256:";
+			if (pass.starts_with (sha256Prefix))
+			{
+				std::string_view rest (pass.data () + sha256Prefix.size (), pass.size () - sha256Prefix.size ());
+				auto sep = rest.rfind (':');
+				std::string_view hexPart = (sep != std::string_view::npos) ? rest.substr (sep + 1) : rest;
+				std::string_view saltPart = (sep != std::string_view::npos) ? rest.substr (0, sep) : std::string_view {};
+				if (hexPart.size () == 64)
+				{
+					try
+					{
+						boost::algorithm::unhex (hexPart.begin (), hexPart.end (), entry.passHash.begin ());
+						entry.salt = std::string (saltPart);
+						entry.isSha256 = true;
+					}
+					catch (const std::exception&)
+					{
+						LogPrint (eLogWarning, "TorrentsRPC: Invalid sha256 rpcpass format, treating as literal password");
+					}
+				}
+			}
+		}
+
 		std::string rpcPath ("/");
 		if (!path.empty ())
 			rpcPath += std::string (path) + "/";
-		// insert both pathes rpc and rpc/
+		// insert both paths rpc and rpc/
 		rpcPath += "rpc";
 		m_Tunnels.emplace (rpcPath, tunnel);
 		if (auth)
-			m_Auth.emplace (rpcPath, i2p::http::CreateBasicAuthorizationString (user, pass));
+			m_Auth.emplace (rpcPath, entry);
 
 		rpcPath += "/";
 		m_Tunnels.emplace (rpcPath, tunnel);
 		if (auth)
-			m_Auth.emplace (rpcPath, i2p::http::CreateBasicAuthorizationString (user, pass));
+			m_Auth.emplace (rpcPath, entry);
 	}
 
 	std::pair<boost::asio::ip::tcp::endpoint, std::string> TorrentsRPCServer::GetTunnelEndpoint (std::shared_ptr<TorrentsTunnel> tunnel) const
@@ -1199,12 +1286,56 @@ namespace torrents
 		return nullptr;
 	}
 
-	std::pair<bool, std::string>  TorrentsRPCServer::GetAuth (std::string_view path) const
+	std::pair<bool, std::string> TorrentsRPCServer::GetAuth (std::string_view path) const
 	{
 		auto it = m_Auth.find (path);
 		if (it == m_Auth.end ())
 			return { false, "" };
-		return { true, it->second };
+		return { true, it->second.basicHeader };
+	}
+
+	bool TorrentsRPCServer::IsAuthRequired (std::string_view path) const
+	{
+		return m_Auth.find (path) != m_Auth.end ();
+	}
+
+	bool TorrentsRPCServer::CheckAuth (std::string_view path, std::string_view authHeader) const
+	{
+		auto it = m_Auth.find (path);
+		if (it == m_Auth.end ())
+			return true;
+		const auto& entry = it->second;
+		static constexpr std::string_view basicPrefix = "Basic ";
+		if (!authHeader.starts_with (basicPrefix))
+			return false;
+		if (!entry.isSha256)
+		{
+			if (authHeader.size () != entry.basicHeader.size ())
+				return false;
+			return CRYPTO_memcmp (authHeader.data (), entry.basicHeader.data (), entry.basicHeader.size ()) == 0;
+		}
+		// Decode Basic base64 token into "user:pass"
+		std::string_view b64 = authHeader.substr (basicPrefix.size ());
+		if (b64.empty () || b64.size () > 4096)
+			return false;
+		std::string decoded (boost::beast::detail::base64::decoded_size (b64.size ()), '\0');
+		auto res = boost::beast::detail::base64::decode (decoded.data (), b64.data (), b64.size ());
+		decoded.resize (res.first);
+		auto colon = decoded.find (':');
+		if (colon == std::string::npos)
+			return false;
+		std::string_view u (decoded.data (), colon);
+		std::string_view p (decoded.data () + colon + 1, decoded.size () - colon - 1);
+		bool userMatch = (u.size () == entry.user.size ()) &&
+			(entry.user.empty () || CRYPTO_memcmp (u.data (), entry.user.data (), entry.user.size ()) == 0);
+		std::string salted;
+		salted.reserve (entry.salt.size () + p.size ());
+		salted.append (entry.salt);
+		salted.append (p);
+		uint8_t digest[32];
+		SHA256 (reinterpret_cast<const uint8_t *>(salted.data ()), salted.size (), digest);
+		bool passMatch = (CRYPTO_memcmp (digest, entry.passHash.data (), 32) == 0);
+		return userMatch && passMatch;
 	}
 
 	void TorrentsRPCServer::Accept ()

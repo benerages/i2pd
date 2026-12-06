@@ -12,6 +12,7 @@
 #ifndef NO_TORRENTS
 
 #include <inttypes.h>
+#include <array>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -39,7 +40,8 @@ namespace torrents
 
 			void HandleRequest (const boost::system::error_code& ecode, size_t bytes_transferred);
 			void SendResponse (boost::beast::http::status result, std::string_view data = "", bool isOptions = false);
-			void SendUnauthorizedResponse ();
+			void SendUnauthorizedResponse (bool suppressWwwAuthenticate = false);
+			void SendRedirectResponse (std::string_view location);
 
 			void HandleWeb (const boost::beast::http::request<boost::beast::http::string_body>& req);
 
@@ -66,7 +68,9 @@ namespace torrents
 			void AddTunnel (std::string_view path, std::shared_ptr<TorrentsTunnel> tunnel,
 				bool auth = false, const std::string& user = "", const std::string& pass = "");
 			std::shared_ptr<TorrentsTunnel> GetTunnel (std::string_view path) const;
-			std::pair<bool, std::string> GetAuth (std::string_view path) const; // return (requered, auth string)
+			std::pair<bool, std::string> GetAuth (std::string_view path) const; // return (required, auth string)
+			bool IsAuthRequired (std::string_view path) const;
+			bool CheckAuth (std::string_view path, std::string_view authHeader) const;
 
 			std::pair<boost::asio::ip::tcp::endpoint, std::string> GetTunnelEndpoint (std::shared_ptr<TorrentsTunnel> tunnel) const;
 
@@ -79,9 +83,18 @@ namespace torrents
 
 		private:
 
+			struct AuthEntry
+			{
+				std::string user;
+				std::string basicHeader;
+				bool isSha256 = false;
+				std::string salt;
+				std::array<uint8_t, 32> passHash{};
+			};
+
 			boost::asio::ip::tcp::acceptor m_Acceptor;
 			std::map<std::string, std::weak_ptr<TorrentsTunnel>, std::less<> > m_Tunnels; // path->tunnel
-			std::map<std::string, std::string, std::less<> > m_Auth; // path-> basic authorization string
+			std::map<std::string, AuthEntry, std::less<> > m_Auth; // path -> auth config
 	};
 }
 }

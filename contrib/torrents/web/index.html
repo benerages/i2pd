@@ -1,159 +1,251 @@
-<style>
-    /* error */
-    #error fieldset {
-        padding: 0;
-        margin: 0;
-    }
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>i2pd Torrents</title>
+    <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+    <div id="rcm" class="rcm" hidden></div>
+    <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
-    #error h2,
-    #error h3 {
-        margin: 10px;
-    }
-
-    /* progressbar in table cell */
-    .progress-cell {
-        position: relative;
-        padding: 0;
-        height: 18px;
-        min-width: 120px;
-    }
-
-    .progress-bar,
-    .progress-text {
-        position: absolute;
-        inset: 0;
-    }
-
-    .progress-bar {
-        background: #e5e7eb;
-    }
-
-    .progress-fill {
-        height: 100%;
-    }
-
-    .progress-text {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        font-weight: bold;
-        color: #111;
-        line-height: 1;
-    }
-
-    /* tables */
-    .compact-table {
-        width: 100%;
-        border-collapse: collapse;
-    }
-
-    .compact-table td,
-    .compact-table th {
-        box-sizing: border-box;
-        height: 18px;
-        padding: 0 4px;
-        border: 1px solid black;
-        line-height: 1.3;
-        overflow-wrap: anywhere;
-    }
-
-    /* highlighting row in table */
-    .highlight-row {
-        cursor: pointer;
-        transition: background-color 0.1s ease;
-    }
-
-    .highlight-row:hover td {
-        background: #ffe6008e;
-    }
-
-    .button-column {
-        display: flex;
-        flex-direction: column;
-        width: 100%;
-        height: 100%;
-        gap: 5px;
-    }
-
-    .action-buttons {
-        width: 100%;
-        max-width: 100px;
-        box-sizing: border-box;
-    }
-
-    /* right-click-menu */
-    .rcm {
-        position: fixed;
-        z-index: 10000;
-        min-width: 100px;
-        background: #fff;
-        color: #000;
-        box-shadow: 0 4px 12px #0009;
-        border: 1px solid #7a7a7a;
-        font-size: 14px;
-    }
-
-    .rcm[hidden] {
-        display: none;
-    }
-
-    .rcm [data-action] {
-        padding: 1px 4px;
-        cursor: pointer;
-    }
-
-    .rcm [data-action]:hover {
-        background: #e8e8e8;
-    }
-
-    .rcm hr {
-        border: 0;
-        border-top: 1px solid #ddd;
-    }
-
-    .container {
-        display: flex;
-    }
-
-    fieldset {
-        flex: 1;
-        min-width: 0;
-    }
-</style>
-
-<div id="rcm" class="rcm" hidden></div>
-
-<div id="error">
-    <fieldset>
-        <h2 style="color: #ff3333;" id="error-message">failed to load main.js</h2>
-        <h3 style="white-space: pre-line;" id="error-details"></h3>
-    </fieldset>
-</div>
-
-<div class="container">
-
-    <fieldset class="action-buttons">
-        <legend>Actions</legend>
-        <div class="button-column">
-            <input type="file" id="file-dialog" accept=".torrent" multiple style="display: none" />
-            <button title="Open torrent file" onclick="document.getElementById('file-dialog').click()">📂</button>
-            <button title="Add magnet" onclick="util.dialog.addMagnet()">🧲</button>
+    <div id="drop-overlay" class="drop-overlay" hidden>
+        <div class="drop-box">
+            <h2>Drop .torrent files to add</h2>
+            <p class="hint">Files will be uploaded directly to your local i2pd torrent tunnel</p>
         </div>
-    </fieldset>
+    </div>
 
-    <fieldset id="session-stats-fs" style="display: none">
-        <legend>Session stats:</legend>
-        <div id="session-stats-list"></div>
-    </fieldset>
+    <!-- Sign-In Modal (Password Manager Compatible) -->
+    <div id="login-modal" class="modal-backdrop" hidden>
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3>Sign in to i2pd Torrents</h3>
+            </div>
+            <form id="login-form" method="post" autocomplete="on">
+                <div class="modal-body">
+                    <p class="hint">Authentication is enabled for this torrent tunnel (<code>rpcauth = true</code> in <code>tunnels.conf</code>). Compatible with browser password managers and Transmission RPC clients.</p>
+                    <div id="login-error" class="inline-error" hidden></div>
+                    <div class="form-field">
+                        <label for="login-username">Username</label>
+                        <input id="login-username" name="username" type="text" autocomplete="username" required>
+                    </div>
+                    <div class="form-field">
+                        <label for="login-password">Password</label>
+                        <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+                    </div>
+                    <label class="form-check">
+                        <input id="login-remember" type="checkbox">
+                        <span>Remember credentials in this browser (localStorage)</span>
+                    </label>
+                </div>
+                <div class="modal-footer">
+                    <button type="submit" class="btn-primary" id="login-submit">Sign In</button>
+                </div>
+            </form>
+        </div>
+    </div>
 
-    <fieldset id="dht-stats-fs" style="display: none">
-        <legend>DHT stats:</legend>
-        <div id="dht-stats-list"></div>
-    </fieldset>
-</div>
+    <!-- Add Magnet / InfoHash Modal -->
+    <div id="magnet-modal" class="modal-backdrop" hidden>
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3>Add Magnet Link or InfoHash</h3>
+                <button type="button" class="btn-icon" data-close-modal="magnet-modal" title="Close">&times;</button>
+            </div>
+            <form id="magnet-form">
+                <div class="modal-body">
+                    <div class="form-field">
+                        <label for="magnet-input">Magnet URI(s) or 40-char hex InfoHash(es) (one per line)</label>
+                        <textarea id="magnet-input" rows="5" placeholder="magnet:?xt=urn:btih:..."></textarea>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" data-close-modal="magnet-modal">Cancel</button>
+                    <button type="submit" class="btn-primary">Add Torrent</button>
+                </div>
+            </form>
+        </div>
+    </div>
 
-<div id="torrents"></div>
-<div id="details"></div>
+    <!-- Confirm Delete Modal -->
+    <div id="delete-modal" class="modal-backdrop" hidden>
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3>Remove Torrent(s)</h3>
+                <button type="button" class="btn-icon" data-close-modal="delete-modal" title="Close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <p id="delete-summary" style="margin: 0;"></p>
+                <pre id="delete-list" class="code-block"></pre>
+                <label class="form-check">
+                    <input id="delete-with-files" type="checkbox">
+                    <span>Also delete downloaded local files from disk</span>
+                </label>
+            </div>
+            <div class="modal-footer">
+                <button type="button" data-close-modal="delete-modal">Cancel</button>
+                <button type="button" id="delete-confirm-btn" class="btn-danger-solid">Remove</button>
+            </div>
+        </div>
+    </div>
 
-<script src="./utils.js"></script>
-<script src="./main.js"></script>
+    <!-- RPC & BitTorrent Password Utility Modal -->
+    <div id="rpc-modal" class="modal-backdrop" hidden>
+        <div class="modal-card wide">
+            <div class="modal-header">
+                <h3>RPC Connection &amp; BitTorrent Password Utility</h3>
+                <button type="button" class="btn-icon" data-close-modal="rpc-modal" title="Close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="form-field">
+                    <label>Transmission-Compatible JSON-RPC Endpoint</label>
+                    <div class="inline-form" style="margin-bottom: 0;">
+                        <input id="rpc-url-display" type="text" readonly class="mono">
+                        <button type="button" id="copy-rpc-url">Copy URL</button>
+                    </div>
+                    <p class="hint">Works with <code>transmission-remote</code>, Transmission Remote GUI (<code>transgui</code>), <code>tremc</code>, and *arr apps using HTTP Basic Auth.</p>
+                </div>
+
+                <div class="form-field">
+                    <label>CLI Example (transmission-remote)</label>
+                    <pre id="rpc-cli-example" class="code-block"></pre>
+                </div>
+
+                <hr style="border: 0; border-top: 1px solid var(--border-subtle); width: 100%; margin: 2px 0;">
+
+                <div class="form-field">
+                    <label>Generate Hashed Credentials for <code>tunnels.conf</code> (Offline SHA-256)</label>
+                    <p class="hint">Generates salted <code>sha256:&lt;salt&gt;:&lt;hash&gt;</code> credentials supported by i2pd's Torrents RPC so plaintext passwords never sit in <code>tunnels.conf</code>.</p>
+                </div>
+                <div class="inline-form" style="margin-bottom: 0;">
+                    <input id="pwgen-user" type="text" placeholder="Username (e.g. i2p)" autocomplete="off">
+                    <input id="pwgen-pass" type="text" placeholder="Password" autocomplete="off">
+                    <button type="button" id="pwgen-random">Generate Random</button>
+                    <button type="button" id="pwgen-hash" class="btn-primary">Create Config</button>
+                </div>
+                <div id="pwgen-output-wrap" hidden>
+                    <pre id="pwgen-output" class="code-block"></pre>
+                    <div style="display: flex; gap: 8px; margin-top: 8px;">
+                        <button type="button" id="pwgen-copy-conf">Copy tunnels.conf snippet</button>
+                        <button type="button" id="pwgen-copy-pass">Copy plaintext password</button>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" data-close-modal="rpc-modal">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- DHT Hashes Modal -->
+    <div id="dht-modal" class="modal-backdrop" hidden>
+        <div class="modal-card wide">
+            <div class="modal-header">
+                <h3>DHT Known &amp; Discovered InfoHashes</h3>
+                <button type="button" class="btn-icon" data-close-modal="dht-modal" title="Close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <pre id="dht-hashes-content" class="code-block"></pre>
+            </div>
+            <div class="modal-footer">
+                <button type="button" id="dht-copy-btn">Copy All</button>
+                <button type="button" data-close-modal="dht-modal">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="app-shell">
+        <header class="topbar">
+            <div class="brand">
+                <span class="brand-icon" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/>
+                    </svg>
+                </span>
+                <span>i2pd Torrents</span>
+                <span id="tunnel-badge" class="brand-sub">I2P</span>
+            </div>
+
+            <div class="stats-strip">
+                <span class="stat-pill" title="Global download speed">
+                    <span class="stat-down" id="stat-down">&darr; 0 B/s</span>
+                    <span class="stat-muted" id="stat-down-total"></span>
+                </span>
+                <span class="stat-pill" title="Global upload speed">
+                    <span class="stat-up" id="stat-up">&uarr; 0 B/s</span>
+                    <span class="stat-muted" id="stat-up-total"></span>
+                </span>
+                <span class="stat-pill" id="stat-disk-pill" title="Free space in download directory" hidden>
+                    <span class="stat-muted">Free:</span>
+                    <span id="stat-disk">-</span>
+                </span>
+                <span class="stat-pill clickable" id="stat-dht-pill" title="Click to inspect DHT hashes" hidden>
+                    <span class="stat-muted">DHT:</span>
+                    <span id="stat-dht">-</span>
+                </span>
+            </div>
+
+            <div class="topbar-controls">
+                <select id="refresh-select" title="Auto-refresh interval">
+                    <option value="2000">2s</option>
+                    <option value="5000" selected>5s</option>
+                    <option value="10000">10s</option>
+                    <option value="30000">30s</option>
+                    <option value="0">Paused</option>
+                </select>
+                <button type="button" id="btn-refresh" class="btn-icon" title="Refresh now">&#x21bb;</button>
+                <button type="button" id="btn-dht-toggle" title="Toggle DHT" hidden>DHT: Off</button>
+                <button type="button" id="btn-rpc-info" title="RPC Connection &amp; Password Utility">RPC / Pass</button>
+                <button type="button" id="btn-theme" class="btn-icon" title="Toggle Light/Dark theme">&#9790;</button>
+                <button type="button" id="btn-logout" hidden title="Sign out">Sign Out</button>
+            </div>
+        </header>
+
+        <div id="error" class="error-banner" hidden>
+            <div>
+                <strong id="error-message">Failed to load scripts</strong>
+                <pre id="error-details" class="error-details"></pre>
+            </div>
+            <button type="button" id="error-dismiss" class="btn-icon" title="Dismiss">&times;</button>
+        </div>
+
+        <section class="toolbar">
+            <div class="toolbar-group">
+                <input type="file" id="file-dialog" accept=".torrent" multiple hidden>
+                <button type="button" id="btn-add-file" class="btn-primary">+ .torrent</button>
+                <button type="button" id="btn-add-magnet">+ Magnet</button>
+                <span class="divider"></span>
+                <button type="button" id="btn-start" disabled title="Start selected (S)">Start</button>
+                <button type="button" id="btn-pause" disabled title="Pause selected (P)">Pause</button>
+                <button type="button" id="btn-verify" disabled title="Verify pieces (V)">Verify</button>
+                <button type="button" id="btn-reannounce" disabled title="Reannounce (R)">Reannounce</button>
+                <button type="button" id="btn-copy-magnet" disabled title="Copy magnet link(s) (Ctrl+C)">Magnet</button>
+                <button type="button" id="btn-delete" class="btn-danger" disabled title="Remove selected (Del)">Delete</button>
+            </div>
+
+            <div class="toolbar-group">
+                <div class="filter-tabs" id="filter-tabs" role="tablist">
+                    <button type="button" class="filter-tab active" data-filter="all">All <span class="filter-count" data-count="all">0</span></button>
+                    <button type="button" class="filter-tab" data-filter="downloading">Downloading <span class="filter-count" data-count="downloading">0</span></button>
+                    <button type="button" class="filter-tab" data-filter="seeding">Seeding <span class="filter-count" data-count="seeding">0</span></button>
+                    <button type="button" class="filter-tab" data-filter="stopped">Stopped <span class="filter-count" data-count="stopped">0</span></button>
+                </div>
+                <input type="search" id="search-input" class="search-input" placeholder="Filter torrents or hash...">
+            </div>
+        </section>
+
+        <main class="workspace">
+            <div class="panel">
+                <div class="table-scroll" id="torrents"></div>
+            </div>
+            <div id="details" class="panel" hidden></div>
+        </main>
+    </div>
+
+    <script src="./utils.js"></script>
+    <script src="./main.js"></script>
+</body>
+</html>

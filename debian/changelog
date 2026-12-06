@@ -1,3 +1,26 @@
+i2pd (3.0.0-1+deb13u1) trixie; urgency=high
+
+  * Security and reliability fixes:
+    - Fix LeaseSet2::Update signature bypass and buf[-1] heap underflow
+    - Bind NetDb LeaseSet/LeaseSet2 store key to derived store hash
+    - Fix heap buffer overflow in CreateDatabaseStoreMsg
+    - Fix stack buffer overflow in SSU2Session::CreateAckBlock/SendPathResponse
+    - Fix ChaCha20-Poly1305 key/nonce reuse in NextNewSessionReplyMessage
+    - Check X25519/ML-KEM/Ed25519ph return values and fix P-521 DER overflow
+    - Fix OOB reads in Garlic, Streaming, I2CP, and SAM parsers
+    - Fix async UAFs in NTCP2, Streaming, HTTPServer, HTTPProxy, and SOCKS
+    - Fix cross-thread data races in NetDb, Streaming, ClientContext, Torrents
+    - Fix reflected XSS in HTTPProxy AddressHelper and Web Console
+    - Fix Torrents padding OOB write, unsafe name handling, and RPC CSRF
+    - Fix I2PControl blocking read deadlock, shutdown timers, Gzip cap, UPnP
+  * Torrents Web UI & RPC improvements:
+    - Modern offline dark/light Web UI bundled in /usr/share/i2pd/torrents/web
+    - Password-manager-compatible Sign-In modal and BitTorrent RPC/Password hash utility
+    - Support constant-time Basic Auth and salted sha256:<salt>:<hash> rpcpass
+    - Fix multi-torrent verify, real disk free space reporting, and /web redirect
+
+ -- PurpleI2P Security Build <security@i2pd.website>  Sun, 06 Dec 2026 02:00:00 +0100
+
 i2pd (3.0.0-1) unstable; urgency=medium
 
   * updated to version 3.0.0/0.9.71
