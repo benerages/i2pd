@@ -567,6 +567,7 @@ namespace http
 			case 404: ptr = "Not Found"; break;
 			case 407: ptr = "Proxy Authentication Required"; break;
 			case 408: ptr = "Request Timeout"; break;
+			case 413: ptr = "Payload Too Large"; break;
 			/* server error */
 			case 500: ptr = "Internal Server Error"; break;
 			case 502: ptr = "Bad Gateway"; break;

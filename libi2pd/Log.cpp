@@ -168,6 +168,12 @@ namespace log
 		std::hash<std::thread::id> hasher;
 		unsigned short short_tid;
 		short_tid = (short) (hasher(msg->tid) % 1000);
+		{
+			std::lock_guard<std::mutex> lock(m_RecentMutex);
+			if (m_RecentLogs.size () >= MAX_RECENT_LOGS)
+				m_RecentLogs.pop_front ();
+			m_RecentLogs.push_back (RecentLogEntry{msg->timestamp, msg->level, short_tid, msg->text});
+		}
 		switch (m_Destination) {
 #ifndef _WIN32
 			case eLogSyslog:
@@ -247,6 +253,26 @@ namespace log
 		m_HasColors = false;
 		m_Destination = eLogStream;
 		m_LogStream = os;
+	}
+
+	std::vector<RecentLogEntry> Log::GetRecentLogs (LogLevel maxLevel, size_t maxCount) const
+	{
+		std::vector<RecentLogEntry> out;
+		std::lock_guard<std::mutex> lock(m_RecentMutex);
+		out.reserve (std::min (m_RecentLogs.size (), maxCount));
+		for (auto it = m_RecentLogs.rbegin (); it != m_RecentLogs.rend () && out.size () < maxCount; ++it)
+		{
+			if (it->level <= maxLevel)
+				out.push_back (*it);
+		}
+		std::reverse (out.begin (), out.end ());
+		return out;
+	}
+
+	void Log::ClearRecentLogs ()
+	{
+		std::lock_guard<std::mutex> lock(m_RecentMutex);
+		m_RecentLogs.clear ();
 	}
 
 #ifndef _WIN32

@@ -14,6 +14,9 @@
 #include <string_view>
 #include <memory>
 #include <unordered_map>
+#include <deque>
+#include <vector>
+#include <mutex>
 #include <thread>
 #include <boost/asio.hpp>
 #include <sstream>
@@ -23,10 +26,23 @@ namespace i2p
 {
 namespace http
 {
-	const size_t HTTP_CONNECTION_BUFFER_SIZE = 8192;
-	const int TOKEN_EXPIRATION_TIMEOUT = 30; // in seconds
-	const int COMMAND_REDIRECT_TIMEOUT = 5; // in seconds
+	const size_t HTTP_CONNECTION_BUFFER_SIZE = 16384;
+	const int TOKEN_EXPIRATION_TIMEOUT = 120; // in seconds
+	const int COMMAND_REDIRECT_TIMEOUT = 3; // in seconds
 	const int TRANSIT_TUNNELS_LIMIT = 10000000;
+
+	struct MetricsSample
+	{
+		uint64_t ts = 0;
+		double inKBps = 0.0;
+		double outKBps = 0.0;
+		double transitKBps = 0.0;
+		double tcsr = 0.0;
+		uint32_t peers = 0;
+		uint32_t transitTunnels = 0;
+		uint32_t clientTunnels = 0;
+		uint32_t routers = 0;
+	};
 
 	class HTTPConnection: public std::enable_shared_from_this<HTTPConnection>
 	{
@@ -42,10 +58,11 @@ namespace http
 
 			bool RunRequest ();
 			bool CheckAuth     (const HTTPReq & req);
-			void HandleRequest (const HTTPReq & req);
+			void HandleRequest (const HTTPReq & req, std::string_view body = {});
 			void HandlePage    (const HTTPReq & req, HTTPRes & res, std::stringstream& data);
-			void HandleCommand (const HTTPReq & req, HTTPRes & res, std::stringstream& data);
-			void SendReply     (HTTPRes&& res, std::string_view content);
+			void HandleCommand (const HTTPReq & req, std::string_view body, HTTPRes & res, std::stringstream& data);
+			void HandleApiStats(HTTPRes & res);
+			void SendReply     (HTTPRes&& res, std::string_view content, std::string_view contentType = "text/html; charset=utf-8");
 			uint32_t CreateToken ();
 
 		private:
@@ -79,6 +96,7 @@ namespace http
 			void HandleAccept(const boost::system::error_code& ecode,
 				std::shared_ptr<boost::asio::ip::tcp::socket> newSocket);
 			void CreateConnection(std::shared_ptr<boost::asio::ip::tcp::socket> newSocket);
+			void ScheduleMetricsSample ();
 
 		private:
 
@@ -87,8 +105,16 @@ namespace http
 			boost::asio::io_context m_Service;
 			boost::asio::executor_work_guard<boost::asio::io_context::executor_type> m_Work;
 			boost::asio::ip::tcp::acceptor m_Acceptor;
+			boost::asio::steady_timer m_MetricsTimer;
 			std::string m_Hostname;
 	};
+
+	std::vector<MetricsSample> GetMetricsHistory ();
+	void RecordMetricsSample ();
+	void LoadWebconsoleOverrides ();
+	bool SaveWebconsoleOverrides ();
+	bool ResetWebconsoleOverrides ();
+	bool HasWebconsoleOverrides ();
 
 	//all the below functions are also used by Qt GUI, see mainwindow.cpp -> getStatusPageHtml
 	enum OutputFormatEnum { forWebConsole, forQtUi };

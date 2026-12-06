@@ -19,6 +19,9 @@
 #include <thread>
 #include <functional>
 #include <filesystem>
+#include <deque>
+#include <vector>
+#include <mutex>
 #include "Queue.h"
 
 #ifndef _WIN32
@@ -52,6 +55,14 @@ namespace log
 
 	struct LogMsg; /* forward declaration */
 
+	struct RecentLogEntry
+	{
+		std::time_t timestamp;
+		LogLevel level;
+		unsigned short tid;
+		std::string text;
+	};
+
 	class Log
 	{
 		private:
@@ -67,6 +78,9 @@ namespace log
 			std::string m_TimeFormat;
 			volatile bool m_IsRunning;
 			std::thread * m_Thread;
+			mutable std::mutex m_RecentMutex;
+			std::deque<RecentLogEntry> m_RecentLogs;
+			static constexpr size_t MAX_RECENT_LOGS = 250;
 
 		private:
 
@@ -137,6 +151,12 @@ namespace log
 
 			/** @brief Reopen log file */
 			void Reopen();
+
+			/** @brief Return recent log entries (newest last) up to maxLevel */
+			std::vector<RecentLogEntry> GetRecentLogs (LogLevel maxLevel = eLogDebug, size_t maxCount = 200) const;
+
+			/** @brief Clear the in-memory recent log buffer */
+			void ClearRecentLogs ();
 	};
 
 	/**

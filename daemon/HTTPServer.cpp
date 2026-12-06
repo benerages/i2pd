@@ -7,11 +7,19 @@
 */
 
 #include <time.h>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <fstream>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 #include <thread>
 #include <memory>
 #include <regex>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #include <utility> // for C++20 with boost < 1.81
 #include <boost/asio.hpp>
@@ -82,6 +90,8 @@ namespace http {
 	const char HTTP_PAGE_I2P_TUNNELS[] = "i2p_tunnels";
 	const char HTTP_PAGE_COMMANDS[] = "commands";
 	const char HTTP_PAGE_LEASESETS[] = "leasesets";
+	const char HTTP_PAGE_LOGS[] = "logs";
+	const char HTTP_PAGE_API_STATS[] = "api_stats";
 	const char HTTP_COMMAND_ENABLE_TRANSIT[] = "enable_transit";
 	const char HTTP_COMMAND_DISABLE_TRANSIT[] = "disable_transit";
 	const char HTTP_COMMAND_SHUTDOWN_START[] = "shutdown_start";
@@ -96,6 +106,515 @@ namespace http {
 	const char HTTP_COMMAND_SETLANGUAGE[] = "setlanguage";
 	const char HTTP_COMMAND_RELOAD_CSS[] = "reload_css";
 	const char HTTP_COMMAND_EXPIRELEASE[] = "expirelease";
+	const char HTTP_COMMAND_SAVE_SETTINGS[] = "save_settings";
+	const char HTTP_COMMAND_RESET_SETTINGS[] = "reset_settings";
+	const char HTTP_COMMAND_RESEED[] = "reseed";
+	const char HTTP_COMMAND_CLEAR_LOGS[] = "clear_logs";
+
+	static constexpr size_t MAX_METRICS_SAMPLES = 360; // 60 min at 10s interval
+	static std::mutex g_MetricsMutex;
+	static std::deque<MetricsSample> g_MetricsHistory;
+	static std::atomic<int> g_RefreshInterval { 10 }; // seconds (0 = off)
+
+	static std::filesystem::path GetWebconsoleOverridesPath ()
+	{
+		return i2p::fs::DataDirPath ("webconsole.conf");
+	}
+
+	static std::string LogLevelToString (LogLevel lvl)
+	{
+		switch (lvl)
+		{
+			case eLogNone: return "none";
+			case eLogCritical: return "critical";
+			case eLogError: return "error";
+			case eLogWarning: return "warn";
+			case eLogInfo: return "info";
+			case eLogDebug: return "debug";
+			default: return "warn";
+		}
+	}
+
+	static std::string JsonEscape (std::string_view s)
+	{
+		std::string out;
+		out.reserve (s.size () + 8);
+		for (unsigned char c : s)
+		{
+			switch (c)
+			{
+				case '"': out += "\\\""; break;
+				case '\\': out += "\\\\"; break;
+				case '\b': out += "\\b"; break;
+				case '\f': out += "\\f"; break;
+				case '\n': out += "\\n"; break;
+				case '\r': out += "\\r"; break;
+				case '\t': out += "\\t"; break;
+				default:
+					if (c < 0x20)
+					{
+						char buf[8];
+						snprintf (buf, sizeof (buf), "\\u%04x", (unsigned int)c);
+						out += buf;
+					}
+					else
+						out += (char)c;
+			}
+		}
+		return out;
+	}
+
+	static void ParseFormUrlEncoded (std::string_view body, std::map<std::string, std::string>& params)
+	{
+		size_t pos = 0;
+		while (pos < body.size ())
+		{
+			size_t amp = body.find ('&', pos);
+			std::string_view pair = (amp == std::string_view::npos) ? body.substr (pos) : body.substr (pos, amp - pos);
+			if (!pair.empty ())
+			{
+				size_t eq = pair.find ('=');
+				auto decodeField = [](std::string_view sv) {
+					std::string tmp (sv);
+					for (char& ch : tmp)
+						if (ch == '+') ch = ' ';
+					return i2p::http::UrlDecode (tmp);
+				};
+				if (eq != std::string_view::npos)
+					params[decodeField (pair.substr (0, eq))] = decodeField (pair.substr (eq + 1));
+				else
+					params[decodeField (pair)] = "";
+			}
+			if (amp == std::string_view::npos) break;
+			pos = amp + 1;
+		}
+	}
+
+	void RecordMetricsSample ()
+	{
+		MetricsSample s;
+		s.ts = i2p::util::GetSecondsSinceEpoch ();
+		s.inKBps = (double)i2p::transport::transports.GetInBandwidth15s () / 1024.0;
+		s.outKBps = (double)i2p::transport::transports.GetOutBandwidth15s () / 1024.0;
+		s.transitKBps = (double)i2p::transport::transports.GetTransitBandwidth15s () / 1024.0;
+		s.tcsr = i2p::tunnel::tunnels.GetPreciseTunnelCreationSuccessRate ();
+		s.peers = (uint32_t)i2p::transport::transports.GetNumPeers ();
+		s.transitTunnels = (uint32_t)i2p::tunnel::tunnels.CountTransitTunnels ();
+		s.clientTunnels = (uint32_t)(i2p::tunnel::tunnels.CountInboundTunnels () + i2p::tunnel::tunnels.CountOutboundTunnels ());
+		s.routers = (uint32_t)i2p::data::netdb.GetNumRouters ();
+
+		std::lock_guard<std::mutex> lock (g_MetricsMutex);
+		if (g_MetricsHistory.size () >= MAX_METRICS_SAMPLES)
+			g_MetricsHistory.pop_front ();
+		g_MetricsHistory.push_back (s);
+	}
+
+	std::vector<MetricsSample> GetMetricsHistory ()
+	{
+		std::lock_guard<std::mutex> lock (g_MetricsMutex);
+		return std::vector<MetricsSample> (g_MetricsHistory.begin (), g_MetricsHistory.end ());
+	}
+
+	bool HasWebconsoleOverrides ()
+	{
+		std::error_code ec;
+		return std::filesystem::exists (GetWebconsoleOverridesPath (), ec);
+	}
+
+	void LoadWebconsoleOverrides ()
+	{
+		auto path = GetWebconsoleOverridesPath ();
+		std::ifstream f (path);
+		if (!f.is_open ()) return;
+
+		LogPrint (eLogInfo, "HTTPServer: Loading saved webconsole overrides from ", path.string ());
+		std::string line;
+		while (std::getline (f, line))
+		{
+			boost::algorithm::trim (line);
+			if (line.empty () || line[0] == '#') continue;
+			auto eq = line.find ('=');
+			if (eq == std::string::npos) continue;
+			std::string key = line.substr (0, eq);
+			std::string val = line.substr (eq + 1);
+			boost::algorithm::trim (key);
+			boost::algorithm::trim (val);
+			try
+			{
+				if (key == "bandwidth")
+				{
+					int bw = std::stoi (val);
+					if (bw >= 12 && bw <= 1000000)
+						i2p::context.SetBandwidth (bw);
+				}
+				else if (key == "share")
+				{
+					int sh = std::stoi (val);
+					if (sh >= 0 && sh <= 100)
+						i2p::context.SetShareRatio (sh);
+				}
+				else if (key == "notransit")
+				{
+					i2p::context.SetAcceptsTunnels (!(val == "true" || val == "1"));
+				}
+				else if (key == "limits.transittunnels")
+				{
+					uint32_t lim = std::stoul (val);
+					if (lim >= 2 && lim <= TRANSIT_TUNNELS_LIMIT)
+						i2p::tunnel::tunnels.SetMaxNumTransitTunnels (lim);
+				}
+				else if (key == "floodfill")
+				{
+					i2p::context.SetFloodfill (val == "true" || val == "1");
+				}
+				else if (key == "loglevel")
+				{
+					if (val == "none" || val == "critical" || val == "error" || val == "warn" || val == "info" || val == "debug")
+						i2p::log::Logger ().SetLogLevel (val);
+				}
+				else if (key == "http.theme")
+				{
+					if (val == "system" || val == "dark" || val == "light" || val == "black" || val == "white")
+						i2p::config::SetOption ("http.theme", val);
+				}
+				else if (key == "http.lang")
+				{
+					if (i2p::i18n::languages.find (val) != i2p::i18n::languages.end ())
+						i2p::i18n::SetLanguage (val);
+				}
+				else if (key == "http.showTotalTCSR")
+				{
+					bool show = (val == "true" || val == "1");
+					i2p::config::SetOption ("http.showTotalTCSR", show);
+				}
+				else if (key == "http.refresh")
+				{
+					int r = std::stoi (val);
+					if (r == 0 || r == 5 || r == 10 || r == 30)
+						g_RefreshInterval.store (r);
+				}
+			}
+			catch (const std::exception& ex)
+			{
+				LogPrint (eLogWarning, "HTTPServer: Ignoring invalid override ", key, "=", val, ": ", ex.what ());
+			}
+		}
+	}
+
+	bool SaveWebconsoleOverrides ()
+	{
+		auto path = GetWebconsoleOverridesPath ();
+		auto tmpPath = path;
+		tmpPath += ".tmp";
+
+		std::string theme; i2p::config::GetOption ("http.theme", theme);
+		bool showTotalTCSR = false; i2p::config::GetOption ("http.showTotalTCSR", showTotalTCSR);
+		std::string currLang = i2p::client::context.GetLanguage ()->GetLanguage ();
+
+		std::ofstream f (tmpPath, std::ofstream::out | std::ofstream::trunc);
+		if (!f.is_open ())
+		{
+			LogPrint (eLogError, "HTTPServer: Failed to open ", tmpPath.string (), " for writing");
+			return false;
+		}
+		f << "# Saved from i2pd Web Console (applied after i2pd.conf on startup)\n";
+		f << "bandwidth = " << i2p::context.GetBandwidthLimit () << "\n";
+		f << "share = " << i2p::context.GetShareRatio () << "\n";
+		f << "notransit = " << (i2p::context.AcceptsTunnels () ? "false" : "true") << "\n";
+		f << "limits.transittunnels = " << i2p::tunnel::tunnels.GetMaxNumTransitTunnels () << "\n";
+		f << "floodfill = " << (i2p::context.IsFloodfill () ? "true" : "false") << "\n";
+		f << "loglevel = " << LogLevelToString (i2p::log::Logger ().GetLogLevel ()) << "\n";
+		f << "http.theme = " << theme << "\n";
+		f << "http.lang = " << currLang << "\n";
+		f << "http.showTotalTCSR = " << (showTotalTCSR ? "true" : "false") << "\n";
+		f << "http.refresh = " << g_RefreshInterval.load () << "\n";
+		f.close ();
+		if (!f)
+			return false;
+
+#ifndef _WIN32
+		chmod (tmpPath.c_str (), 0600);
+#endif
+		std::error_code ec;
+		std::filesystem::rename (tmpPath, path, ec);
+		if (ec)
+		{
+			LogPrint (eLogError, "HTTPServer: Failed to persist ", path.string (), ": ", ec.message ());
+			return false;
+		}
+		LogPrint (eLogInfo, "HTTPServer: Saved webconsole overrides to ", path.string ());
+		return true;
+	}
+
+	bool ResetWebconsoleOverrides ()
+	{
+		std::error_code ec;
+		auto path = GetWebconsoleOverridesPath ();
+		if (!std::filesystem::exists (path, ec)) return true;
+		return std::filesystem::remove (path, ec);
+	}
+
+	struct HealthCheck
+	{
+		std::string label;
+		std::string status; // "ok", "warn", "err", "info"
+		std::string detail;
+	};
+
+	struct RouterHealth
+	{
+		std::string overall; // "ok", "starting", "degraded", "error"
+		std::string headline;
+		std::string summary;
+		std::vector<HealthCheck> checks;
+	};
+
+	static RouterHealth EvaluateRouterHealth ()
+	{
+		RouterHealth h;
+		int uptime = i2p::context.GetUptime ();
+		bool booting = (uptime < 90);
+		auto st4 = i2p::context.GetStatus ();
+		auto err4 = i2p::context.GetError ();
+		auto st6 = i2p::context.GetStatusV6 ();
+		auto err6 = i2p::context.GetErrorV6 ();
+		bool hasV4 = i2p::context.SupportsV4 ();
+		bool hasV6 = i2p::context.SupportsV6 ();
+
+		// 1. Network Reachability
+		auto errToText = [](RouterError e) -> std::string {
+			switch (e)
+			{
+				case eRouterErrorClockSkew: return "Clock skew";
+				case eRouterErrorOffline: return "Offline";
+				case eRouterErrorSymmetricNAT: return "Symmetric NAT";
+				case eRouterErrorFullConeNAT: return "Full cone NAT";
+				case eRouterErrorNoDescriptors: return "No descriptors";
+				default: return "Router error";
+			}
+		};
+		RouterError activeErr = (hasV4 && err4 != eRouterErrorNone) ? err4 : ((hasV6 && err6 != eRouterErrorNone) ? err6 : eRouterErrorNone);
+		bool anyOK = (hasV4 && st4 == eRouterStatusOK) || (hasV6 && st6 == eRouterStatusOK);
+		bool anyFW = (hasV4 && st4 == eRouterStatusFirewalled) || (hasV6 && st6 == eRouterStatusFirewalled);
+		if (activeErr != eRouterErrorNone)
+		{
+			bool transientBootErr = booting && (activeErr == eRouterErrorNoDescriptors || activeErr == eRouterErrorOffline);
+			h.checks.push_back ({"Network", transientBootErr ? "info" : "err", transientBootErr ? "Bootstrapping..." : errToText (activeErr)});
+		}
+		else if (anyOK)
+			h.checks.push_back ({"Network", "ok", "Reachable (OK)"});
+		else if (anyFW)
+			h.checks.push_back ({"Network", "warn", "Firewalled"});
+		else
+			h.checks.push_back ({"Network", booting ? "info" : "warn", booting ? "Testing..." : "Unknown"});
+
+		// 2. Tunnel creation success rate
+		int tcsr = i2p::tunnel::tunnels.GetTunnelCreationSuccessRate ();
+		if (tcsr >= 40)
+			h.checks.push_back ({"TCSR", "ok", std::to_string (tcsr) + "%"});
+		else if (tcsr >= 15)
+			h.checks.push_back ({"TCSR", booting ? "info" : "warn", std::to_string (tcsr) + "%"});
+		else
+			h.checks.push_back ({"TCSR", booting ? "info" : "err", std::to_string (tcsr) + "%"});
+
+		// 3. Peers & NetDB
+		size_t routers = i2p::data::netdb.GetNumRouters ();
+		size_t peers = i2p::transport::transports.GetNumPeers ();
+		std::string peerDetail = std::to_string (peers) + " peers / " + std::to_string (routers) + " routers";
+		if (routers >= 50 && peers >= 5)
+			h.checks.push_back ({"Peers & NetDB", "ok", peerDetail});
+		else if (routers >= 10 || peers >= 1)
+			h.checks.push_back ({"Peers & NetDB", booting ? "info" : "warn", peerDetail});
+		else
+			h.checks.push_back ({"Peers & NetDB", booting ? "info" : "err", peerDetail});
+
+		// 4. Transit & Queues
+		int cong = i2p::tunnel::tunnels.GetCongestionLevel ();
+		size_t qSize = i2p::tunnel::tunnels.GetQueueSize ();
+		size_t tbmQ = i2p::tunnel::tunnels.GetTBMQueueSize ();
+		if (cong < 85 && qSize < 500 && tbmQ < 100)
+			h.checks.push_back ({"Load", "ok", std::to_string (cong) + "% transit cap"});
+		else
+			h.checks.push_back ({"Load", "warn", "Congestion " + std::to_string (cong) + "% (Q:" + std::to_string (qSize) + ")"});
+
+		// 5. Client tunnels
+		size_t clientTunnels = i2p::tunnel::tunnels.CountInboundTunnels () + i2p::tunnel::tunnels.CountOutboundTunnels ();
+		if (clientTunnels > 0)
+			h.checks.push_back ({"Client Tunnels", "ok", std::to_string (clientTunnels) + " active"});
+		else
+			h.checks.push_back ({"Client Tunnels", booting ? "info" : "warn", "Building..."});
+
+		bool hasHardErr = false, hasWarn = false, hasInfo = false;
+		for (const auto& c : h.checks)
+		{
+			if (c.status == "err") hasHardErr = true;
+			else if (c.status == "warn") hasWarn = true;
+			else if (c.status == "info") hasInfo = true;
+		}
+		if (hasHardErr)
+		{
+			h.overall = "error";
+			h.headline = "Action Needed";
+			h.summary = "One or more router health checks reported an error.";
+		}
+		else if (booting && (hasInfo || hasWarn))
+		{
+			h.overall = "starting";
+			h.headline = "Starting Up";
+			h.summary = "Router is bootstrapping tunnels and peer connections.";
+		}
+		else if (hasWarn)
+		{
+			h.overall = "degraded";
+			h.headline = "Running (Degraded)";
+			h.summary = "Router is online, but one or more checks need attention.";
+		}
+		else
+		{
+			h.overall = "ok";
+			h.headline = "All Good";
+			h.summary = "Router is healthy, reachable, and building tunnels normally.";
+		}
+		return h;
+	}
+
+	struct ProcessStats
+	{
+		uint64_t rssKB = 0;
+		int openFds = -1;
+	};
+
+	static ProcessStats GetProcessStats ()
+	{
+		ProcessStats ps;
+#ifdef __linux__
+		std::ifstream st ("/proc/self/status");
+		std::string line;
+		while (std::getline (st, line))
+		{
+			if (line.starts_with ("VmRSS:"))
+			{
+				std::istringstream iss (line.substr (6));
+				iss >> ps.rssKB;
+				break;
+			}
+		}
+		std::error_code ec;
+		int cnt = 0;
+		for (const auto& entry : std::filesystem::directory_iterator ("/proc/self/fd", ec))
+		{
+			(void)entry;
+			cnt++;
+		}
+		if (!ec) ps.openFds = cnt;
+#endif
+		return ps;
+	}
+
+	struct TorrentsSummary
+	{
+		bool enabled = false;
+		size_t total = 0;
+		size_t downloading = 0;
+		size_t seeding = 0;
+		uint64_t downBps = 0;
+		uint64_t upBps = 0;
+		uint16_t webPort = 0;
+		std::string webPath; // e.g. "/torrents" or ""
+	};
+
+	static TorrentsSummary GetTorrentsSummary ()
+	{
+		TorrentsSummary ts;
+#ifndef NO_TORRENTS
+		auto tunnels = i2p::client::context.GetTorrentsTunnels ();
+		auto rpcServers = i2p::client::context.GetTorrentsRPCServers ();
+		if (!tunnels.empty ())
+		{
+			ts.enabled = true;
+			for (const auto& [ident, tunnel] : tunnels)
+			{
+				if (!tunnel) continue;
+				for (const auto& t : tunnel->GetTorrents ())
+				{
+					if (!t) continue;
+					ts.total++;
+					auto st = t->GetStatus ();
+					if (st == i2p::torrents::eTorrentStatusDownloading) ts.downloading++;
+					else if (st == i2p::torrents::eTorrentStatusSeeding) ts.seeding++;
+					ts.downBps += t->GetDownloadRate ();
+					ts.upBps += t->GetUploadRate ();
+				}
+				if (ts.webPort == 0 && tunnel->SupportsWeb ())
+				{
+					for (const auto& [port, srv] : rpcServers)
+					{
+						if (!srv) continue;
+						auto [ep, path] = srv->GetTunnelEndpoint (tunnel);
+						if (!path.empty () && path.ends_with ("/rpc"))
+						{
+							ts.webPort = port;
+							ts.webPath = path.substr (0, path.size () - 4);
+							break;
+						}
+					}
+				}
+			}
+		}
+#endif
+		return ts;
+	}
+
+	static std::string BuildTorrentsWebLinkAttrs (uint16_t rpcPort, const std::string& webPath)
+	{
+		// Works both behind HTTPS/HTTP reverse proxies (standard port -> relative path)
+		// and direct LAN access on non-standard webconsole port (switches port to rpcPort).
+		std::string rel = webPath + "/web/";
+		std::string js = "var p=location.port;this.href=(p&&p!=='80'&&p!=='443')?(location.protocol+'//'+location.hostname+':"
+			+ std::to_string (rpcPort) + rel + "'):'" + rel + "'";
+		return "href=\"" + HtmlEscape (rel) + "\" target=\"_blank\" rel=\"noopener noreferrer\" onmouseover=\"" + js + "\" onclick=\"" + js + "\"";
+	}
+
+	static std::string RenderSparklineSVG (const std::vector<double>& values, const std::string& strokeColor, double fixedMax = 0.0)
+	{
+		const double w = 320.0, h = 68.0, pad = 4.0;
+		std::ostringstream oss;
+		oss.imbue (std::locale::classic ());
+		oss << std::fixed << std::setprecision (1);
+		oss << "<svg class=\"spark-svg\" viewBox=\"0 0 320 68\" preserveAspectRatio=\"none\">";
+		if (values.empty ())
+		{
+			oss << "<line x1=\"0\" y1=\"64\" x2=\"320\" y2=\"64\" stroke=\"" << strokeColor << "\" stroke-opacity=\"0.3\" stroke-width=\"1.5\"/></svg>";
+			return oss.str ();
+		}
+		double maxV = fixedMax;
+		for (double v : values)
+			if (v > maxV) maxV = v;
+		if (maxV <= 0.0) maxV = 1.0;
+
+		std::ostringstream pts, area;
+		pts.imbue (std::locale::classic ());
+		area.imbue (std::locale::classic ());
+		pts << std::fixed << std::setprecision (1);
+		area << std::fixed << std::setprecision (1);
+
+		size_t n = values.size ();
+		area << "0," << h << " ";
+		for (size_t i = 0; i < n; ++i)
+		{
+			double x = (n == 1) ? w : (w * (double)i / (double)(n - 1));
+			double norm = std::min (1.0, std::max (0.0, values[i] / maxV));
+			double y = h - pad - norm * (h - 2.0 * pad);
+			pts << x << "," << y << " ";
+			area << x << "," << y << " ";
+		}
+		area << w << "," << h;
+
+		oss << "<polygon points=\"" << area.str () << "\" fill=\"" << strokeColor << "\" fill-opacity=\"0.16\"/>";
+		oss << "<polyline points=\"" << pts.str () << "\" fill=\"none\" stroke=\"" << strokeColor << "\" stroke-width=\"2\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>";
+		oss << "</svg>";
+		return oss.str ();
+	}
 
 	static std::string ConvertTime (uint64_t time)
 	{
@@ -179,82 +698,94 @@ namespace http {
 		i2p::log::Logger().Reopen ();
 	}
 
-	static void ShowPageHead (std::stringstream& s)
+	static void ShowPageHead (std::stringstream& s, std::string_view activePage = "")
 	{
 		std::string webroot; i2p::config::GetOption("http.webroot", webroot);
 		std::string theme; i2p::config::GetOption("http.theme", theme);
 
-		const auto isThemeRegex = std::regex("^(white|black|light)");
-		if (!std::regex_search(theme, isThemeRegex))
-		{
+		if (theme != "light" && theme != "dark" && theme != "system" && theme != "black" && theme != "white")
 			LoadExtCSS(theme);
-		}
 		else
-		{
 			LoadExtCSS();
-		}
 
 		// Page language
-		std::string currLang = i2p::client::context.GetLanguage ()->GetLanguage(); // get current used language
+		std::string currLang = i2p::client::context.GetLanguage ()->GetLanguage();
 		auto it = i2p::i18n::languages.find(currLang);
-		// fallback to default English, if language is not supported
-		if (it == i2p::i18n::languages.end()) {
+		if (it == i2p::i18n::languages.end())
 			it = i2p::i18n::languages.find("english");
-		}
 		std::string langCode = it->second.ShortCode;
-
-		// Right to Left language option
 		bool rtl = i2p::client::context.GetLanguage ()->GetRTL();
+
+		std::string dataTheme = (theme == "dark" || theme == "light" || theme == "black" || theme == "white") ? theme : "system";
+		auto health = EvaluateRouterHealth ();
+		std::string healthPillClass = "pill-ok";
+		if (health.overall == "starting") healthPillClass = "pill-info";
+		else if (health.overall == "degraded") healthPillClass = "pill-warn";
+		else if (health.overall == "error") healthPillClass = "pill-err";
 
 		s <<
 			"<!DOCTYPE html>\r\n"
-			"<html lang=\"" << langCode << "\"" << (rtl ? " dir=\"rtl\"" : "") << ">\r\n"
-			"<head>\r\n" /* TODO: Find something to parse html/template system. This is horrible. */
+			"<html lang=\"" << langCode << "\" data-theme=\"" << HtmlEscape (dataTheme) << "\"" << (rtl ? " dir=\"rtl\"" : "") << ">\r\n"
+			"<head>\r\n"
 			"  <meta charset=\"UTF-8\">\r\n"
 			"  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\r\n"
 			"  <link rel=\"shortcut icon\" href=\"" << itoopieFavicon << "\">\r\n"
 			"  <title>" << tr(/* tr: Webconsole page title */ "Purple I2P Webconsole") << "</title>\r\n";
+		if (activePage.empty () && g_RefreshInterval.load () > 0)
+			s << "  <noscript><meta http-equiv=\"refresh\" content=\"" << g_RefreshInterval.load () << "\"></noscript>\r\n";
 		GetStyles(s);
-		if (theme == "black")
-		{
-		s <<
-		"<style>:root {\r\n"
-         	"--main-bg-color: #242424;\r\n"
-                "--main-text-color: #17ab5c;\r\n"
-                "--main-link-color: #bf64b7;\r\n"
-                "--main-link-hover-color: #000000;\r\n"
-        	"}\r\n</style>";
-
-		}
 		s <<
 			"</head>\r\n"
 			"<body>\r\n"
-			"<div class=\"header\">" << tr("<b>i2pd</b> webconsole") << "</div>\r\n"
+			"<header class=\"topbar\">\r\n"
+			"  <div class=\"brand\"><a href=\"" << webroot << "\"><b>i2pd</b> console</a>"
+			" <span class=\"brand-badge\">v" VERSION "</span></div>\r\n"
+			"  <div class=\"topbar-meta\">\r\n"
+			"    <span id=\"top-health-pill\" class=\"pill " << healthPillClass << "\">" << HtmlEscape (health.headline) << "</span>\r\n"
+			"    <span class=\"pill pill-muted\">" << (i2p::context.IsFloodfill () ? "Floodfill" : "Standard") << "</span>\r\n"
+			"  </div>\r\n"
+			"</header>\r\n"
 			"<div class=\"wrapper\">\r\n"
-			"<div class=\"menu\">\r\n"
-			"  <a href=\"" << webroot << "\">" << tr("Main page") << "</a><br><br>\r\n"
-			"  <a href=\"" << webroot << "?page=" << HTTP_PAGE_COMMANDS << "\">" << tr("Router commands") << "</a><br>\r\n"
-			"  <a href=\"" << webroot << "?page=" << HTTP_PAGE_LOCAL_DESTINATIONS << "\">" << tr("Local Destinations") << "</a><br>\r\n";
+			"<nav class=\"menu\">\r\n";
+
+		auto navLink = [&](std::string_view page, std::string_view label) {
+			bool isActive = (activePage == page);
+			s << "  <a" << (isActive ? " class=\"active\"" : "") << " href=\"" << webroot;
+			if (!page.empty ()) s << "?page=" << page;
+			s << "\">" << label << "</a>\r\n";
+		};
+
+		navLink ("", tr("Main page"));
+		navLink (HTTP_PAGE_COMMANDS, tr("Settings & commands"));
+		navLink (HTTP_PAGE_LOGS, "Logs");
+		s << "  <div class=\"menu-sep\"></div>\r\n";
+		navLink (HTTP_PAGE_LOCAL_DESTINATIONS, tr("Local Destinations"));
 		if (i2p::context.IsFloodfill ())
-			s << "  <a href=\"" << webroot << "?page=" << HTTP_PAGE_LEASESETS << "\">" << tr("LeaseSets") << "</a><br>\r\n";
-		s <<
-			"  <a href=\"" << webroot << "?page=" << HTTP_PAGE_TUNNELS << "\">" << tr("Tunnels") << "</a><br>\r\n";
+			navLink (HTTP_PAGE_LEASESETS, tr("LeaseSets"));
+		navLink (HTTP_PAGE_TUNNELS, tr("Tunnels"));
 		if (i2p::context.AcceptsTunnels () || i2p::tunnel::tunnels.CountTransitTunnels())
-			s << "  <a href=\"" << webroot << "?page=" << HTTP_PAGE_TRANSIT_TUNNELS << "\">" << tr("Transit Tunnels") << "</a><br>\r\n";
-		s <<
-			"  <a href=\"" << webroot << "?page=" << HTTP_PAGE_TRANSPORTS << "\">" << tr("Transports") << "</a><br>\r\n"
-			"  <a href=\"" << webroot << "?page=" << HTTP_PAGE_I2P_TUNNELS << "\">" << tr("I2P tunnels") << "</a><br>\r\n";
+			navLink (HTTP_PAGE_TRANSIT_TUNNELS, tr("Transit Tunnels"));
+		navLink (HTTP_PAGE_TRANSPORTS, tr("Transports"));
+		navLink (HTTP_PAGE_I2P_TUNNELS, tr("I2P tunnels"));
 		if (i2p::client::context.GetSAMBridge ())
-			s << "  <a href=\"" << webroot << "?page=" << HTTP_PAGE_SAM_SESSIONS << "\">" << tr("SAM sessions") << "</a><br>\r\n";
+			navLink (HTTP_PAGE_SAM_SESSIONS, tr("SAM sessions"));
+
+		auto tsum = GetTorrentsSummary ();
+		if (tsum.enabled && tsum.webPort)
+		{
+			s << "  <div class=\"menu-sep\"></div>\r\n";
+			s << "  <a " << BuildTorrentsWebLinkAttrs (tsum.webPort, tsum.webPath) << ">Torrents Web UI &#8599;</a>\r\n";
+		}
+
 		s <<
-			"</div>\r\n\r\n"
-			"<div class=\"content\">\r\n\r\n";
+			"</nav>\r\n\r\n"
+			"<main class=\"content\">\r\n\r\n";
 	}
 
 	static void ShowPageTail (std::stringstream& s)
 	{
 		s <<
-			"</div>\r\n</div>\r\n"
+			"</main>\r\n</div>\r\n"
 			"</body>\r\n"
 			"</html>\r\n";
 	}
@@ -304,81 +835,307 @@ namespace http {
 
 	void ShowStatus (std::stringstream& s, bool includeHiddenContent, i2p::http::OutputFormatEnum outputFormat)
 	{
-		s << "<b>" << tr("Uptime") << ":</b> ";
-		ShowUptime(s, i2p::context.GetUptime ());
-		s << "<br>\r\n";
-		if (i2p::context.SupportsV4 () || i2p::context.GetStatus () != eRouterStatusUnknown) // don't show Unknown for ipv6-only
+		if (outputFormat == OutputFormatEnum::forQtUi)
 		{
-			s << "<b>" << tr("Network status") << ":</b> ";
-			ShowNetworkStatus (s, i2p::context.GetStatus (), i2p::context.GetTesting(), i2p::context.GetError ());
+			// Preserve compact HTML layout for Qt GUI status panel
+			s << "<b>" << tr("Uptime") << ":</b> ";
+			ShowUptime(s, i2p::context.GetUptime ());
 			s << "<br>\r\n";
+			if (i2p::context.SupportsV4 () || i2p::context.GetStatus () != eRouterStatusUnknown)
+			{
+				s << "<b>" << tr("Network status") << ":</b> ";
+				ShowNetworkStatus (s, i2p::context.GetStatus (), i2p::context.GetTesting(), i2p::context.GetError ());
+				s << "<br>\r\n";
+			}
+			if (i2p::context.SupportsV6 ())
+			{
+				s << "<b>" << tr("Network status v6") << ":</b> ";
+				ShowNetworkStatus (s, i2p::context.GetStatusV6 (), i2p::context.GetTestingV6(), i2p::context.GetErrorV6 ());
+				s << "<br>\r\n";
+			}
+			auto remains = Daemon.GetGracefulShutdownInterval ();
+			if (remains > 0)
+			{
+				s << "<b>" << tr("Stopping in") << ":</b> ";
+				ShowUptime(s, remains);
+				s << "<br>\r\n";
+			}
+			auto family = i2p::context.GetFamily ();
+			if (family.length () > 0)
+				s << "<b>"<< tr("Family") << ":</b> " << HtmlEscape (family) << "<br>\r\n";
+			s << "<b>" << tr("Tunnel creation success rate") << ":</b> " << i2p::tunnel::tunnels.GetTunnelCreationSuccessRate () << "%<br>\r\n";
+			s << std::fixed << std::setprecision(2);
+			s << "<b>" << tr("Received") << ":</b> ";
+			ShowTraffic (s, i2p::transport::transports.GetTotalReceivedBytes ());
+			s << " (" << ((double) i2p::transport::transports.GetInBandwidth15s () / 1024) << " KiB/s)<br>\r\n";
+			s << "<b>" << tr("Sent") << ":</b> ";
+			ShowTraffic (s, i2p::transport::transports.GetTotalSentBytes ());
+			s << " (" << ((double) i2p::transport::transports.GetOutBandwidth15s () / 1024) << " KiB/s)<br>\r\n";
+			s << "<b>" << tr("Transit") << ":</b> ";
+			ShowTraffic (s, i2p::transport::transports.GetTotalTransitTransmittedBytes ());
+			s << " (" << ((double) i2p::transport::transports.GetTransitBandwidth15s () / 1024) << " KiB/s)<br>\r\n";
+			s << "<b>" << tr("Data path") << ":</b> " << HtmlEscape (i2p::fs::GetUTF8DataDir()) << "<br>\r\n";
+			s << "<b>" << tr("Routers") << ":</b> " << i2p::data::netdb.GetNumRouters () << "&nbsp;&nbsp;&nbsp;";
+			s << "<b>" << tr("Floodfills") << ":</b> " << i2p::data::netdb.GetNumFloodfills () << "&nbsp;&nbsp;&nbsp;";
+			s << "<b>" << tr("LeaseSets") << ":</b> " << i2p::data::netdb.GetNumLeaseSets () << "<br>\r\n";
+			size_t clientTunnelCount = i2p::tunnel::tunnels.CountOutboundTunnels() + i2p::tunnel::tunnels.CountInboundTunnels();
+			s << "<b>" << tr("Client Tunnels") << ":</b> " << clientTunnelCount << "&nbsp;&nbsp;&nbsp;";
+			s << "<b>" << tr("Transit Tunnels") << ":</b> " << i2p::tunnel::tunnels.CountTransitTunnels() << "<br>\r\n";
+			return;
+		}
+
+		std::string webroot; i2p::config::GetOption("http.webroot", webroot);
+		auto health = EvaluateRouterHealth ();
+		int uptime = i2p::context.GetUptime ();
+		int remains = Daemon.GetGracefulShutdownInterval ();
+		int tcsr = i2p::tunnel::tunnels.GetTunnelCreationSuccessRate ();
+		double preciseTcsr = i2p::tunnel::tunnels.GetPreciseTunnelCreationSuccessRate ();
+		int totalTcsr = i2p::tunnel::tunnels.GetTotalTunnelCreationSuccessRate ();
+		bool showTotalTCSR = false; i2p::config::GetOption("http.showTotalTCSR", showTotalTCSR);
+
+		double inKBps = (double)i2p::transport::transports.GetInBandwidth15s () / 1024.0;
+		double outKBps = (double)i2p::transport::transports.GetOutBandwidth15s () / 1024.0;
+		double transitKBps = (double)i2p::transport::transports.GetTransitBandwidth15s () / 1024.0;
+		uint64_t bwLimit = i2p::context.GetBandwidthLimit ();
+		int shareRatio = i2p::context.GetShareRatio ();
+		uint64_t transitLimit = i2p::context.GetTransitBandwidthLimit ();
+		double bwPct = bwLimit > 0 ? std::min (100.0, (std::max (inKBps, outKBps) / (double)bwLimit) * 100.0) : 0.0;
+		double transitPct = transitLimit > 0 ? std::min (100.0, (transitKBps / (double)transitLimit) * 100.0) : 0.0;
+
+		size_t peers = i2p::transport::transports.GetNumPeers ();
+		size_t routers = i2p::data::netdb.GetNumRouters ();
+		size_t floodfills = i2p::data::netdb.GetNumFloodfills ();
+		size_t leasesets = i2p::data::netdb.GetNumLeaseSets ();
+		size_t clientTunnels = i2p::tunnel::tunnels.CountInboundTunnels () + i2p::tunnel::tunnels.CountOutboundTunnels ();
+		size_t transitTunnels = i2p::tunnel::tunnels.CountTransitTunnels ();
+		uint32_t maxTransit = i2p::tunnel::tunnels.GetMaxNumTransitTunnels ();
+		int congestion = i2p::tunnel::tunnels.GetCongestionLevel ();
+		size_t qSize = i2p::tunnel::tunnels.GetQueueSize ();
+		size_t tbmQSize = i2p::tunnel::tunnels.GetTBMQueueSize ();
+		auto procStats = GetProcessStats ();
+		auto tsum = GetTorrentsSummary ();
+		int refreshSec = g_RefreshInterval.load ();
+
+		// 1. Health Banner ("All Good")
+		s << "<section id=\"health-banner\" class=\"card health-banner health-" << health.overall << "\">\r\n"
+		  << "  <div class=\"health-head\">\r\n"
+		  << "    <div class=\"health-title\"><span class=\"health-dot\"></span>"
+		  << "<span id=\"st-health-headline\">" << HtmlEscape (health.headline) << "</span></div>\r\n"
+		  << "    <div class=\"live-ctrl\">\r\n"
+		  << "      <span id=\"live-indicator\" class=\"pill pill-muted\">"
+		  << (refreshSec > 0 ? ("Live &middot; " + std::to_string (refreshSec) + "s") : "Auto-refresh off") << "</span>\r\n"
+		  << "      <button type=\"button\" id=\"btn-pause\" class=\"btn btn-sm\">" << (refreshSec > 0 ? "Pause" : "Resume") << "</button>\r\n"
+		  << "      <a class=\"btn btn-sm\" href=\"" << webroot << "?page=" << HTTP_PAGE_COMMANDS << "\">Settings</a>\r\n"
+		  << "    </div>\r\n"
+		  << "  </div>\r\n"
+		  << "  <div id=\"st-health-summary\" class=\"kpi-sub\">" << HtmlEscape (health.summary) << "</div>\r\n"
+		  << "  <div id=\"st-health-checks\" class=\"health-checks\">\r\n";
+		for (const auto& c : health.checks)
+		{
+			std::string pcls = "pill-" + c.status;
+			s << "    <span class=\"pill " << pcls << "\"><strong>" << HtmlEscape (c.label) << ":</strong> " << HtmlEscape (c.detail) << "</span>\r\n";
+		}
+		s << "  </div>\r\n";
+		if (remains > 0)
+		{
+			s << "  <div class=\"notice notice-err\"><strong>" << tr("Stopping in") << ":</strong> <span id=\"st-shutdown\">";
+			ShowUptime (s, remains);
+			s << "</span></div>\r\n";
+		}
+		s << "</section>\r\n";
+
+		// 2. KPI Grid
+		s << std::fixed << std::setprecision(2);
+		s << "<div class=\"kpi-grid\">\r\n";
+
+		// Uptime & Reachability card
+		s << "  <div class=\"kpi-card\">\r\n"
+		  << "    <div class=\"kpi-label\">" << tr("Uptime") << "</div>\r\n"
+		  << "    <div class=\"kpi-value\" id=\"st-uptime\">";
+		ShowUptime (s, uptime);
+		s << "</div>\r\n    <div class=\"kpi-sub\">";
+		if (i2p::context.SupportsV4 () || i2p::context.GetStatus () != eRouterStatusUnknown)
+		{
+			s << "IPv4: <strong id=\"st-net4\">";
+			ShowNetworkStatus (s, i2p::context.GetStatus (), i2p::context.GetTesting (), i2p::context.GetError ());
+			s << "</strong>";
 		}
 		if (i2p::context.SupportsV6 ())
 		{
-			s << "<b>" << tr("Network status v6") << ":</b> ";
-			ShowNetworkStatus (s, i2p::context.GetStatusV6 (), i2p::context.GetTestingV6(), i2p::context.GetErrorV6 ());
-			s << "<br>\r\n";
+			s << " &middot; IPv6: <strong id=\"st-net6\">";
+			ShowNetworkStatus (s, i2p::context.GetStatusV6 (), i2p::context.GetTestingV6 (), i2p::context.GetErrorV6 ());
+			s << "</strong>";
 		}
-		auto remains = Daemon.GetGracefulShutdownInterval ();
-		if (remains > 0)
+		s << "</div>\r\n  </div>\r\n";
+
+		// Bandwidth card
+		s << "  <div class=\"kpi-card\">\r\n"
+		  << "    <div class=\"kpi-label\">Bandwidth (15s avg)</div>\r\n"
+		  << "    <div class=\"kpi-value\"><span id=\"st-in\">" << inKBps << "</span> / <span id=\"st-out\">" << outKBps << "</span> <small style=\"font-size:12px;font-weight:500\">KiB/s</small></div>\r\n"
+		  << "    <div class=\"kpi-sub\">Limit: " << (bwLimit >= 1000000 ? std::string("Unlimited") : (std::to_string (bwLimit) + " KB/s"))
+		  << " &middot; Share: " << shareRatio << "% &middot; Transit: <span id=\"st-transit\">" << transitKBps << "</span> KiB/s</div>\r\n"
+		  << "    <div class=\"bar-wrap\" title=\"Bandwidth utilization\"><div id=\"bar-bw\" class=\"bar-fill "
+		  << (bwPct > 85 ? "warn" : "info") << "\" style=\"width:" << bwPct << "%\"></div></div>\r\n"
+		  << "  </div>\r\n";
+
+		// TCSR card
+		s << "  <div class=\"kpi-card\">\r\n"
+		  << "    <div class=\"kpi-label\">" << tr("Tunnel creation success rate") << "</div>\r\n"
+		  << "    <div class=\"kpi-value\" id=\"st-tcsr\">" << std::setprecision (1) << preciseTcsr << "%</div>\r\n"
+		  << "    <div class=\"kpi-sub\">" << (showTotalTCSR ? ("Total since start: <strong id=\"st-tcsr-total\">" + std::to_string (totalTcsr) + "%</strong> &middot; ") : "")
+		  << "Client: <strong id=\"st-ctun\">" << clientTunnels << "</strong> &middot; Transit: <strong id=\"st-ttun\">" << transitTunnels << "</strong>/" << maxTransit << "</div>\r\n"
+		  << "    <div class=\"bar-wrap\"><div id=\"bar-tcsr\" class=\"bar-fill "
+		  << (tcsr >= 40 ? "ok" : (tcsr >= 15 ? "warn" : "err")) << "\" style=\"width:" << std::min (100, std::max (0, tcsr)) << "%\"></div></div>\r\n"
+		  << "  </div>\r\n";
+
+		// Peers & NetDB card
+		s << std::setprecision (2);
+		s << "  <div class=\"kpi-card\">\r\n"
+		  << "    <div class=\"kpi-label\">Peers &amp; NetDB</div>\r\n"
+		  << "    <div class=\"kpi-value\"><span id=\"st-peers\">" << peers << "</span> <small style=\"font-size:12px;font-weight:500\">peers</small></div>\r\n"
+		  << "    <div class=\"kpi-sub\">" << tr("Routers") << ": <strong id=\"st-routers\">" << routers << "</strong> &middot; "
+		  << tr("Floodfills") << ": <strong id=\"st-ff\">" << floodfills << "</strong> &middot; "
+		  << tr("LeaseSets") << ": <strong id=\"st-ls\">" << leasesets << "</strong></div>\r\n"
+		  << "    <div class=\"bar-wrap\" title=\"Transit tunnel congestion\"><div id=\"bar-cong\" class=\"bar-fill "
+		  << (congestion > 85 ? "err" : (congestion > 60 ? "warn" : "ok")) << "\" style=\"width:" << std::min (100, std::max (0, congestion)) << "%\"></div></div>\r\n"
+		  << "  </div>\r\n";
+
+		s << "</div>\r\n";
+
+		// 3. Live History Sparklines (Pure SVG, updated live via JS when enabled)
+		auto history = GetMetricsHistory ();
+		std::vector<double> histIn, histOut, histTransit, histTcsr, histPeers, histTTun;
+		histIn.reserve (history.size ());
+		histOut.reserve (history.size ());
+		histTransit.reserve (history.size ());
+		histTcsr.reserve (history.size ());
+		histPeers.reserve (history.size ());
+		histTTun.reserve (history.size ());
+		for (const auto& m : history)
 		{
-			s << "<b>" << tr("Stopping in") << ":</b> ";
-			ShowUptime(s, remains);
-			s << "<br>\r\n";
+			histIn.push_back (m.inKBps);
+			histOut.push_back (m.outKBps);
+			histTransit.push_back (m.transitKBps);
+			histTcsr.push_back (m.tcsr);
+			histPeers.push_back ((double)m.peers);
+			histTTun.push_back ((double)m.transitTunnels);
 		}
-		auto family = i2p::context.GetFamily ();
-		if (family.length () > 0)
-			s << "<b>"<< tr("Family") << ":</b> " << family << "<br>\r\n";
-		s << "<b>" << tr("Tunnel creation success rate") << ":</b> " << i2p::tunnel::tunnels.GetTunnelCreationSuccessRate () << "%<br>\r\n";
-		bool isTotalTCSR;
-		i2p::config::GetOption("http.showTotalTCSR", isTotalTCSR);
-		if (isTotalTCSR) {
-			s << "<b>" << tr("Total tunnel creation success rate") << ":</b> " << i2p::tunnel::tunnels.GetTotalTunnelCreationSuccessRate() << "%<br/>\r\n";
-		}
-		s << std::fixed << std::setprecision(2);
-		/* Kibibyte/s */
-		s << "<b>" << tr("Received") << ":</b> ";
+		s << "<section class=\"card\">\r\n"
+		  << "  <div class=\"card-title\"><span>Live History (up to 60 min)</span>"
+		  << "<span id=\"st-samples\" style=\"font-family:var(--mono);font-size:11px;text-transform:none\">" << history.size () << " samples</span></div>\r\n"
+		  << "  <div class=\"chart-grid\">\r\n"
+		  << "    <div class=\"chart-box\"><div class=\"chart-head\"><strong>Inbound (KiB/s)</strong><span id=\"ch-in-val\">" << inKBps << " KiB/s</span></div>"
+		  << "<div id=\"ch-in-svg\">" << RenderSparklineSVG (histIn, "#38bdf8") << "</div></div>\r\n"
+		  << "    <div class=\"chart-box\"><div class=\"chart-head\"><strong>Outbound (KiB/s)</strong><span id=\"ch-out-val\">" << outKBps << " KiB/s</span></div>"
+		  << "<div id=\"ch-out-svg\">" << RenderSparklineSVG (histOut, "#a78bfa") << "</div></div>\r\n"
+		  << "    <div class=\"chart-box\"><div class=\"chart-head\"><strong>Transit (KiB/s)</strong><span id=\"ch-tr-val\">" << transitKBps << " KiB/s</span></div>"
+		  << "<div id=\"ch-tr-svg\">" << RenderSparklineSVG (histTransit, "#22c55e") << "</div></div>\r\n"
+		  << "    <div class=\"chart-box\"><div class=\"chart-head\"><strong>Tunnel Success Rate (%)</strong><span id=\"ch-tcsr-val\">" << std::setprecision (1) << preciseTcsr << "%</span></div>"
+		  << "<div id=\"ch-tcsr-svg\">" << RenderSparklineSVG (histTcsr, "#f59e0b", 100.0) << "</div></div>\r\n"
+		  << "  </div>\r\n"
+		  << "</section>\r\n";
+
+		// 4. Two-column Traffic/System & Services/Torrents details
+		s << std::setprecision (2);
+		s << "<div class=\"two-col\">\r\n";
+
+		// Left: Traffic totals & Router queues/resources
+		s << "  <section class=\"card\">\r\n"
+		  << "    <div class=\"card-title\"><span>Traffic &amp; Resources</span></div>\r\n"
+		  << "    <table class=\"kv-table\">\r\n"
+		  << "      <tr><td>" << tr("Received") << " (total)</td><td id=\"st-tot-in\">";
 		ShowTraffic (s, i2p::transport::transports.GetTotalReceivedBytes ());
-		s << " (" << ((double) i2p::transport::transports.GetInBandwidth15s () / 1024) << " KiB/s)" << "<br>\r\n";
-		s << "<b>" << tr("Sent") << ":</b> ";
+		s << "</td></tr>\r\n"
+		  << "      <tr><td>" << tr("Sent") << " (total)</td><td id=\"st-tot-out\">";
 		ShowTraffic (s, i2p::transport::transports.GetTotalSentBytes ());
-		s << " (" << ((double) i2p::transport::transports.GetOutBandwidth15s () / 1024) << " KiB/s)" << "<br>\r\n";
-		s << "<b>" << tr("Transit") << ":</b> ";
+		s << "</td></tr>\r\n"
+		  << "      <tr><td>" << tr("Transit") << " (total)</td><td id=\"st-tot-tr\">";
 		ShowTraffic (s, i2p::transport::transports.GetTotalTransitTransmittedBytes ());
-		s << " (" << ((double) i2p::transport::transports.GetTransitBandwidth15s () / 1024) << " KiB/s)" << "<br>\r\n";
-		s << "<b>" << tr("Data path") << ":</b> " << i2p::fs::GetUTF8DataDir() << "<br>\r\n";
-		s << "<div class='slide'>";
-		if ((outputFormat == OutputFormatEnum::forWebConsole) || !includeHiddenContent) {
-			s << "<label for=\"slide-info\">" << tr("Hidden content. Press on text to see.") << "</label>\r\n";
-			s << "<input type=\"checkbox\" id=\"slide-info\" />\r\n";
-			s << "<div class=\"slidecontent\">\r\n";
+		s << "</td></tr>\r\n"
+		  << "      <tr><td>Transit Bandwidth Share</td><td>" << shareRatio << "% (" << transitLimit << " KB/s &middot; " << (int)transitPct << "% used)</td></tr>\r\n"
+		  << "      <tr><td>Tunnel / TBM Queues</td><td id=\"st-queues\">" << qSize << " / " << tbmQSize << " (congestion " << congestion << "%)</td></tr>\r\n";
+		if (procStats.rssKB > 0)
+		{
+			s << "      <tr><td>Process Memory (RSS)</td><td id=\"st-rss\">" << ((double)procStats.rssKB / 1024.0) << " MiB";
+			if (procStats.openFds >= 0) s << " &middot; " << procStats.openFds << " FDs";
+			s << "</td></tr>\r\n";
 		}
+		s << "    </table>\r\n"
+		  << "  </section>\r\n";
+
+		// Right: Services & Torrents
+		bool httpproxy  = i2p::client::context.GetHttpProxy ()         ? true : false;
+		bool socksproxy = i2p::client::context.GetSocksProxy ()        ? true : false;
+		bool bob        = i2p::client::context.GetBOBCommandChannel () ? true : false;
+		bool sam        = i2p::client::context.GetSAMBridge ()         ? true : false;
+		bool i2cp       = i2p::client::context.GetI2CPServer ()        ? true : false;
+		bool i2pcontrol = false; i2p::config::GetOption("i2pcontrol.enabled", i2pcontrol);
+
+		s << "  <section class=\"card\">\r\n"
+		  << "    <div class=\"card-title\"><span>" << tr("Services") << "</span></div>\r\n"
+		  << "    <div class=\"services-grid\">\r\n";
+		auto svcPill = [&](const char* name, bool on) {
+			s << "      <span class=\"pill " << (on ? "pill-ok" : "pill-muted") << "\">" << name << ": " << (on ? tr("Enabled") : tr("Disabled")) << "</span>\r\n";
+		};
+		svcPill ("HTTP Proxy", httpproxy);
+		svcPill ("SOCKS Proxy", socksproxy);
+		svcPill ("SAM", sam);
+		svcPill ("BOB", bob);
+		svcPill ("I2CP", i2cp);
+		svcPill ("I2PControl", i2pcontrol);
+		svcPill ("Transit", i2p::context.AcceptsTunnels ());
+		svcPill ("Floodfill", i2p::context.IsFloodfill ());
+		s << "    </div>\r\n";
+
+		if (tsum.enabled)
+		{
+			s << "    <div style=\"margin-top:14px;padding-top:12px;border-top:1px solid var(--border)\">\r\n"
+			  << "      <div class=\"card-title\" style=\"margin-bottom:8px\"><span>Torrents</span>";
+			if (tsum.webPort)
+				s << "<a class=\"btn btn-sm btn-primary\" " << BuildTorrentsWebLinkAttrs (tsum.webPort, tsum.webPath) << ">Open Web UI &#8599;</a>";
+			s << "</div>\r\n"
+			  << "      <div class=\"kpi-sub\" id=\"st-torrents\">"
+			  << "Total: <strong>" << tsum.total << "</strong> &middot; Downloading: <strong>" << tsum.downloading
+			  << "</strong> &middot; Seeding: <strong>" << tsum.seeding << "</strong> &middot; Rate: <strong>"
+			  << ((double)tsum.downBps / 1024.0) << "</strong> &darr; / <strong>" << ((double)tsum.upBps / 1024.0) << "</strong> &uarr; KiB/s</div>\r\n"
+			  << "    </div>\r\n";
+		}
+		s << "  </section>\r\n"
+		  << "</div>\r\n";
+
+		// 5. Collapsible Router Identity & External Addresses
+		auto family = i2p::context.GetFamily ();
+		s << "<section class=\"card\">\r\n"
+		  << "  <div class='slide'><label for=\"slide-info\">" << tr("Router details &amp; external addresses (click to toggle)") << "</label>\r\n"
+		  << "  <input type=\"checkbox\" id=\"slide-info\" />\r\n"
+		  << "  <div class=\"slidecontent\">\r\n"
+		  << "    <table class=\"kv-table\">\r\n"
+		  << "      <tr><td>" << tr("Version") << "</td><td>" VERSION " (" I2P_VERSION ")</td></tr>\r\n"
+		  << "      <tr><td>" << tr("Data path") << "</td><td>" << HtmlEscape (i2p::fs::GetUTF8DataDir ()) << "</td></tr>\r\n";
+		if (!family.empty ())
+			s << "      <tr><td>" << tr("Family") << "</td><td>" << HtmlEscape (family) << "</td></tr>\r\n";
 		if (includeHiddenContent)
 		{
-			s << "<b>" << tr("Router Ident") << ":</b> " << i2p::context.GetRouterInfo().GetIdentHashBase64() << "<br>\r\n";
-			if (!i2p::context.GetRouterInfo().GetProperty("family").empty())
-				s << "<b>" << tr("Router Family") << ":</b> " << i2p::context.GetRouterInfo().GetProperty("family") << "<br>\r\n";
-			s << "<b>" << tr("Router Caps") << ":</b> " << i2p::context.GetRouterInfo().GetProperty("caps") << "<br>\r\n";
-			s << "<b>" << tr("Version") << ":</b> " VERSION "<br>\r\n";
-			s << "<b>"<< tr("Our external address") << ":</b>" << "<br>\r\n";
-			s << "<table class=\"extaddr\">\r\n<tbody>\r\n";
-			auto addresses = i2p::context.GetRouterInfo().GetAddresses ();
+			s << "      <tr><td>" << tr("Router Ident") << "</td><td>" << i2p::context.GetRouterInfo ().GetIdentHashBase64 () << "</td></tr>\r\n"
+			  << "      <tr><td>" << tr("Router Caps") << "</td><td>" << HtmlEscape (i2p::context.GetRouterInfo ().GetProperty ("caps")) << "</td></tr>\r\n";
+		}
+		s << "    </table>\r\n";
+		if (includeHiddenContent)
+		{
+			auto addresses = i2p::context.GetRouterInfo ().GetAddresses ();
 			if (addresses)
 			{
+				s << "    <div style=\"margin-top:10px\"><strong>" << tr("Our external address") << ":</strong></div>\r\n"
+				  << "    <table class=\"extaddr\"><tbody>\r\n";
 				for (const auto& address : *addresses)
 				{
 					if (!address) continue;
-					s << "<tr>\r\n<td>";
+					s << "      <tr><td>";
 					switch (address->transportStyle)
 					{
-						case i2p::data::RouterInfo::eTransportNTCP2:
-							s << "NTCP2";
-						break;
-						case i2p::data::RouterInfo::eTransportSSU2:
-							s << "SSU2";
-						break;
-						default:
-							s << tr("Unknown");
+						case i2p::data::RouterInfo::eTransportNTCP2: s << "NTCP2"; break;
+						case i2p::data::RouterInfo::eTransportSSU2: s << "SSU2"; break;
+						default: s << tr("Unknown");
 					}
 					bool v6 = address->IsV6 ();
 					if (v6)
@@ -386,59 +1143,114 @@ namespace http {
 						if (address->IsV4 ()) s << "v4";
 						s << "v6";
 					}
-					s << "</td>\r\n";
-					if (address->published) {
-						s << "<td style=\"padding-left: 0.5em;\">";
-						s << (v6 ? "[" : "") << address->host.to_string() << (v6 ? "]:" : ":");
-						s << address->port << "</td>\r\n";
-					}
+					s << "</td><td>";
+					if (address->published)
+						s << (v6 ? "[" : "") << address->host.to_string () << (v6 ? "]:" : ":") << address->port;
 					else
 					{
-						/* tr: Shown when router doesn't publish itself and have "Firewalled" state */
-						s << "<td style=\"padding-left: 0.5em;\">" << tr("supported");
-						if (address->port)
-							s << " :" << address->port;
-						s << "</td>\r\n";
+						s << tr("supported");
+						if (address->port) s << " :" << address->port;
 					}
-					s << "</tr>\r\n";
+					s << "</td></tr>\r\n";
 				}
+				s << "    </tbody></table>\r\n";
 			}
-			s << "</tbody>\r\n</table>\r\n";
 		}
-		if ((outputFormat == OutputFormatEnum::forWebConsole) || !includeHiddenContent) {
-			s << "</div>\r\n"; // class slidecontent
-		}
-		s << "</div>\r\n"; // class slide
-		if (outputFormat == OutputFormatEnum::forQtUi) {
-			s << "<br>";
-		}
-		s << "<b>" << tr("Routers") << ":</b> " << i2p::data::netdb.GetNumRouters () << "&nbsp;&nbsp;&nbsp;";
-		s << "<b>" << tr("Floodfills") << ":</b> " << i2p::data::netdb.GetNumFloodfills () << "&nbsp;&nbsp;&nbsp;";
-		s << "<b>" << tr("LeaseSets") << ":</b> " << i2p::data::netdb.GetNumLeaseSets () << "<br>\r\n";
+		s << "  </div></div>\r\n"
+		  << "</section>\r\n";
 
-		size_t clientTunnelCount = i2p::tunnel::tunnels.CountOutboundTunnels();
-		clientTunnelCount += i2p::tunnel::tunnels.CountInboundTunnels();
-		size_t transitTunnelCount = i2p::tunnel::tunnels.CountTransitTunnels();
-
-		s << "<b>" << tr("Client Tunnels") << ":</b> " << std::to_string(clientTunnelCount) << "&nbsp;&nbsp;&nbsp;";
-		s << "<b>" << tr("Transit Tunnels") << ":</b> " << std::to_string(transitTunnelCount) << "<br>\r\n<br>\r\n";
-
-		if (outputFormat==OutputFormatEnum::forWebConsole) {
-			bool httpproxy  = i2p::client::context.GetHttpProxy ()         ? true : false;
-			bool socksproxy = i2p::client::context.GetSocksProxy ()        ? true : false;
-			bool bob        = i2p::client::context.GetBOBCommandChannel () ? true : false;
-			bool sam        = i2p::client::context.GetSAMBridge ()         ? true : false;
-			bool i2cp       = i2p::client::context.GetI2CPServer ()        ? true : false;
-			bool i2pcontrol;  i2p::config::GetOption("i2pcontrol.enabled", i2pcontrol);
-			s << "<table class=\"services\">\r\n<caption>" << tr("Services") << "</caption>\r\n<tbody>\r\n";
-			s << "<tr><td>" << "HTTP " << tr("Proxy")  << "</td><td class='" << (httpproxy  ? "enabled" : "disabled") << "'>" << (httpproxy  ? tr("Enabled") : tr("Disabled")) << "</td></tr>\r\n";
-			s << "<tr><td>" << "SOCKS " << tr("Proxy") << "</td><td class='" << (socksproxy ? "enabled" : "disabled") << "'>" << (socksproxy ? tr("Enabled") : tr("Disabled")) << "</td></tr>\r\n";
-			s << "<tr><td>" << "BOB"                   << "</td><td class='" << (bob        ? "enabled" : "disabled") << "'>" << (bob        ? tr("Enabled") : tr("Disabled")) << "</td></tr>\r\n";
-			s << "<tr><td>" << "SAM"                   << "</td><td class='" << (sam        ? "enabled" : "disabled") << "'>" << (sam        ? tr("Enabled") : tr("Disabled")) << "</td></tr>\r\n";
-			s << "<tr><td>" << "I2CP"                  << "</td><td class='" << (i2cp       ? "enabled" : "disabled") << "'>" << (i2cp       ? tr("Enabled") : tr("Disabled")) << "</td></tr>\r\n";
-			s << "<tr><td>" << "I2PControl"            << "</td><td class='" << (i2pcontrol ? "enabled" : "disabled") << "'>" << (i2pcontrol ? tr("Enabled") : tr("Disabled")) << "</td></tr>\r\n";
-			s << "</tbody>\r\n</table>\r\n<br>\r\n";
-		}
+		// 6. Lightweight offline JS live poller (updates KPIs, health banner, and SVG charts without losing scroll/toggles)
+		s << "<script>\r\n"
+		  << "(function(){\r\n"
+		  << "  var intervalSec = " << refreshSec << ";\r\n"
+		  << "  var paused = (intervalSec <= 0);\r\n"
+		  << "  var timer = null;\r\n"
+		  << "  var apiUrl = '" << HtmlEscape (webroot) << "?page=" << HTTP_PAGE_API_STATS << "';\r\n"
+		  << "  function $(id){ return document.getElementById(id); }\r\n"
+		  << "  function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }\r\n"
+		  << "  function fmtBytes(b){\r\n"
+		  << "    var k = b / 1024; if (k < 1024) return k.toFixed(2) + ' KiB';\r\n"
+		  << "    if (k < 1048576) return (k/1024).toFixed(2) + ' MiB';\r\n"
+		  << "    return (k/1048576).toFixed(2) + ' GiB';\r\n"
+		  << "  }\r\n"
+		  << "  function spark(vals, color, fixedMax){\r\n"
+		  << "    var w=320,h=68,p=4; if(!vals||!vals.length) return '<svg class=\"spark-svg\" viewBox=\"0 0 320 68\"></svg>';\r\n"
+		  << "    var mx=fixedMax||0; for(var i=0;i<vals.length;i++) if(vals[i]>mx) mx=vals[i]; if(mx<=0) mx=1;\r\n"
+		  << "    var pts=[], area=['0,'+h];\r\n"
+		  << "    for(var i=0;i<vals.length;i++){\r\n"
+		  << "      var x = vals.length===1 ? w : (w*i/(vals.length-1));\r\n"
+		  << "      var y = h - p - Math.min(1,Math.max(0,vals[i]/mx))*(h-2*p);\r\n"
+		  << "      var pt = x.toFixed(1)+','+y.toFixed(1); pts.push(pt); area.push(pt);\r\n"
+		  << "    }\r\n"
+		  << "    area.push(w+','+h);\r\n"
+		  << "    return '<svg class=\"spark-svg\" viewBox=\"0 0 320 68\" preserveAspectRatio=\"none\">'"
+		  << "+'<polygon points=\"'+area.join(' ')+'\" fill=\"'+color+'\" fill-opacity=\"0.16\"/>'"
+		  << "+'<polyline points=\"'+pts.join(' ')+'\" fill=\"none\" stroke=\"'+color+'\" stroke-width=\"2\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/></svg>';\r\n"
+		  << "  }\r\n"
+		  << "  function poll(){\r\n"
+		  << "    if (paused) return;\r\n"
+		  << "    fetch(apiUrl, {credentials:'same-origin', cache:'no-store'}).then(function(r){ return r.ok ? r.json() : null; }).then(function(d){\r\n"
+		  << "      if (!d) return;\r\n"
+		  << "      var hb = $('health-banner');\r\n"
+		  << "      if (hb) hb.className = 'card health-banner health-' + d.health.overall;\r\n"
+		  << "      if ($('st-health-headline')) $('st-health-headline').textContent = d.health.headline;\r\n"
+		  << "      if ($('st-health-summary')) $('st-health-summary').textContent = d.health.summary;\r\n"
+		  << "      var tp = $('top-health-pill');\r\n"
+		  << "      if (tp){ tp.textContent = d.health.headline; tp.className = 'pill ' + (d.health.overall==='ok'?'pill-ok':d.health.overall==='starting'?'pill-info':d.health.overall==='degraded'?'pill-warn':'pill-err'); }\r\n"
+		  << "      if ($('st-health-checks')){\r\n"
+		  << "        $('st-health-checks').innerHTML = d.health.checks.map(function(c){ return '<span class=\"pill pill-'+esc(c.status)+'\"><strong>'+esc(c.label)+':</strong> '+esc(c.detail)+'</span>'; }).join('');\r\n"
+		  << "      }\r\n"
+		  << "      if ($('st-uptime')) $('st-uptime').textContent = d.uptimeStr;\r\n"
+		  << "      if ($('st-net4') && d.net4) $('st-net4').textContent = d.net4;\r\n"
+		  << "      if ($('st-net6') && d.net6) $('st-net6').textContent = d.net6;\r\n"
+		  << "      if ($('st-in')) $('st-in').textContent = d.inKBps.toFixed(2);\r\n"
+		  << "      if ($('st-out')) $('st-out').textContent = d.outKBps.toFixed(2);\r\n"
+		  << "      if ($('st-transit')) $('st-transit').textContent = d.transitKBps.toFixed(2);\r\n"
+		  << "      if ($('st-tcsr')) $('st-tcsr').textContent = d.tcsr.toFixed(1) + '%';\r\n"
+		  << "      if ($('st-tcsr-total')) $('st-tcsr-total').textContent = d.totalTcsr + '%';\r\n"
+		  << "      if ($('st-ctun')) $('st-ctun').textContent = d.clientTunnels;\r\n"
+		  << "      if ($('st-ttun')) $('st-ttun').textContent = d.transitTunnels;\r\n"
+		  << "      if ($('st-peers')) $('st-peers').textContent = d.peers;\r\n"
+		  << "      if ($('st-routers')) $('st-routers').textContent = d.routers;\r\n"
+		  << "      if ($('st-ff')) $('st-ff').textContent = d.floodfills;\r\n"
+		  << "      if ($('st-ls')) $('st-ls').textContent = d.leasesets;\r\n"
+		  << "      if ($('st-tot-in')) $('st-tot-in').textContent = fmtBytes(d.totalIn);\r\n"
+		  << "      if ($('st-tot-out')) $('st-tot-out').textContent = fmtBytes(d.totalOut);\r\n"
+		  << "      if ($('st-tot-tr')) $('st-tot-tr').textContent = fmtBytes(d.totalTransit);\r\n"
+		  << "      if ($('st-queues')) $('st-queues').textContent = d.queue + ' / ' + d.tbmQueue + ' (congestion ' + d.congestion + '%)';\r\n"
+		  << "      if ($('st-rss') && d.rssKB > 0) $('st-rss').textContent = (d.rssKB/1024).toFixed(2) + ' MiB' + (d.openFds >= 0 ? (' \u00b7 ' + d.openFds + ' FDs') : '');\r\n"
+		  << "      if ($('st-torrents') && d.torrents && d.torrents.enabled){\r\n"
+		  << "        $('st-torrents').innerHTML = 'Total: <strong>'+d.torrents.total+'</strong> &middot; Downloading: <strong>'+d.torrents.downloading+'</strong> &middot; Seeding: <strong>'+d.torrents.seeding+'</strong> &middot; Rate: <strong>'+(d.torrents.downBps/1024).toFixed(2)+'</strong> &darr; / <strong>'+(d.torrents.upBps/1024).toFixed(2)+'</strong> &uarr; KiB/s';\r\n"
+		  << "      }\r\n"
+		  << "      if ($('bar-tcsr')){ $('bar-tcsr').style.width = Math.min(100,Math.max(0,d.tcsr))+'%'; $('bar-tcsr').className='bar-fill '+(d.tcsr>=40?'ok':d.tcsr>=15?'warn':'err'); }\r\n"
+		  << "      if ($('bar-cong')){ $('bar-cong').style.width = Math.min(100,Math.max(0,d.congestion))+'%'; $('bar-cong').className='bar-fill '+(d.congestion>85?'err':d.congestion>60?'warn':'ok'); }\r\n"
+		  << "      if ($('bar-bw') && d.bwLimit > 0){ var pct=Math.min(100,(Math.max(d.inKBps,d.outKBps)/d.bwLimit)*100); $('bar-bw').style.width=pct.toFixed(1)+'%'; }\r\n"
+		  << "      if (d.history){\r\n"
+		  << "        if ($('st-samples')) $('st-samples').textContent = d.history.length + ' samples';\r\n"
+		  << "        if ($('ch-in-val')) $('ch-in-val').textContent = d.inKBps.toFixed(2) + ' KiB/s';\r\n"
+		  << "        if ($('ch-out-val')) $('ch-out-val').textContent = d.outKBps.toFixed(2) + ' KiB/s';\r\n"
+		  << "        if ($('ch-tr-val')) $('ch-tr-val').textContent = d.transitKBps.toFixed(2) + ' KiB/s';\r\n"
+		  << "        if ($('ch-tcsr-val')) $('ch-tcsr-val').textContent = d.tcsr.toFixed(1) + '%';\r\n"
+		  << "        if ($('ch-in-svg')) $('ch-in-svg').innerHTML = spark(d.history.map(function(m){return m.in;}), '#38bdf8', 0);\r\n"
+		  << "        if ($('ch-out-svg')) $('ch-out-svg').innerHTML = spark(d.history.map(function(m){return m.out;}), '#a78bfa', 0);\r\n"
+		  << "        if ($('ch-tr-svg')) $('ch-tr-svg').innerHTML = spark(d.history.map(function(m){return m.tr;}), '#22c55e', 0);\r\n"
+		  << "        if ($('ch-tcsr-svg')) $('ch-tcsr-svg').innerHTML = spark(d.history.map(function(m){return m.tcsr;}), '#f59e0b', 100);\r\n"
+		  << "      }\r\n"
+		  << "    }).catch(function(){});\r\n"
+		  << "  }\r\n"
+		  << "  function schedule(){ if(timer) clearInterval(timer); if(!paused && intervalSec > 0) timer = setInterval(poll, intervalSec * 1000); }\r\n"
+		  << "  var bp = $('btn-pause');\r\n"
+		  << "  if (bp) bp.addEventListener('click', function(){\r\n"
+		  << "    if (intervalSec <= 0) intervalSec = 10;\r\n"
+		  << "    paused = !paused;\r\n"
+		  << "    bp.textContent = paused ? 'Resume' : 'Pause';\r\n"
+		  << "    if ($('live-indicator')) $('live-indicator').textContent = paused ? 'Paused' : ('Live \u00b7 ' + intervalSec + 's');\r\n"
+		  << "    if (!paused) poll();\r\n"
+		  << "    schedule();\r\n"
+		  << "  });\r\n"
+		  << "  schedule();\r\n"
+		  << "})();\r\n"
+		  << "</script>\r\n";
 	}
 
 	void ShowLocalDestinations (std::stringstream& s)
@@ -844,72 +1656,204 @@ namespace http {
 	static void ShowCommands (std::stringstream& s, uint32_t token)
 	{
 		std::string webroot; i2p::config::GetOption("http.webroot", webroot);
+		std::string theme; i2p::config::GetOption("http.theme", theme);
+		bool showTotalTCSR = false; i2p::config::GetOption("http.showTotalTCSR", showTotalTCSR);
+		std::string currLang = i2p::client::context.GetLanguage ()->GetLanguage();
+		uint64_t bwLimit = i2p::context.GetBandwidthLimit ();
+		int shareRatio = i2p::context.GetShareRatio ();
+		uint32_t maxTunnels = i2p::tunnel::tunnels.GetMaxNumTransitTunnels ();
+		bool acceptsTransit = i2p::context.AcceptsTunnels ();
+		bool isFloodfill = i2p::context.IsFloodfill ();
+		std::string logLevel = LogLevelToString (i2p::log::Logger ().GetLogLevel ());
+		int refreshSec = g_RefreshInterval.load ();
+		bool hasOverrides = HasWebconsoleOverrides ();
 
-		s << "<b>" << tr("Router commands") << "</b><br>\r\n<br>\r\n<div class=\"commands\">\r\n";
-		s << "  <a href=\"" << webroot << "?cmd=" << HTTP_COMMAND_RUN_PEER_TEST << "&token=" << token << "\">" << tr("Run peer test") << "</a><br>\r\n";
-		s << "  <a href=\"" << webroot << "?cmd=" << HTTP_COMMAND_RELOAD_TUNNELS_CONFIG << "&token=" << token << "\">" << tr("Reload tunnels configuration") << "</a><br>\r\n";
+		// 1. Live & Persistent Settings card
+		s << "<section class=\"card\">\r\n"
+		  << "  <div class=\"card-title\"><span>Router &amp; Web Console Settings</span>"
+		  << (hasOverrides ? "<span class=\"pill pill-info\">Saved overrides active (webconsole.conf)</span>" : "<span class=\"pill pill-muted\">Using i2pd.conf defaults</span>")
+		  << "</div>\r\n"
+		  << "  <form method=\"post\" action=\"" << webroot << "\">\r\n"
+		  << "    <input type=\"hidden\" name=\"cmd\" value=\"" << HTTP_COMMAND_SAVE_SETTINGS << "\">\r\n"
+		  << "    <input type=\"hidden\" name=\"token\" value=\"" << token << "\">\r\n"
+		  << "    <div class=\"form-grid\">\r\n"
+		  << "      <div class=\"field\">\r\n"
+		  << "        <label for=\"set-bw\">Bandwidth limit (KB/s)</label>\r\n"
+		  << "        <input id=\"set-bw\" type=\"number\" name=\"bandwidth\" min=\"12\" max=\"1000000\" value=\"" << bwLimit << "\">\r\n"
+		  << "        <div class=\"actions-row\" style=\"margin-top:4px\">\r\n"
+		  << "          <button type=\"button\" class=\"btn btn-sm\" onclick=\"document.getElementById('set-bw').value=48\">L (48)</button>\r\n"
+		  << "          <button type=\"button\" class=\"btn btn-sm\" onclick=\"document.getElementById('set-bw').value=256\">O (256)</button>\r\n"
+		  << "          <button type=\"button\" class=\"btn btn-sm\" onclick=\"document.getElementById('set-bw').value=2048\">P (2048)</button>\r\n"
+		  << "          <button type=\"button\" class=\"btn btn-sm\" onclick=\"document.getElementById('set-bw').value=1000000\">X (Unlim)</button>\r\n"
+		  << "        </div>\r\n"
+		  << "      </div>\r\n"
+		  << "      <div class=\"field\">\r\n"
+		  << "        <label for=\"set-share\">Transit share ratio (0&ndash;100%)</label>\r\n"
+		  << "        <input id=\"set-share\" type=\"number\" name=\"share\" min=\"0\" max=\"100\" value=\"" << shareRatio << "\">\r\n"
+		  << "        <span class=\"field-hint\">Current transit cap: " << i2p::context.GetTransitBandwidthLimit () << " KB/s</span>\r\n"
+		  << "      </div>\r\n"
+		  << "      <div class=\"field\">\r\n"
+		  << "        <label for=\"set-transit\">Transit tunnels</label>\r\n"
+		  << "        <select id=\"set-transit\" name=\"accept_transit\">\r\n"
+		  << "          <option value=\"1\"" << (acceptsTransit ? " selected" : "") << ">Accept transit tunnels</option>\r\n"
+		  << "          <option value=\"0\"" << (!acceptsTransit ? " selected" : "") << ">Decline transit tunnels</option>\r\n"
+		  << "        </select>\r\n"
+		  << "      </div>\r\n"
+		  << "      <div class=\"field\">\r\n"
+		  << "        <label for=\"set-limit\">" << tr("Transit tunnels limit") << "</label>\r\n"
+		  << "        <input id=\"set-limit\" type=\"number\" name=\"limit\" min=\"2\" max=\"" << TRANSIT_TUNNELS_LIMIT << "\" value=\"" << maxTunnels << "\">\r\n"
+		  << "      </div>\r\n"
+		  << "      <div class=\"field\">\r\n"
+		  << "        <label for=\"set-ff\">Floodfill mode</label>\r\n"
+		  << "        <select id=\"set-ff\" name=\"floodfill\">\r\n"
+		  << "          <option value=\"0\"" << (!isFloodfill ? " selected" : "") << ">Disabled (Standard router)</option>\r\n"
+		  << "          <option value=\"1\"" << (isFloodfill ? " selected" : "") << ">Enabled (Floodfill)</option>\r\n"
+		  << "        </select>\r\n"
+		  << "      </div>\r\n"
+		  << "      <div class=\"field\">\r\n"
+		  << "        <label for=\"set-log\">" << tr("Logging level") << "</label>\r\n"
+		  << "        <select id=\"set-log\" name=\"loglevel\">\r\n";
+		for (const char* lvl : { "none", "critical", "error", "warn", "info", "debug" })
+			s << "          <option value=\"" << lvl << "\"" << (logLevel == lvl ? " selected" : "") << ">" << lvl << "</option>\r\n";
+		s << "        </select>\r\n"
+		  << "      </div>\r\n"
+		  << "      <div class=\"field\">\r\n"
+		  << "        <label for=\"set-theme\">Web console theme</label>\r\n"
+		  << "        <select id=\"set-theme\" name=\"theme\">\r\n";
+		for (const std::pair<const char*, const char*>& th : std::vector<std::pair<const char*, const char*>>{
+				{"system", "System (Auto)"}, {"dark", "Dark"}, {"light", "Light"}, {"black", "Classic Black"}, {"white", "Classic White"}})
+			s << "          <option value=\"" << th.first << "\"" << (theme == th.first ? " selected" : "") << ">" << th.second << "</option>\r\n";
+		s << "        </select>\r\n"
+		  << "      </div>\r\n"
+		  << "      <div class=\"field\">\r\n"
+		  << "        <label for=\"set-refresh\">Dashboard auto-refresh</label>\r\n"
+		  << "        <select id=\"set-refresh\" name=\"refresh\">\r\n"
+		  << "          <option value=\"0\"" << (refreshSec == 0 ? " selected" : "") << ">Off (manual)</option>\r\n"
+		  << "          <option value=\"5\"" << (refreshSec == 5 ? " selected" : "") << ">Every 5 seconds</option>\r\n"
+		  << "          <option value=\"10\"" << (refreshSec == 10 ? " selected" : "") << ">Every 10 seconds</option>\r\n"
+		  << "          <option value=\"30\"" << (refreshSec == 30 ? " selected" : "") << ">Every 30 seconds</option>\r\n"
+		  << "        </select>\r\n"
+		  << "      </div>\r\n"
+		  << "      <div class=\"field\">\r\n"
+		  << "        <label for=\"set-lang\">" << tr("Change language") << "</label>\r\n"
+		  << "        <select id=\"set-lang\" name=\"lang\">\r\n";
+		for (const auto& it: i2p::i18n::languages)
+			s << "          <option value=\"" << it.first << "\"" << ((it.first == currLang) ? " selected" : "") << ">" << it.second.LocaleName << "</option>\r\n";
+		s << "        </select>\r\n"
+		  << "      </div>\r\n"
+		  << "      <div class=\"field\">\r\n"
+		  << "        <label for=\"set-tot-tcsr\">Total TCSR since start</label>\r\n"
+		  << "        <select id=\"set-tot-tcsr\" name=\"show_total_tcsr\">\r\n"
+		  << "          <option value=\"0\"" << (!showTotalTCSR ? " selected" : "") << ">Hidden</option>\r\n"
+		  << "          <option value=\"1\"" << (showTotalTCSR ? " selected" : "") << ">Shown on dashboard</option>\r\n"
+		  << "        </select>\r\n"
+		  << "      </div>\r\n"
+		  << "    </div>\r\n"
+		  << "    <div class=\"actions-row\" style=\"margin-top:16px;padding-top:12px;border-top:1px solid var(--border)\">\r\n"
+		  << "      <label style=\"display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer\">\r\n"
+		  << "        <input type=\"checkbox\" name=\"persist\" value=\"1\" checked> Save across restarts (<code>" << HtmlEscape (GetWebconsoleOverridesPath ().filename ().string ()) << "</code> in datadir)\r\n"
+		  << "      </label>\r\n"
+		  << "      <button type=\"submit\" class=\"btn btn-primary\">Apply Settings</button>\r\n"
+		  << "    </div>\r\n"
+		  << "  </form>\r\n";
+		if (hasOverrides)
+		{
+			s << "  <form method=\"post\" action=\"" << webroot << "\" style=\"margin-top:10px\" onsubmit=\"return confirm('Remove saved webconsole.conf overrides? Next restart will use i2pd.conf defaults.');\">\r\n"
+			  << "    <input type=\"hidden\" name=\"cmd\" value=\"" << HTTP_COMMAND_RESET_SETTINGS << "\">\r\n"
+			  << "    <input type=\"hidden\" name=\"token\" value=\"" << token << "\">\r\n"
+			  << "    <button type=\"submit\" class=\"btn btn-sm\">Reset saved overrides</button>\r\n"
+			  << "  </form>\r\n";
+		}
+		s << "</section>\r\n";
 
-		if (i2p::context.AcceptsTunnels ())
-			s << "  <a href=\"" << webroot << "?cmd=" << HTTP_COMMAND_DISABLE_TRANSIT << "&token=" << token << "\">" << tr("Decline transit tunnels") << "</a><br>\r\n";
-		else
-			s << "  <a href=\"" << webroot << "?cmd=" << HTTP_COMMAND_ENABLE_TRANSIT << "&token=" << token << "\">" << tr("Accept transit tunnels") << "</a><br>\r\n";
+		// 2. Router Actions card (all POST + CSRF token)
+		auto postBtn = [&](const char* cmd, std::string_view label, const char* cls, const char* confirmMsg) {
+			s << "    <form class=\"inline-form\" method=\"post\" action=\"" << webroot << "\"";
+			if (confirmMsg) s << " onsubmit=\"return confirm('" << confirmMsg << "');\"";
+			s << ">\r\n"
+			  << "      <input type=\"hidden\" name=\"cmd\" value=\"" << cmd << "\">\r\n"
+			  << "      <input type=\"hidden\" name=\"token\" value=\"" << token << "\">\r\n"
+			  << "      <button type=\"submit\" class=\"btn " << cls << "\">" << label << "</button>\r\n"
+			  << "    </form>\r\n";
+		};
 
+		s << "<section class=\"card\">\r\n"
+		  << "  <div class=\"card-title\"><span>" << tr("Router commands") << "</span></div>\r\n"
+		  << "  <div class=\"actions-row\">\r\n";
+		postBtn (HTTP_COMMAND_RUN_PEER_TEST, tr("Run peer test"), "", nullptr);
+		postBtn (HTTP_COMMAND_RESEED, "Trigger NetDB reseed", "", "Trigger a NetDB reseed now?");
+		postBtn (HTTP_COMMAND_RELOAD_TUNNELS_CONFIG, tr("Reload tunnels configuration"), "", nullptr);
+		postBtn (HTTP_COMMAND_RELOAD_CSS, tr("Reload external CSS styles"), "", nullptr);
 #if ((!defined(WIN32) && !defined(QT_GUI_LIB) && !defined(ANDROID)) || defined(ANDROID_BINARY))
 		if (Daemon.gracefulShutdownInterval)
-			s << "  <a href=\"" << webroot << "?cmd=" << HTTP_COMMAND_SHUTDOWN_CANCEL << "&token=" << token << "\">" << tr("Cancel graceful shutdown") << "</a><br>\r\n";
+			postBtn (HTTP_COMMAND_SHUTDOWN_CANCEL, tr("Cancel graceful shutdown"), "btn-primary", nullptr);
 		else
-			s << "  <a href=\"" << webroot << "?cmd=" << HTTP_COMMAND_SHUTDOWN_START << "&token=" << token << "\">" << tr("Start graceful shutdown") << "</a><br>\r\n";
+			postBtn (HTTP_COMMAND_SHUTDOWN_START, tr("Start graceful shutdown"), "btn-danger", "Start graceful shutdown (10 min)?");
 #elif defined(WIN32_APP)
 		if (i2p::util::DaemonWin32::Instance().isGraceful)
-			s << "  <a href=\"" << webroot << "?cmd=" << HTTP_COMMAND_SHUTDOWN_CANCEL << "&token=" << token << "\">" << tr("Cancel graceful shutdown") << "</a><br>\r\n";
+			postBtn (HTTP_COMMAND_SHUTDOWN_CANCEL, tr("Cancel graceful shutdown"), "btn-primary", nullptr);
 		else
-			s << "  <a href=\"" << webroot << "?cmd=" << HTTP_COMMAND_SHUTDOWN_START << "&token=" << token << "\">" << tr("Start graceful shutdown") << "</a><br>\r\n";
+			postBtn (HTTP_COMMAND_SHUTDOWN_START, tr("Start graceful shutdown"), "btn-danger", "Start graceful shutdown?");
 #endif
+		postBtn (HTTP_COMMAND_SHUTDOWN_NOW, tr("Force shutdown"), "btn-danger", "Force immediate i2pd shutdown? Active connections will drop.");
+		s << "  </div>\r\n"
+		  << "  <div class=\"field-hint\" style=\"margin-top:10px\">Saved settings are written to <code>" << HtmlEscape (GetWebconsoleOverridesPath ().string ())
+		  << "</code>, keeping <code>/etc/i2pd/i2pd.conf</code> read-only for systemd hardening.</div>\r\n"
+		  << "</section>\r\n";
+	}
 
-		s << "  <a href=\"" << webroot << "?cmd=" << HTTP_COMMAND_SHUTDOWN_NOW << "&token=" << token << "\">" << tr("Force shutdown") << "</a><br><br>\r\n";
-		s << "  <a href=\"" << webroot << "?cmd=" << HTTP_COMMAND_RELOAD_CSS << "&token=" << token << "\">" << tr("Reload external CSS styles") << "</a>\r\n";
-		s << "</div>";
+	static void ShowLogs (std::stringstream& s, uint32_t token, const std::string& filterLevel)
+	{
+		std::string webroot; i2p::config::GetOption("http.webroot", webroot);
+		LogLevel maxLvl = eLogDebug;
+		if (filterLevel == "error") maxLvl = eLogError;
+		else if (filterLevel == "warn") maxLvl = eLogWarning;
+		else if (filterLevel == "info") maxLvl = eLogInfo;
 
-		s << "<br>\r\n<small>" << tr("<b>Note:</b> any action done here are not persistent and not changes your config files.") << "</small>\r\n<br>\r\n";
-
-		auto loglevel = i2p::log::Logger().GetLogLevel();
-		s << "<b>" << tr("Logging level") << "</b><br>\r\n";
-		s << "  <a class=\"button" << (loglevel == eLogNone     ? " selected" : "") << "\" href=\"" << webroot << "?cmd=" << HTTP_COMMAND_LOGLEVEL << "&level=none&token=" << token << "\"> none </a> \r\n";
-		s << "  <a class=\"button" << (loglevel == eLogCritical ? " selected" : "") << "\" href=\"" << webroot << "?cmd=" << HTTP_COMMAND_LOGLEVEL << "&level=critical&token=" << token << "\"> critical </a> \r\n";
-		s << "  <a class=\"button" << (loglevel == eLogError    ? " selected" : "") << "\" href=\"" << webroot << "?cmd=" << HTTP_COMMAND_LOGLEVEL << "&level=error&token=" << token << "\"> error </a> \r\n";
-		s << "  <a class=\"button" << (loglevel == eLogWarning  ? " selected" : "") << "\" href=\"" << webroot << "?cmd=" << HTTP_COMMAND_LOGLEVEL << "&level=warn&token=" << token << "\"> warn </a> \r\n";
-		s << "  <a class=\"button" << (loglevel == eLogInfo     ? " selected" : "") << "\" href=\"" << webroot << "?cmd=" << HTTP_COMMAND_LOGLEVEL << "&level=info&token=" << token << "\"> info </a> \r\n";
-		s << "  <a class=\"button" << (loglevel == eLogDebug    ? " selected" : "") << "\" href=\"" << webroot << "?cmd=" << HTTP_COMMAND_LOGLEVEL << "&level=debug&token=" << token << "\"> debug </a><br>\r\n<br>\r\n";
-
-		uint32_t maxTunnels = i2p::tunnel::tunnels.GetMaxNumTransitTunnels ();
-		s << "<b>" << tr("Transit tunnels limit") << "</b><br>\r\n";
-		s << "<form method=\"get\" action=\"" << webroot << "\">\r\n";
-		s << "  <input type=\"hidden\" name=\"cmd\" value=\"" << HTTP_COMMAND_LIMITTRANSIT << "\">\r\n";
-		s << "  <input type=\"hidden\" name=\"token\" value=\"" << token << "\">\r\n";
-		s << "  <input type=\"number\" min=\"2\" max=\"" << TRANSIT_TUNNELS_LIMIT <<"\" name=\"limit\" value=\"" << maxTunnels << "\">\r\n";
-		s << "  <button type=\"submit\">" << tr("Change") << "</button>\r\n";
-		s << "</form>\r\n<br>\r\n";
-
-		// get current used language
-		std::string currLang = i2p::client::context.GetLanguage ()->GetLanguage();
-
-		s << "<b>"
-		  << tr("Change language")
-		  << "</b><br>\r\n"
-		  << "<form method=\"get\" action=\"" << webroot << "\">\r\n"
-		  << "  <input type=\"hidden\" name=\"cmd\" value=\"" << HTTP_COMMAND_SETLANGUAGE << "\">\r\n"
-		  << "  <input type=\"hidden\" name=\"token\" value=\"" << token << "\">\r\n"
-		  << "  <select name=\"lang\" id=\"lang\">\r\n";
-
-		for (const auto& it: i2p::i18n::languages)
-			s << "    <option value=\"" << it.first << "\"" << ((it.first.compare(currLang) == 0) ? " selected" : "") << ">" << it.second.LocaleName << "</option>\r\n";
-
-		s << "  </select>\r\n"
-		  << "  <button type=\"submit\">"
-		  << tr("Change")
-		  << "</button>\r\n"
-		  << "</form>\r\n<br>\r\n";
-
+		auto entries = i2p::log::Logger ().GetRecentLogs (maxLvl, 200);
+		s << "<section class=\"card\">\r\n"
+		  << "  <div class=\"card-title\"><span>Recent Router Logs (" << entries.size () << ")</span>"
+		  << "<span class=\"pill pill-muted\">Current level: " << LogLevelToString (i2p::log::Logger ().GetLogLevel ()) << "</span></div>\r\n"
+		  << "  <div class=\"actions-row\" style=\"margin-bottom:12px\">\r\n"
+		  << "    <a class=\"btn btn-sm" << (filterLevel.empty () || filterLevel == "all" ? " selected" : "") << "\" href=\"" << webroot << "?page=" << HTTP_PAGE_LOGS << "\">All</a>\r\n"
+		  << "    <a class=\"btn btn-sm" << (filterLevel == "error" ? " selected" : "") << "\" href=\"" << webroot << "?page=" << HTTP_PAGE_LOGS << "&level=error\">Error+</a>\r\n"
+		  << "    <a class=\"btn btn-sm" << (filterLevel == "warn" ? " selected" : "") << "\" href=\"" << webroot << "?page=" << HTTP_PAGE_LOGS << "&level=warn\">Warn+</a>\r\n"
+		  << "    <a class=\"btn btn-sm" << (filterLevel == "info" ? " selected" : "") << "\" href=\"" << webroot << "?page=" << HTTP_PAGE_LOGS << "&level=info\">Info+</a>\r\n"
+		  << "    <input id=\"log-search\" type=\"text\" placeholder=\"Filter text...\" style=\"flex:1;min-width:160px\">\r\n"
+		  << "    <form class=\"inline-form\" method=\"post\" action=\"" << webroot << "\">\r\n"
+		  << "      <input type=\"hidden\" name=\"cmd\" value=\"" << HTTP_COMMAND_CLEAR_LOGS << "\">\r\n"
+		  << "      <input type=\"hidden\" name=\"token\" value=\"" << token << "\">\r\n"
+		  << "      <button type=\"submit\" class=\"btn btn-sm\">Clear buffer</button>\r\n"
+		  << "    </form>\r\n"
+		  << "  </div>\r\n"
+		  << "  <div id=\"log-box\" class=\"log-box\">\r\n";
+		if (entries.empty ())
+		{
+			s << "    <div style=\"padding:16px;color:var(--text-muted)\">No log entries captured yet for this filter.</div>\r\n";
+		}
+		else
+		{
+			for (auto it = entries.rbegin (); it != entries.rend (); ++it)
+			{
+				struct tm caltime;
+#ifdef _WIN32
+				localtime_s (&caltime, &it->timestamp);
+#else
+				localtime_r (&it->timestamp, &caltime);
+#endif
+				char tbuf[16];
+				snprintf (tbuf, sizeof (tbuf), "%02d:%02d:%02d", caltime.tm_hour, caltime.tm_min, caltime.tm_sec);
+				std::string lvl = LogLevelToString (it->level);
+				s << "    <div class=\"log-row\"><span class=\"log-ts\">" << tbuf << "</span>"
+				  << "<span class=\"log-lvl log-lvl-" << lvl << "\">" << lvl << "</span>"
+				  << "<span class=\"log-msg\">" << HtmlEscape (it->text) << "</span></div>\r\n";
+			}
+		}
+		s << "  </div>\r\n"
+		  << "  <script>(function(){var inp=document.getElementById('log-search'),box=document.getElementById('log-box');"
+		  << "if(!inp||!box)return;inp.addEventListener('input',function(){var q=inp.value.toLowerCase();"
+		  << "var rows=box.querySelectorAll('.log-row');for(var i=0;i<rows.length;i++){rows[i].style.display=rows[i].textContent.toLowerCase().indexOf(q)>=0?'':'none';}});})();</script>\r\n"
+		  << "</section>\r\n";
 	}
 
 	void ShowTransitTunnels (std::stringstream& s)
@@ -1256,15 +2200,10 @@ namespace http {
 				auto [rpcPort, rpcPath] = findTunnelEndpoint(it.second-> GetName());
 				if (rpcPort && rpcPath.length() && it.second-> SupportsWeb()) {
 					auto webPath = rpcPath;
-					webPath.erase(webPath.size() - 4); // removing "/rpc" suffix
+					if (webPath.ends_with ("/rpc"))
+						webPath.erase(webPath.size() - 4); // removing "/rpc" suffix
 
-					std::string jsRedir = "this.href = location.protocol + '//' + location.hostname + ':' + " + std::to_string(rpcPort) + " + '" + webPath + "/web/'";
-
-					s << "<a href='http://localhost:" << rpcPort << webPath << "/web/' "
-					<< "target=\"_blank\" rel=\"noopener noreferrer\" "
-					<< "onmouseover=\"" << jsRedir << "\" "
-					<< "onclick=\"" << jsRedir << "\">"
-					<< " | Web Panel</a>";
+					s << " <a " << BuildTorrentsWebLinkAttrs (rpcPort, webPath) << "> | Web Panel</a>";
 				}
 				s << "</div>\r\n"<< std::endl;
 			}
@@ -1324,7 +2263,39 @@ namespace http {
 		if (ret == 0)
 			return false; /* need more data */
 
-		HandleRequest (request);
+		std::string_view body;
+		if (request.method == "POST")
+		{
+			size_t contentLen = 0;
+			auto clHeader = request.GetHeader ("Content-Length");
+			if (!clHeader.empty ())
+			{
+				try
+				{
+					unsigned long parsed = std::stoul (clHeader);
+					if (parsed > HTTP_CONNECTION_BUFFER_SIZE - (size_t)ret)
+					{
+						HTTPRes res;
+						res.code = 413;
+						SendReply (std::move (res), "Request entity too large", "text/plain");
+						return true;
+					}
+					contentLen = (size_t)parsed;
+				}
+				catch (const std::exception&)
+				{
+					HTTPRes res;
+					res.code = 400;
+					SendReply (std::move (res), "Invalid Content-Length", "text/plain");
+					return true;
+				}
+			}
+			if (m_BufferLen < (size_t)ret + contentLen)
+				return false; /* wait for complete POST body */
+			body = std::string_view (m_Buffer + ret, contentLen);
+		}
+
+		HandleRequest (request, body);
 		return true; /* reply dispatched; Terminate will close socket on write completion */
 	}
 
@@ -1357,10 +2328,10 @@ namespace http {
 		return false;
 	}
 
-	void HTTPConnection::HandleRequest (const HTTPReq & req)
+	void HTTPConnection::HandleRequest (const HTTPReq & req, std::string_view body)
 	{
 		HTTPRes res;
-		LogPrint(eLogDebug, "HTTPServer: Request: ", req.uri);
+		LogPrint(eLogDebug, "HTTPServer: Request: ", req.method, " ", req.uri);
 
 		if (needAuth && !CheckAuth(req))
 		{
@@ -1390,22 +2361,113 @@ namespace http {
 			}
 		}
 
-		// HTML head start
+		std::map<std::string, std::string> queryParams;
+		URL parsedUrl;
+		parsedUrl.parse (req.uri);
+		parsedUrl.parse_query (queryParams);
+		std::string page = queryParams.count ("page") ? queryParams["page"] : "";
+
+		if (page == HTTP_PAGE_API_STATS)
+		{
+			res.code = 200;
+			HandleApiStats (res);
+			return;
+		}
+
+		bool isCommand = (req.method == "POST") || (queryParams.count ("cmd") > 0);
+		std::string activePage = isCommand ? std::string (HTTP_PAGE_COMMANDS) : page;
+
 		res.code = 200;
 		std::stringstream s;
-		ShowPageHead (s);
-		if (req.uri.find ("page=") != std::string::npos)
+		ShowPageHead (s, activePage);
+		if (isCommand)
+			HandleCommand (req, body, res, s);
+		else if (!page.empty ())
 			HandlePage (req, res, s);
-		else if (req.uri.find ("cmd=") != std::string::npos)
-			HandleCommand (req, res, s);
 		else
-		{
 			ShowStatus (s, true, i2p::http::OutputFormatEnum::forWebConsole);
-			res.add_header("Refresh", "10");
-		}
 		ShowPageTail (s);
 
 		SendReply (std::move (res), s.str ());
+	}
+
+	void HTTPConnection::HandleApiStats (HTTPRes& res)
+	{
+		auto health = EvaluateRouterHealth ();
+		auto procStats = GetProcessStats ();
+		auto tsum = GetTorrentsSummary ();
+		auto history = GetMetricsHistory ();
+
+		std::stringstream upStr, net4Str, net6Str;
+		ShowUptime (upStr, i2p::context.GetUptime ());
+		if (i2p::context.SupportsV4 () || i2p::context.GetStatus () != eRouterStatusUnknown)
+			ShowNetworkStatus (net4Str, i2p::context.GetStatus (), i2p::context.GetTesting (), i2p::context.GetError ());
+		if (i2p::context.SupportsV6 ())
+			ShowNetworkStatus (net6Str, i2p::context.GetStatusV6 (), i2p::context.GetTestingV6 (), i2p::context.GetErrorV6 ());
+
+		std::ostringstream j;
+		j.imbue (std::locale::classic ());
+		j << std::fixed << std::setprecision (2);
+		j << "{";
+		j << "\"version\":\"" << JsonEscape (VERSION) << "\",";
+		j << "\"uptime\":" << i2p::context.GetUptime () << ",";
+		j << "\"uptimeStr\":\"" << JsonEscape (upStr.str ()) << "\",";
+		j << "\"net4\":\"" << JsonEscape (net4Str.str ()) << "\",";
+		j << "\"net6\":\"" << JsonEscape (net6Str.str ()) << "\",";
+		j << "\"inKBps\":" << ((double)i2p::transport::transports.GetInBandwidth15s () / 1024.0) << ",";
+		j << "\"outKBps\":" << ((double)i2p::transport::transports.GetOutBandwidth15s () / 1024.0) << ",";
+		j << "\"transitKBps\":" << ((double)i2p::transport::transports.GetTransitBandwidth15s () / 1024.0) << ",";
+		j << "\"totalIn\":" << i2p::transport::transports.GetTotalReceivedBytes () << ",";
+		j << "\"totalOut\":" << i2p::transport::transports.GetTotalSentBytes () << ",";
+		j << "\"totalTransit\":" << i2p::transport::transports.GetTotalTransitTransmittedBytes () << ",";
+		j << "\"bwLimit\":" << i2p::context.GetBandwidthLimit () << ",";
+		j << "\"shareRatio\":" << i2p::context.GetShareRatio () << ",";
+		j << "\"tcsr\":" << i2p::tunnel::tunnels.GetPreciseTunnelCreationSuccessRate () << ",";
+		j << "\"totalTcsr\":" << i2p::tunnel::tunnels.GetTotalTunnelCreationSuccessRate () << ",";
+		j << "\"peers\":" << i2p::transport::transports.GetNumPeers () << ",";
+		j << "\"routers\":" << i2p::data::netdb.GetNumRouters () << ",";
+		j << "\"floodfills\":" << i2p::data::netdb.GetNumFloodfills () << ",";
+		j << "\"leasesets\":" << i2p::data::netdb.GetNumLeaseSets () << ",";
+		j << "\"clientTunnels\":" << (i2p::tunnel::tunnels.CountInboundTunnels () + i2p::tunnel::tunnels.CountOutboundTunnels ()) << ",";
+		j << "\"transitTunnels\":" << i2p::tunnel::tunnels.CountTransitTunnels () << ",";
+		j << "\"maxTransit\":" << i2p::tunnel::tunnels.GetMaxNumTransitTunnels () << ",";
+		j << "\"congestion\":" << i2p::tunnel::tunnels.GetCongestionLevel () << ",";
+		j << "\"queue\":" << i2p::tunnel::tunnels.GetQueueSize () << ",";
+		j << "\"tbmQueue\":" << i2p::tunnel::tunnels.GetTBMQueueSize () << ",";
+		j << "\"rssKB\":" << procStats.rssKB << ",";
+		j << "\"openFds\":" << procStats.openFds << ",";
+		j << "\"torrents\":{\"enabled\":" << (tsum.enabled ? "true" : "false")
+		  << ",\"total\":" << tsum.total
+		  << ",\"downloading\":" << tsum.downloading
+		  << ",\"seeding\":" << tsum.seeding
+		  << ",\"downBps\":" << tsum.downBps
+		  << ",\"upBps\":" << tsum.upBps << "},";
+		j << "\"health\":{\"overall\":\"" << JsonEscape (health.overall)
+		  << "\",\"headline\":\"" << JsonEscape (health.headline)
+		  << "\",\"summary\":\"" << JsonEscape (health.summary) << "\",\"checks\":[";
+		for (size_t i = 0; i < health.checks.size (); ++i)
+		{
+			if (i) j << ",";
+			j << "{\"label\":\"" << JsonEscape (health.checks[i].label)
+			  << "\",\"status\":\"" << JsonEscape (health.checks[i].status)
+			  << "\",\"detail\":\"" << JsonEscape (health.checks[i].detail) << "\"}";
+		}
+		j << "]},\"history\":[";
+		for (size_t i = 0; i < history.size (); ++i)
+		{
+			if (i) j << ",";
+			j << "{\"ts\":" << history[i].ts
+			  << ",\"in\":" << history[i].inKBps
+			  << ",\"out\":" << history[i].outKBps
+			  << ",\"tr\":" << history[i].transitKBps
+			  << ",\"tcsr\":" << history[i].tcsr
+			  << ",\"peers\":" << history[i].peers
+			  << ",\"ttun\":" << history[i].transitTunnels << "}";
+		}
+		j << "]}";
+
+		res.add_header ("Cache-Control", "no-store");
+		SendReply (std::move (res), j.str (), "application/json; charset=utf-8");
 	}
 
 	std::unordered_map<uint32_t, uint32_t> HTTPConnection::m_Tokens;
@@ -1474,20 +2536,27 @@ namespace http {
 			ShowI2PTunnels (s);
 		else if (page == HTTP_PAGE_LEASESETS)
 			ShowLeasesSets(s);
-        	else {
+		else if (page == HTTP_PAGE_LOGS)
+		{
+			uint32_t token = CreateToken ();
+			ShowLogs (s, token, params["level"]);
+		}
+		else {
 			res.code = 400;
 			ShowError(s, std::string (tr("Unknown page")) + ": " + HtmlEscape (page));
 			return;
 		}
 	}
 
-	void HTTPConnection::HandleCommand (const HTTPReq& req, HTTPRes& res, std::stringstream& s)
+	void HTTPConnection::HandleCommand (const HTTPReq& req, std::string_view body, HTTPRes& res, std::stringstream& s)
 	{
 		std::map<std::string, std::string> params;
 		URL url;
 
 		url.parse(req.uri);
 		url.parse_query(params);
+		if (!body.empty ())
+			ParseFormUrlEncoded (body, params);
 
 		std::string webroot; i2p::config::GetOption("http.webroot", webroot);
 		std::string redirect = std::to_string(COMMAND_REDIRECT_TIMEOUT) + "; url=" + webroot + "?page=commands";
@@ -1707,8 +2776,117 @@ namespace http {
 		{
 			std::string theme; i2p::config::GetOption("http.theme", theme);
 
-			if (theme != "light" && theme != "black" && theme !="white") LoadExtCSS(theme);
+			if (theme != "light" && theme != "dark" && theme != "system" && theme != "black" && theme != "white") LoadExtCSS(theme);
 			else LoadExtCSS();
+		}
+		else if (cmd == HTTP_COMMAND_RESEED)
+		{
+			i2p::data::netdb.RequestReseed ();
+		}
+		else if (cmd == HTTP_COMMAND_CLEAR_LOGS)
+		{
+			i2p::log::Logger ().ClearRecentLogs ();
+			redirect = "1; url=" + webroot + "?page=" + HTTP_PAGE_LOGS;
+		}
+		else if (cmd == HTTP_COMMAND_RESET_SETTINGS)
+		{
+			if (!ResetWebconsoleOverrides ())
+			{
+				s << "<div class=\"notice notice-err\"><strong>" << tr("ERROR") << ":</strong> Failed to remove saved overrides file.</div>\r\n";
+				s << "<a class=\"btn\" href=\"" << webroot << "?page=commands\">" << tr("Back to commands list") << "</a>\r\n";
+				return;
+			}
+		}
+		else if (cmd == HTTP_COMMAND_SAVE_SETTINGS)
+		{
+			std::string validationErr;
+			try
+			{
+				if (params.count ("bandwidth") && !params["bandwidth"].empty ())
+				{
+					int bw = std::stoi (params["bandwidth"]);
+					if (bw < 12 || bw > 1000000) validationErr = "Bandwidth must be between 12 and 1000000 KB/s.";
+					else i2p::context.SetBandwidth (bw);
+				}
+				if (validationErr.empty () && params.count ("share") && !params["share"].empty ())
+				{
+					int sh = std::stoi (params["share"]);
+					if (sh < 0 || sh > 100) validationErr = "Share ratio must be between 0 and 100%.";
+					else i2p::context.SetShareRatio (sh);
+				}
+				if (validationErr.empty () && params.count ("accept_transit"))
+				{
+					i2p::context.SetAcceptsTunnels (params["accept_transit"] == "1");
+				}
+				if (validationErr.empty () && params.count ("limit") && !params["limit"].empty ())
+				{
+					uint32_t lim = std::stoul (params["limit"]);
+					if (lim < 2 || lim > TRANSIT_TUNNELS_LIMIT)
+						validationErr = "Transit tunnels limit out of range.";
+					else
+						i2p::tunnel::tunnels.SetMaxNumTransitTunnels (lim);
+				}
+				if (validationErr.empty () && params.count ("floodfill"))
+				{
+					i2p::context.SetFloodfill (params["floodfill"] == "1");
+				}
+				if (validationErr.empty () && params.count ("loglevel") && !params["loglevel"].empty ())
+				{
+					SetLogLevel (params["loglevel"]);
+				}
+				if (validationErr.empty () && params.count ("theme") && !params["theme"].empty ())
+				{
+					const auto& th = params["theme"];
+					if (th == "system" || th == "dark" || th == "light" || th == "black" || th == "white")
+						i2p::config::SetOption ("http.theme", th);
+				}
+				if (validationErr.empty () && params.count ("lang") && !params["lang"].empty ())
+				{
+					const auto& lang = params["lang"];
+					if (i2p::i18n::languages.find (lang) != i2p::i18n::languages.end ())
+					{
+						std::string currLang = i2p::client::context.GetLanguage ()->GetLanguage ();
+						if (currLang != lang) i2p::i18n::SetLanguage (lang);
+					}
+				}
+				if (validationErr.empty () && params.count ("show_total_tcsr"))
+				{
+					bool show = (params["show_total_tcsr"] == "1");
+					i2p::config::SetOption ("http.showTotalTCSR", show);
+				}
+				if (validationErr.empty () && params.count ("refresh") && !params["refresh"].empty ())
+				{
+					int r = std::stoi (params["refresh"]);
+					if (r == 0 || r == 5 || r == 10 || r == 30)
+						g_RefreshInterval.store (r);
+				}
+			}
+			catch (const std::exception&)
+			{
+				validationErr = "One or more numeric fields contained an invalid value.";
+			}
+
+			if (!validationErr.empty ())
+			{
+				res.code = 400;
+				s << "<div class=\"notice notice-err\"><strong>" << tr("ERROR") << ":</strong> " << HtmlEscape (validationErr) << "</div>\r\n";
+				s << "<a class=\"btn\" href=\"" << webroot << "?page=commands\">" << tr("Back to commands list") << "</a>\r\n";
+				return;
+			}
+
+			bool persist = (params.count ("persist") && params["persist"] == "1");
+			bool savedOk = true;
+			if (persist)
+				savedOk = SaveWebconsoleOverrides ();
+
+			s << "<section class=\"card\"><div class=\"notice " << (savedOk ? "notice-ok" : "notice-err") << "\"><strong>"
+			  << tr("SUCCESS") << ":</strong> Settings applied live"
+			  << (persist ? (savedOk ? " and saved to webconsole.conf." : ", but saving webconsole.conf failed (check datadir permissions).") : " (runtime only, not persisted).")
+			  << "</div>\r\n"
+			  << "<a class=\"btn btn-primary\" href=\"" << webroot << "?page=commands\">Back to settings</a> "
+			  << "<a class=\"btn\" href=\"" << webroot << "\">Dashboard</a></section>\r\n";
+			res.add_header("Refresh", redirect.c_str());
+			return;
 		}
 		else
 		{
@@ -1717,18 +2895,21 @@ namespace http {
 			return;
 		}
 
-		s << "<b>" << tr("SUCCESS") << "</b>:&nbsp;" << tr("Command accepted") << "<br><br>\r\n";
-		s << "<a href=\"" << webroot << "?page=commands\">" << tr("Back to commands list") << "</a><br>\r\n";
-		s << "<p>" << tr("You will be redirected in %d seconds", COMMAND_REDIRECT_TIMEOUT) << "</b>";
+		s << "<section class=\"card\"><div class=\"notice notice-ok\"><strong>" << tr("SUCCESS") << ":</strong>&nbsp;" << tr("Command accepted") << "</div>\r\n";
+		s << "<a class=\"btn btn-primary\" href=\"" << webroot << "?page=commands\">" << tr("Back to commands list") << "</a> ";
+		s << "<a class=\"btn\" href=\"" << webroot << "\">" << tr("Main page") << "</a>\r\n";
+		s << "<p class=\"field-hint\">" << tr("You will be redirected in %d seconds", COMMAND_REDIRECT_TIMEOUT) << "</p></section>";
 		res.add_header("Refresh", redirect.c_str());
 	}
 
-	void HTTPConnection::SendReply (HTTPRes&& reply, std::string_view content)
+	void HTTPConnection::SendReply (HTTPRes&& reply, std::string_view content, std::string_view contentType)
 	{
 		reply.add_header("X-Frame-Options", "SAMEORIGIN");
 		reply.add_header("X-Content-Type-Options", "nosniff");
 		reply.add_header("X-XSS-Protection", "1; mode=block");
-		reply.add_header("Content-Type", "text/html");
+		reply.add_header("Connection", "close");
+		reply.add_header("Content-Type", std::string (contentType));
+		reply.add_header("Content-Length", std::to_string (content.size ()));
 		reply.body = content;
 
 		m_SendBuffer = reply.to_string();
@@ -1739,6 +2920,7 @@ namespace http {
 	HTTPServer::HTTPServer (const std::string& address, int port):
 		m_IsRunning (false), m_Thread (nullptr), m_Work (m_Service.get_executor ()),
 		m_Acceptor (m_Service, boost::asio::ip::tcp::endpoint (boost::asio::ip::make_address(address), port)),
+		m_MetricsTimer (m_Service),
 		m_Hostname(address)
 	{
 	}
@@ -1750,6 +2932,8 @@ namespace http {
 
 	void HTTPServer::Start ()
 	{
+		LoadWebconsoleOverrides ();
+
 		bool needAuth;    i2p::config::GetOption("http.auth", needAuth);
 		std::string user; i2p::config::GetOption("http.user", user);
 		std::string pass; i2p::config::GetOption("http.pass", pass);
@@ -1768,12 +2952,27 @@ namespace http {
 			LogPrint(eLogInfo, "HTTPServer: Password set to ", pass);
 		}
 
+		RecordMetricsSample ();
 		m_IsRunning = true;
 		m_Thread.reset (new std::thread (std::bind (&HTTPServer::Run, this)));
 		m_Acceptor.listen ();
 		Accept ();
+		ScheduleMetricsSample ();
 
 		LoadExtCSS();
+	}
+
+	void HTTPServer::ScheduleMetricsSample ()
+	{
+		m_MetricsTimer.expires_after (std::chrono::seconds (10));
+		m_MetricsTimer.async_wait ([this](const boost::system::error_code& ec)
+		{
+			if (!ec && m_IsRunning)
+			{
+				RecordMetricsSample ();
+				ScheduleMetricsSample ();
+			}
+		});
 	}
 
 	void HTTPServer::Stop ()
@@ -1781,6 +2980,7 @@ namespace http {
 		m_IsRunning = false;
 
 		boost::system::error_code ec;
+		m_MetricsTimer.cancel ();
 		m_Acceptor.cancel(ec);
 		if (ec)
 			LogPrint (eLogDebug, "HTTPServer: Error while cancelling operations on acceptor: ", ec.message ());

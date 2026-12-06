@@ -112,6 +112,7 @@ namespace data
 			void PostDatabaseSearchReplyMsg (std::shared_ptr<const I2NPMessage> msg); // to NetdbReq thread
 
 			void Reseed ();
+			void RequestReseed () { m_ReseedRequested.store (true, std::memory_order_relaxed); m_Queue.WakeUp (); }
 			Families& GetFamilies () { return m_Families; };
 
 			// for web interface
@@ -188,6 +189,7 @@ namespace data
 			DHTTable m_Floodfills;
 
 			bool m_IsRunning;
+			std::atomic<bool> m_ReseedRequested { false };
 			std::thread * m_Thread;
 			i2p::util::Queue<std::shared_ptr<const I2NPMessage> > m_Queue; // of I2NPDatabaseStoreMsg
 

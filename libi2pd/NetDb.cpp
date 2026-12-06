@@ -170,6 +170,8 @@ namespace data
 					}
 				}
 				if (!m_IsRunning) break;
+				if (m_ReseedRequested.exchange (false))
+					Reseed ();
 				if (!i2p::transport::transports.IsOnline () || !i2p::transport::transports.IsRunning ())
 					continue; // don't manage netdb when offline or transports are not running
 

@@ -133,6 +133,7 @@ namespace garlic
 			uint32_t GetUptime () const; // in seconds
 			uint64_t GetLastUpdateTime () const { return m_LastUpdateTime; };
 			uint64_t GetBandwidthLimit () const { return m_BandwidthLimit; };
+			int GetShareRatio () const { return m_ShareRatio; };
 			uint64_t GetTransitBandwidthLimit () const { return (m_BandwidthLimit*m_ShareRatio)/100LL; };
 			bool GetTesting () const { return m_Testing; };
 			void SetTesting (bool testing);
