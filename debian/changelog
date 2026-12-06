@@ -1,6 +1,7 @@
 i2pd (3.0.0-1+deb13u1) trixie; urgency=high
 
-  * Security and reliability fixes:
+  * Synced with upstream PurpleI2P/i2pd openssl (21253219)
+  * Security, memory, and build hardening fixes:
     - Fix LeaseSet2::Update signature bypass and buf[-1] heap underflow
     - Bind NetDb LeaseSet/LeaseSet2 store key to derived store hash
     - Fix heap buffer overflow in CreateDatabaseStoreMsg
@@ -9,10 +10,11 @@ i2pd (3.0.0-1+deb13u1) trixie; urgency=high
     - Check X25519/ML-KEM/Ed25519ph return values and fix P-521 DER overflow
     - Fix OOB reads in Garlic, Streaming, I2CP, and SAM parsers
     - Fix async UAFs in NTCP2, Streaming, HTTPServer, HTTPProxy, and SOCKS
-    - Fix cross-thread data races in NetDb, Streaming, ClientContext, Torrents
+    - Fix cross-thread data races in NetDb, Streaming, SSU2, ClientContext, Torrents
     - Fix reflected XSS in HTTPProxy AddressHelper and Web Console
-    - Fix Torrents padding OOB write, unsafe name handling, and RPC CSRF
+    - Fix Torrents padding OOB write, unsafe name handling, piece buffer leak, RPC CSRF
     - Fix I2PControl blocking read deadlock, shutdown timers, Gzip cap, UPnP
+    - Pass CPPFLAGS in Makefile so Debian _FORTIFY_SOURCE=3 hardening is active
   * Torrents Web UI & RPC improvements:
     - Modern offline dark/light Web UI bundled in /usr/share/i2pd/torrents/web
     - Password-manager-compatible Sign-In modal and BitTorrent RPC/Password hash utility

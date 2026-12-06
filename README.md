@@ -1,131 +1,120 @@
-[![GitHub release](https://img.shields.io/github/release/PurpleI2P/i2pd.svg?label=latest%20release)](https://github.com/PurpleI2P/i2pd/releases/latest)
-[![Snapcraft release](https://snapcraft.io/i2pd/badge.svg)](https://snapcraft.io/i2pd)
-[![License](https://img.shields.io/github/license/PurpleI2P/i2pd.svg)](https://github.com/PurpleI2P/i2pd/blob/openssl/LICENSE)
-[![Packaging status](https://repology.org/badge/tiny-repos/i2pd.svg)](https://repology.org/project/i2pd/versions)
-[![Docker Pulls](https://img.shields.io/docker/pulls/purplei2p/i2pd)](https://hub.docker.com/r/purplei2p/i2pd)
-[![Github Downloads](https://img.shields.io/github/downloads/PurpleI2P/i2pd/total.svg)]()
-[![Crowdin](https://badges.crowdin.net/i2pd/localized.svg)](https://crowdin.com/project/i2pd)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/PurpleI2P/i2pd)
-*Note: i2pd for Android can be found in the [i2pd-android](https://github.com/PurpleI2P/i2pd-android) repository and with a Qt GUI in the [i2pd-qt](https://github.com/PurpleI2P/i2pd-qt) repository. For macOS, a GUI version can be found in the [gui-i2pd](https://github.com/MetanoicArmor/gui-i2pd) repository.*
+# i2pd (benerages/i2pd)
 
-i2pd
-====
+[![GitHub release](https://img.shields.io/github/v/release/benerages/i2pd?label=latest%20release)](https://github.com/benerages/i2pd/releases/latest)
+[![License](https://img.shields.io/github/license/benerages/i2pd)](https://github.com/benerages/i2pd/blob/openssl/LICENSE)
+[![Downloads](https://img.shields.io/github/downloads/benerages/i2pd/total)](https://github.com/benerages/i2pd/releases)
 
-[Русская версия](https://github.com/PurpleI2P/i2pd_docs_ru/blob/master/README.md)
+A security-hardened fork of **[PurpleI2P/i2pd](https://github.com/PurpleI2P/i2pd)** (the C++ I2P router daemon) with a modernized offline BitTorrent Web UI, salted SHA-256 RPC authentication, memory-leak fixes, and prebuilt **Debian 13 (`trixie`)** packages for **`amd64`** and **`arm64`**.
 
-i2pd (I2P Daemon) is a full-featured C++ implementation of I2P client.  
+I2P (Invisible Internet Protocol) is a universal anonymous network layer. All communications over I2P are anonymous and end-to-end encrypted without exposing real IP addresses.
 
-I2P (Invisible Internet Protocol) is a universal anonymous network layer.  
-All communications over I2P are anonymous and end-to-end encrypted, participants
-don't reveal their real IP addresses.  
+---
 
-I2P client is a software used for building and using anonymous I2P
-networks. Such networks are commonly used for anonymous peer-to-peer
-applications (filesharing, cryptocurrencies) and anonymous client-server
-applications (websites, instant messengers, chat-servers).  
+## What's Different in This Fork
 
-I2P allows people from all around the world to communicate and share information
-without restrictions.  
+Synced with upstream `PurpleI2P/i2pd` (`openssl` branch) plus:
 
-Features
---------
+* **Security & Concurrency Hardening**
+  * Cryptographic & NetDb fixes: `LeaseSet2::Update` signature validation before mutation, NetDb store-key binding (`AddLeaseSet`/`AddLeaseSet2`), fresh ephemeral keys per ECIES-X25519 NSR (no ChaCha20-Poly1305 key/nonce reuse), checked X25519/ML-KEM/Ed25519ph OpenSSL return values, P-521 DER buffer sizing, and removal of `buf[-1]` heap underflow.
+  * Protocol & memory safety: bounds checks across SSU2 ACK range caching, `CreateDatabaseStoreMsg`, Garlic/Streaming/I2CP/SAM parsers, async lifetime fixes (`NTCP2`, `Streaming`, `HTTPServer`, `HTTPProxy`, `SOCKS`), Gzip decompression cap, UPnP safety fixes, and non-blocking async I2PControl reads with timeout.
+  * Thread safety: synchronized `NetDb::m_RouterInfos`, `StreamingDestination::m_Streams`, `Stream::m_RemoteIdentity`, `SSU2Server::m_ConnectedRecently`, `ClientContext` tunnel maps, `TorrentsTunnel::m_Torrents`, and atomic daemon shutdown flags.
+  * Build hardening: passes `$(CPPFLAGS)` to the compiler so Debian's `-D_FORTIFY_SOURCE=3` and full hardening flags apply cleanly.
+* **Modern Offline Torrents Web UI & Password Utility**
+  * Zero-dependency dark/light Web UI bundled directly into `/usr/share/i2pd/torrents/web/` (overridable via `<datadir>/torrents/web`), with no external CDNs or network leaks.
+  * Drag-and-drop `.torrent` uploads, multi-line Magnet/InfoHash modal, search & status filters, bulk actions (*Start / Pause / Verify / Reannounce / Copy Magnet / Delete*), tabbed details drawer (interactive Bar/Grid piece map, Files, Peers, Trackers + Add Tracker), and real disk free-space reporting.
+  * **Password-manager & BitTorrent-client compatible auth:** standards-compliant `<form>` Sign-In modal (`autocomplete="username"` / `autocomplete="current-password"` for Bitwarden, KeePassXC, 1Password, and browser managers), constant-time HTTP Basic Auth (`CRYPTO_memcmp`), optional salted `sha256:<salt>:<hash>` passwords in `tunnels.conf`, built-in offline **RPC / Pass** generator modal, and cross-origin CSRF protection.
+* **Torrents Memory Usage Fix**
+  * Releases buffers of abandoned incomplete torrent pieces and prioritizes partially downloaded pieces to prevent unbounded memory growth.
 
-* Distributed anonymous networking framework  
-* End-to-end encrypted communications  
-* Small footprint, simple dependencies, fast performance  
-* Rich set of APIs for developers of secure applications  
+---
 
-Resources
----------
+## Installing on Debian 13 (`trixie`)
 
-* [Website](http://i2pd.website)
-* [Documentation](https://i2pd.readthedocs.io/en/latest/)
-* [Wiki](https://github.com/PurpleI2P/i2pd/wiki)
-* [Tickets/Issues](https://github.com/PurpleI2P/i2pd/issues)
-* [Specifications](https://geti2p.net/spec)
-* [Twitter](https://twitter.com/hashtag/i2pd)
+Download the latest `.deb` for your architecture from the [Releases](https://github.com/benerages/i2pd/releases/latest) page:
 
-Installing
-----------
+```bash
+# x86_64 (amd64)
+sudo apt install ./i2pd_*_amd64.deb
 
-The easiest way to install i2pd is by using precompiled packages and binaries.
-You can fetch most of them on [release](https://github.com/PurpleI2P/i2pd/releases/latest) page.  
-Please see [documentation](https://i2pd.readthedocs.io/en/latest/user-guide/install/) for more info.
+# ARM64 / aarch64 (Raspberry Pi, ARM servers)
+sudo apt install ./i2pd_*_arm64.deb
+```
 
-Building
---------
-See [documentation](https://i2pd.readthedocs.io/en/latest/) for how to build
-i2pd from source on your OS.  
+Both packages include UPnP support, OpenSSL 3.5 post-quantum (`ML-KEM`) support, Debian hardening flags (`hardening=+all` with `_FORTIFY_SOURCE=3`), and the bundled Torrents Web UI at `/usr/share/i2pd/torrents/web/`.
 
-note: i2pd with Qt GUI can be found in [i2pd-qt](https://github.com/PurpleI2P/i2pd-qt) repository and for android in [i2pd-android](https://github.com/PurpleI2P/i2pd-android) repository.
+---
 
+## Configuring the Torrents Web UI & RPC Auth
 
-Build instructions:
+Add a `torrents` tunnel section to `/etc/i2pd/tunnels.conf` (or `/etc/i2pd/tunnels.conf.d/torrents.conf`):
 
-* [unix](https://i2pd.readthedocs.io/en/latest/devs/building/unix/)
-* [windows](https://i2pd.readthedocs.io/en/latest/devs/building/windows/)
-* [iOS](https://i2pd.readthedocs.io/en/latest/devs/building/ios/)
-* [android](https://i2pd.readthedocs.io/en/latest/devs/building/android/)
+```ini
+[torrents]
+type = torrents
+torrentsdir = /var/lib/i2pd/torrents
+keys = torrents-keys.dat
+dht = true
+web = true
+rpcaddress = 127.0.0.1
+rpcport = 9091
+rpcauth = true
+rpcuser = i2p
+rpcpass = sha256:<salt>:<64-hex-sha256>
+```
 
+* Open `http://127.0.0.1:9091/web/` in your browser (visiting `/web` redirects automatically to `/web/`).
+* `rpcpass` accepts either a plaintext password or a salted SHA-256 hash (`sha256:<salt>:<hex>` where `hash = SHA256(salt + password)`). You can generate a ready-to-paste `tunnels.conf` snippet offline using the **RPC / Pass** button inside the Web UI, or from the shell:
+  ```bash
+  SALT=$(openssl rand -hex 8)
+  PASS="your-strong-password"
+  echo "rpcpass = sha256:${SALT}:$(printf '%s' "${SALT}${PASS}" | sha256sum | awk '{print $1}')"
+  ```
+* External Transmission-compatible clients (`transmission-remote`, `transgui`, `tremc`, Sonarr/Radarr) connect to `http://127.0.0.1:9091/rpc` using standard HTTP Basic Auth with your username and plaintext password.
 
-**Supported systems:**
+---
 
-* GNU/Linux (Debian, Ubuntu, etc) - [![Build on Ubuntu](https://github.com/PurpleI2P/i2pd/actions/workflows/build.yml/badge.svg)](https://github.com/PurpleI2P/i2pd/actions/workflows/build.yml)
-* CentOS, Fedora, Mageia - [![Build Status](https://copr.fedorainfracloud.org/coprs/supervillain/i2pd/package/i2pd-git/status_image/last_build.png)](https://copr.fedorainfracloud.org/coprs/supervillain/i2pd/package/i2pd-git/)
-* Alpine, ArchLinux, openSUSE, Gentoo, etc.
-* Windows - [![Build on Windows](https://github.com/PurpleI2P/i2pd/actions/workflows/build-windows.yml/badge.svg)](https://github.com/PurpleI2P/i2pd/actions/workflows/build-windows.yml)
-* Mac OS - [![Build on OSX](https://github.com/PurpleI2P/i2pd/actions/workflows/build-osx.yml/badge.svg)](https://github.com/PurpleI2P/i2pd/actions/workflows/build-osx.yml)
-* Docker image - [![Build containers](https://github.com/PurpleI2P/i2pd/actions/workflows/docker.yml/badge.svg)](https://github.com/PurpleI2P/i2pd/actions/workflows/docker.yml)
-* Snap - [![i2pd](https://snapcraft.io/i2pd/badge.svg)](https://snapcraft.io/i2pd) [![i2pd](https://snapcraft.io/i2pd/trending.svg?name=0)](https://snapcraft.io/i2pd)
-* FreeBSD - [![Build on FreeBSD](https://github.com/PurpleI2P/i2pd/actions/workflows/build-freebsd.yml/badge.svg)](https://github.com/PurpleI2P/i2pd/actions/workflows/build-freebsd.yml)
-* Android
-* iOS
+## Building from Source
 
-Using i2pd
-----------
+### Dependencies (Debian 13 / Ubuntu)
 
-See [documentation](https://i2pd.readthedocs.io/en/latest/user-guide/run/) and
-[example config file](https://github.com/PurpleI2P/i2pd/blob/openssl/contrib/i2pd.conf).
+```bash
+sudo apt install build-essential debhelper dpkg-dev quilt \
+  libboost-program-options-dev libboost-json-dev libboost-url-dev \
+  libminiupnpc-dev libssl-dev zlib1g-dev
+```
 
-Localization
-------------
+### Build Binary & Run Tests
 
-You can help us with translation i2pd to your language using Crowdin platform!
-Translation project can be found [here](https://crowdin.com/project/i2pd).
+```bash
+make -j"$(nproc)" USE_UPNP=yes
+make -C tests -j"$(nproc)" run
+```
 
-New languages can be requested on project's [discussion page](https://crowdin.com/project/i2pd/discussions).
+### Build Debian 13 `.deb` Packages (`amd64` & `arm64`)
 
-Current status: [![Crowdin](https://badges.crowdin.net/i2pd/localized.svg)](https://crowdin.com/project/i2pd)
+```bash
+# Apply Debian UPnP patch and build native amd64 .deb
+QUILT_PATCHES=debian/patches quilt push -a
+dpkg-buildpackage -b -us -uc -j"$(nproc)"
 
-No LLM/AI policy 
-----------------
+# Cross-build arm64 .deb on amd64 Debian 13
+sudo dpkg --add-architecture arm64 && sudo apt update
+sudo apt install crossbuild-essential-arm64 \
+  libboost-program-options-dev:arm64 libboost-json-dev:arm64 libboost-url-dev:arm64 \
+  libminiupnpc-dev:arm64 libssl-dev:arm64 zlib1g-dev:arm64
+CXX=aarch64-linux-gnu-g++ CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar \
+  dpkg-buildpackage -a arm64 -b -us -uc -j"$(nproc)"
+```
 
-No LLM/AI generated code for pull requests  
-No LLM/AI generated texts for issues  
+---
 
-Donations
----------
+## Links & Documentation
 
-**E-Mail**: ```i2porignal at yandex.com```
+* **Releases & Packages:** [github.com/benerages/i2pd/releases](https://github.com/benerages/i2pd/releases)
+* **Issues:** [github.com/benerages/i2pd/issues](https://github.com/benerages/i2pd/issues)
+* **Example Config:** [contrib/i2pd.conf](https://github.com/benerages/i2pd/blob/openssl/contrib/i2pd.conf) & [contrib/tunnels.conf](https://github.com/benerages/i2pd/blob/openssl/contrib/tunnels.conf)
+* **Upstream Project & Docs:** [PurpleI2P/i2pd](https://github.com/PurpleI2P/i2pd) · [i2pd.readthedocs.io](https://i2pd.readthedocs.io/en/latest/) · [I2P Specifications](https://geti2p.net/spec)
 
-**BTC**: ```3MDoGJW9TLMTCDGrR9bLgWXfm6sjmgy86f```
+## License
 
-**LTC**: ```LKQirrYrDeTuAPnpYq5y7LVKtywfkkHi59```
-
-**ETH**: ```0x9e5bac70d20d1079ceaa111127f4fb3bccce379d```
-
-**GST**: ```GbD2JSQHBHCKLa9WTHmigJRpyFgmBj4woG```
-
-**DASH**: ```Xw8YUrQpYzP9tZBmbjqxS3M97Q7v3vJKUF```
-
-**ZEC**: ```t1cTckLuXsr1dwVrK4NDzfhehss4NvMadAJ```
-
-**ANC**: ```AQJYweYYUqM1nVfLqfoSMpUMfzxvS4Xd7z```
-
-**XMR**: ```497pJc7X4xqKvcLBLpSUtRgWqMMyo24u4btCos3cak6gbMkpobgSU6492ztUcUBghyeHpYeczB55s38NpuHoH5WGNSPDRMH```
-
-License
--------
-
-This project is licensed under the BSD 3-clause license, which can be found in the file
-LICENSE in the root of the project source code.  
+This project is licensed under the BSD 3-clause license — see [LICENSE](https://github.com/benerages/i2pd/blob/openssl/LICENSE).
