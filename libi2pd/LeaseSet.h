@@ -93,6 +93,7 @@ namespace data
 			bool operator== (const LeaseSet& other) const
 			{ return m_BufferLen == other.m_BufferLen && !memcmp (m_Buffer, other.m_Buffer, m_BufferLen); };
 			virtual uint8_t GetStoreType () const { return NETDB_STORE_TYPE_LEASESET; };
+			virtual const IdentHash& GetStoreHash () const { return GetIdentHash (); };
 			virtual uint32_t GetPublishedTimestamp () const { return 0; }; // should be set for LeaseSet2 only
 			virtual std::shared_ptr<const i2p::crypto::Verifier> GetTransientVerifier () const { return nullptr; };
 			virtual bool IsPublishedEncrypted () const { return false; };
@@ -140,7 +141,7 @@ namespace data
 	 * validate lease set buffer signature and extract expiration timestamp
 	 * @returns true if the leaseset is well formed and signature is valid
 	 */
-	bool LeaseSetBufferValidate(const uint8_t * ptr, size_t sz, uint64_t & expires);
+	bool LeaseSetBufferValidate(const uint8_t * ptr, size_t sz, uint64_t & expires, const IdentHash * expectedIdent = nullptr);
 
 	const uint8_t NETDB_STORE_TYPE_STANDARD_LEASESET2 = 3;
 	const uint8_t NETDB_STORE_TYPE_ENCRYPTED_LEASESET2 = 5;
@@ -161,6 +162,10 @@ namespace data
 			LeaseSet2 (const uint8_t * buf, size_t len, std::shared_ptr<const BlindedPublicKey> key,
 				std::shared_ptr<LocalDestination> dest = nullptr, const uint8_t * secret = nullptr, CryptoKeyType preferredCrypto = CRYPTO_KEY_TYPE_ECIES_X25519_AEAD); // store type 5, called from local netdb only
 			uint8_t GetStoreType () const override { return m_StoreType; };
+			const IdentHash& GetStoreHash () const override
+			{
+				return (m_StoreType == NETDB_STORE_TYPE_ENCRYPTED_LEASESET2) ? m_StoreHash : GetIdentHash ();
+			};
 			uint32_t GetPublishedTimestamp () const override { return m_PublishedTimestamp; };
 			bool IsPublic () const { return m_IsPublic; };
 			bool IsPublishedEncrypted () const override { return m_IsPublishedEncrypted; };
@@ -197,6 +202,7 @@ namespace data
 			const CryptoKeyType m_PreferredEncryptionType;
 			std::shared_ptr<i2p::crypto::CryptoKeyEncryptor> m_Encryptor; // for standardLS2
 			i2p::util::Mapping m_Properties;
+			IdentHash m_StoreHash;
 	};
 
 	// also called from Streaming.cpp

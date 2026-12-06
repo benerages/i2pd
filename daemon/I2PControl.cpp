@@ -239,75 +239,51 @@ namespace client
 		}
 		else
 		{
-			bool isHtml = !memcmp (buf->data (), "POST", 4);
+			bool isHtml = bytes_transferred >= 4 && !memcmp (buf->data (), "POST", 4);
 			try
 			{
-				std::stringstream ss;
-				ss.write (buf->data (), bytes_transferred);
+				auto ss = std::make_shared<std::stringstream>();
+				ss->write (buf->data (), bytes_transferred);
 				if (isHtml)
 				{
 					std::string header;
 					size_t contentLength = 0;
-					while (!ss.eof () && header != "\r")
+					while (!ss->eof () && header != "\r")
 					{
-						std::getline(ss, header);
+						std::getline(*ss, header);
 						auto colon = header.find (':');
 						if (colon != std::string::npos && boost::iequals (header.substr (0, colon), "Content-Length"))
 							contentLength = std::stoi (header.substr (colon + 1));
 					}
-					if (ss.eof ())
+					if (ss->eof ())
 					{
 						LogPrint (eLogError, "I2PControl: Malformed request, HTTP header expected");
-						return; // TODO:
+						return;
 					}
 					if (contentLength > I2P_CONTROL_MAX_CONTENT_LENGTH)
 					{
 						LogPrint (eLogError, "I2PControl: Content-Length ", contentLength, " exceeds maximum allowed size");
 						return;
 					}
-					std::streamoff rem = contentLength + ss.tellg () - bytes_transferred; // more bytes to read
-					while (rem > 0) // read in chunks to prevent buffer overflow
+					std::streamoff rem = (std::streamoff)contentLength + ss->tellg () - (std::streamoff)bytes_transferred; // more bytes to read
+					if (rem > 0)
 					{
-						size_t toRead = std::min ((size_t)rem, buf->size ()); // don't exceed buffer size
-						bytes_transferred = boost::asio::read (*socket, boost::asio::buffer (buf->data (), toRead));
-						if (bytes_transferred == 0) break;
-						ss.write (buf->data (), bytes_transferred);
-						rem -= bytes_transferred;
+						auto timer = std::make_shared<boost::asio::steady_timer>(m_Service);
+						timer->expires_after (std::chrono::seconds (10));
+						timer->async_wait ([socket](const boost::system::error_code& ec)
+						{
+							if (!ec)
+							{
+								LogPrint (eLogWarning, "I2PControl: Body read timed out");
+								boost::system::error_code ignored;
+								socket->lowest_layer ().close (ignored);
+							}
+						});
+						ReadBodyAndProcess (socket, ss, buf, timer, (size_t)rem, isHtml);
+						return;
 					}
 				}
-				std::ostringstream response;
-				boost::property_tree::ptree pt;
-				boost::property_tree::read_json (ss, pt);
-
-				std::string id     = pt.get<std::string>("id");
-				std::string method = pt.get<std::string>("method");
-				auto it = m_MethodHandlers.find (method);
-				if (it != m_MethodHandlers.end ())
-				{
-					auto params = pt.get_child ("params");
-					if (method != "Authenticate" &&
-						!IsValidToken (params.get<std::string> ("Token", "")))
-					{
-						LogPrint (eLogWarning, "I2PControl: Invalid or missing token for method ", method);
-						response << "{\"id\":null,\"error\":";
-						response << "{\"code\":-32602,\"message\":\"Invalid or missing token\"},";
-						response << "\"jsonrpc\":\"2.0\"}\n";
-					}
-					else
-					{
-						response << "{\"id\":" << id << ",\"result\":{";
-						(this->*(it->second))(params, response);
-						response << "},\"jsonrpc\":\"2.0\"}\n";
-					}
-				}
-				else
-				{
-					LogPrint (eLogWarning, "I2PControl: Unknown method ", method);
-					response << "{\"id\":null,\"error\":";
-					response << "{\"code\":-32601,\"message\":\"Method not found\"},";
-					response << "\"jsonrpc\":\"2.0\"}\n";
-				}
-				SendResponse (socket, response, isHtml);
+				ProcessRequest (socket, ss, isHtml);
 			}
 			catch (std::exception& ex)
 			{
@@ -322,6 +298,88 @@ namespace client
 			{
 				LogPrint (eLogError, "I2PControl: Handle request unknown exception");
 			}
+		}
+	}
+
+	template<typename ssl_socket>
+	void I2PControlService::ReadBodyAndProcess (std::shared_ptr<ssl_socket> socket,
+		std::shared_ptr<std::stringstream> ss, std::shared_ptr<I2PControlBuffer> buf,
+		std::shared_ptr<boost::asio::steady_timer> timer, size_t rem, bool isHtml)
+	{
+		size_t toRead = std::min (rem, buf->size ());
+		boost::asio::async_read (*socket, boost::asio::buffer (buf->data (), toRead),
+			[this, socket, ss, buf, timer, rem, isHtml](const boost::system::error_code& ec, size_t n)
+			{
+				if (ec || n == 0)
+				{
+					timer->cancel ();
+					if (ec && ec != boost::asio::error::operation_aborted)
+						LogPrint (eLogError, "I2PControl: Body read error: ", ec.message ());
+					return;
+				}
+				ss->write (buf->data (), n);
+				if (rem > n)
+					ReadBodyAndProcess (socket, ss, buf, timer, rem - n, isHtml);
+				else
+				{
+					timer->cancel ();
+					ProcessRequest (socket, ss, isHtml);
+				}
+			});
+	}
+
+	template<typename ssl_socket>
+	void I2PControlService::ProcessRequest (std::shared_ptr<ssl_socket> socket,
+		std::shared_ptr<std::stringstream> ss, bool isHtml)
+	{
+		try
+		{
+			std::ostringstream response;
+			boost::property_tree::ptree pt;
+			boost::property_tree::read_json (*ss, pt);
+
+			std::string id     = pt.get<std::string>("id");
+			std::string method = pt.get<std::string>("method");
+			auto it = m_MethodHandlers.find (method);
+			if (it != m_MethodHandlers.end ())
+			{
+				auto params = pt.get_child ("params");
+				if (method != "Authenticate" &&
+					!IsValidToken (params.get<std::string> ("Token", "")))
+				{
+					LogPrint (eLogWarning, "I2PControl: Invalid or missing token for method ", method);
+					response << "{\"id\":null,\"error\":";
+					response << "{\"code\":-32602,\"message\":\"Invalid or missing token\"},";
+					response << "\"jsonrpc\":\"2.0\"}\n";
+				}
+				else
+				{
+					response << "{\"id\":" << id << ",\"result\":{";
+					(this->*(it->second))(params, response);
+					response << "},\"jsonrpc\":\"2.0\"}\n";
+				}
+			}
+			else
+			{
+				LogPrint (eLogWarning, "I2PControl: Unknown method ", method);
+				response << "{\"id\":null,\"error\":";
+				response << "{\"code\":-32601,\"message\":\"Method not found\"},";
+				response << "\"jsonrpc\":\"2.0\"}\n";
+			}
+			SendResponse (socket, response, isHtml);
+		}
+		catch (std::exception& ex)
+		{
+			LogPrint (eLogError, "I2PControl: Exception when handle request: ", ex.what ());
+			std::ostringstream response;
+			response << "{\"id\":null,\"error\":";
+			response << "{\"code\":-32700,\"message\":\"" << ex.what () << "\"},";
+			response << "\"jsonrpc\":\"2.0\"}\n";
+			SendResponse (socket, response, isHtml);
+		}
+		catch (...)
+		{
+			LogPrint (eLogError, "I2PControl: Handle request unknown exception");
 		}
 	}
 
@@ -456,7 +514,8 @@ namespace client
 		m_ShutdownTimer.async_wait (
 			[](const boost::system::error_code& ecode)
 			{
-				Daemon.running = 0;
+				if (!ecode)
+					Daemon.running = 0;
 			});
 	}
 
@@ -470,7 +529,8 @@ namespace client
 		m_ShutdownTimer.async_wait (
 			[](const boost::system::error_code& ecode)
 			{
-				Daemon.running = 0;
+				if (!ecode)
+					Daemon.running = 0;
 			});
 	}
 

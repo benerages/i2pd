@@ -104,11 +104,6 @@ namespace data
 			m_Requests->Stop ();
 		if (m_IsRunning)
 		{
-			if (m_PersistProfiles)
-				SaveProfiles ();
-			DeleteObsoleteProfiles ();
-			m_RouterInfos.clear ();
-			m_Floodfills.Clear ();
 			if (m_Thread)
 			{
 				m_IsRunning = false;
@@ -117,7 +112,23 @@ namespace data
 				delete m_Thread;
 				m_Thread = 0;
 			}
-			m_LeaseSets.clear();
+			if (m_PersistingRouters.valid ())
+				m_PersistingRouters.wait ();
+			if (m_PersistProfiles)
+				SaveProfiles ();
+			DeleteObsoleteProfiles ();
+			{
+				std::lock_guard<std::mutex> l(m_RouterInfosMutex);
+				m_RouterInfos.clear ();
+			}
+			{
+				std::lock_guard<std::mutex> l(m_FloodfillsMutex);
+				m_Floodfills.Clear ();
+			}
+			{
+				std::lock_guard<std::mutex> l(m_LeaseSetsMutex);
+				m_LeaseSets.clear ();
+			}
 		}
 		m_Requests = nullptr;
 	}
@@ -369,7 +380,7 @@ namespace data
 		{
 			// we update only is existing LeaseSet is not LeaseSet2
 			uint64_t expires;
-			if(LeaseSetBufferValidate(buf, len, expires))
+			if(LeaseSetBufferValidate(buf, len, expires, &ident))
 			{
 				if(it->second->GetExpirationTime() < expires)
 				{
@@ -387,7 +398,7 @@ namespace data
 		else
 		{
 			auto leaseSet = std::make_shared<LeaseSet> (buf, len, false); // we don't need leases in netdb
-			if (leaseSet->IsValid ())
+			if (leaseSet->IsValid () && leaseSet->GetStoreHash () == ident)
 			{
 				if (CheckLogLevel (eLogInfo))
 					LogPrint (eLogInfo, "NetDb: LeaseSet added: ", ident.ToBase32());
@@ -403,7 +414,7 @@ namespace data
 	bool NetDb::AddLeaseSet2 (const IdentHash& ident, const uint8_t * buf, int len, uint8_t storeType)
 	{
 		auto leaseSet = std::make_shared<LeaseSet2> (storeType, buf, len, false); // we don't need leases in netdb
-		if (leaseSet->IsValid ())
+		if (leaseSet->IsValid () && leaseSet->GetStoreHash () == ident)
 		{
 			std::lock_guard<std::mutex> lock(m_LeaseSetsMutex);
 			auto it = m_LeaseSets.find(ident);
@@ -669,7 +680,14 @@ namespace data
 		std::list<std::string> removeFromDisk;
 
 		auto own = i2p::context.GetSharedRouterInfo ();
-		for (auto [ident, r]: m_RouterInfos)
+		std::vector<std::pair<IdentHash, std::shared_ptr<RouterInfo> > > routerInfosSnapshot;
+		{
+			std::lock_guard<std::mutex> l(m_RouterInfosMutex);
+			routerInfosSnapshot.reserve (m_RouterInfos.size ());
+			for (const auto& it: m_RouterInfos)
+				routerInfosSnapshot.emplace_back (it.first, it.second);
+		}
+		for (auto& [ident, r]: routerInfosSnapshot)
 		{
 			if (!r || r == own) continue; // skip own
 			if (r->IsBufferScheduledToDelete ()) // from previous SaveUpdated, we assume m_PersistingRouters complete

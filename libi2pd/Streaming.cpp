@@ -287,6 +287,8 @@ namespace stream
 
 		if (receivedSeqn == m_LastReceivedSequenceNumber + 1)
 		{
+			// Save SYN flag before ProcessPacket, which may delete/recycle empty packets
+			bool isSYN = packet->IsSYN ();
 			// we have received next in sequence message
 			ProcessPacket (packet);
 			if (m_Status == eStreamStatusTerminated) return;
@@ -319,7 +321,7 @@ namespace stream
 					ScheduleAck (ackTimeout);
 				}
 			}
-			else if (packet->IsSYN ())
+			else if (isSYN)
 				// we have to send SYN back to incoming connection
 				SendBuffer (); // also sets m_IsOpen
 		}
@@ -530,7 +532,7 @@ namespace stream
 		if (flags & PACKET_FLAG_FROM_INCLUDED)
 		{
 			verified = false;
-			if (m_RemoteLeaseSet) m_RemoteIdentity = m_RemoteLeaseSet->GetIdentity ();
+			if (m_RemoteLeaseSet) SetRemoteIdentity (m_RemoteLeaseSet->GetIdentity ());
 			if (!m_RemoteIdentity)
 			{
 				auto identity = std::make_shared<i2p::data::IdentityEx>();
@@ -539,7 +541,7 @@ namespace stream
 					LogPrint (eLogInfo, "Streaming: Invalid FROM identity. Discarded");
 					return false;
 				}
-				m_RemoteIdentity = identity;
+				SetRemoteIdentity (identity);
 			}
 			if (m_RemoteIdentity->GetFullLen () > (size_t)(optionEnd - optionData))
 			{
@@ -2060,7 +2062,7 @@ namespace stream
 			{
 				// LeaseSet updated
 				m_RemoteLeaseSet = remoteLeaseSet;
-				m_RemoteIdentity = m_RemoteLeaseSet->GetIdentity ();
+				SetRemoteIdentity (m_RemoteLeaseSet->GetIdentity ());
 				m_TransientVerifier = m_RemoteLeaseSet->GetTransientVerifier ();
 			}
 		}
@@ -2243,6 +2245,7 @@ namespace stream
 		{
 			if (!m_LastStream || sendStreamID != m_LastStream->GetRecvStreamID ())
 			{
+				std::lock_guard<std::mutex> l(m_StreamsMutex);
 				auto it = m_Streams.find (sendStreamID);
 				if (it != m_Streams.end ())
 					m_LastStream = it->second;
@@ -2287,11 +2290,19 @@ namespace stream
 					DeletePacket (packet); // drop it, because previous should be connected
 					return;
 				}
-				if (m_Owner->GetStreamingMaxConcurrentStreams () > 0 && (int)m_Streams.size () > m_Owner->GetStreamingMaxConcurrentStreams ())
+				if (m_Owner->GetStreamingMaxConcurrentStreams () > 0)
 				{
-					LogPrint(eLogInfo, "Streaming: Number of streams exceeds ", m_Owner->GetStreamingMaxConcurrentStreams ());
-					DeletePacket (packet);
-					return;
+					size_t numStreams;
+					{
+						std::lock_guard<std::mutex> l(m_StreamsMutex);
+						numStreams = m_Streams.size ();
+					}
+					if ((int)numStreams > m_Owner->GetStreamingMaxConcurrentStreams ())
+					{
+						LogPrint(eLogInfo, "Streaming: Number of streams exceeds ", m_Owner->GetStreamingMaxConcurrentStreams ());
+						DeletePacket (packet);
+						return;
+					}
 				}
                 if (m_Owner->GetStreamingMaxConnsPerMinute () > 0 && packet->from)
                 {
@@ -2413,16 +2424,20 @@ namespace stream
 
 	void StreamingDestination::DeleteStream (std::shared_ptr<Stream> stream)
 	{
-		if (stream)
+		bool isEmpty = false;
 		{
 			std::lock_guard<std::mutex> l(m_StreamsMutex);
-			m_Streams.erase (stream->GetRecvStreamID ());
-			if (stream->IsIncoming ())
-				m_IncomingStreams.erase (stream->GetSendStreamID ());
-			if (m_LastStream == stream) m_LastStream = nullptr;
+			if (stream)
+			{
+				m_Streams.erase (stream->GetRecvStreamID ());
+				if (stream->IsIncoming ())
+					m_IncomingStreams.erase (stream->GetSendStreamID ());
+				if (m_LastStream == stream) m_LastStream = nullptr;
+			}
+			isEmpty = m_Streams.empty ();
 		}
 		auto ts = i2p::util::GetSecondsSinceEpoch ();
-		if (m_Streams.empty () || ts > m_LastCleanupTime + STREAMING_DESTINATION_POOLS_CLEANUP_INTERVAL)
+		if (isEmpty || ts > m_LastCleanupTime + STREAMING_DESTINATION_POOLS_CLEANUP_INTERVAL)
 		{
 			m_PacketsPool.CleanUp ();
 			m_I2NPMsgsPool.CleanUp ();
@@ -2451,15 +2466,20 @@ namespace stream
 
 	bool StreamingDestination::DeleteStream (uint32_t recvStreamID)
 	{
-		auto it = m_Streams.find (recvStreamID);
-		if (it == m_Streams.end ())
-			return false;
-		auto s = it->second;
-		boost::asio::post (m_Owner->GetService (), [this, s] ()
+		std::shared_ptr<Stream> s;
+		{
+			std::lock_guard<std::mutex> l(m_StreamsMutex);
+			auto it = m_Streams.find (recvStreamID);
+			if (it == m_Streams.end ())
+				return false;
+			s = it->second;
+		}
+		auto self = shared_from_this ();
+		boost::asio::post (m_Owner->GetService (), [self, s] ()
 			{
 				s->Close (); // try to send FIN
 				s->Terminate (false);
-				DeleteStream (s);
+				self->DeleteStream (s);
 			});
 		return true;
 	}
@@ -2558,13 +2578,17 @@ namespace stream
 		Packet * uncompressed = NewPacket ();
 		uncompressed->offset = 0;
 		uncompressed->len = m_Inflator.Inflate (buf, len, uncompressed->buf, MAX_PACKET_SIZE);
-		if (uncompressed->len)
+		if (uncompressed->len >= 22 && uncompressed->len >= 22 + (size_t)uncompressed->GetNACKCount () * 4)
 		{
 			uncompressed->from = from;
 			HandleNextPacket (uncompressed);
 		}
 		else
+		{
+			if (uncompressed->len)
+				LogPrint (eLogWarning, "Streaming: Packet is too short ", uncompressed->len);
 			DeletePacket (uncompressed);
+		}
 	}
 
 	std::shared_ptr<I2NPMessage> StreamingDestination::CreateDataMessage (

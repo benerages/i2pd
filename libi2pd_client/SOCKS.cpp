@@ -690,12 +690,15 @@ namespace proxy
 					LogPrint(eLogInfo, "SOCKS: Resolve ", addr);
 					auto owner = GetOwner ();
 					if (!owner) { Terminate (); return; }
-					boost::asio::post (owner->GetService (), [this, addr](void)
+					auto s = shared_from_this ();
+					std::string addrCopy (addr);
+					boost::asio::post (owner->GetService (), [s, addrCopy = std::move (addrCopy)](void)
 						{
+							if (!s->m_sock) return;
 							address ad;
-							ad.ip = GetServer ()->ResolveAddress (addr).to_uint();
-							boost::asio::async_write(*m_sock, GenerateSOCKS5Response(SOCKS5_OK, ADDR_IPV4, ad, m_port),
-								std::bind(&SOCKSHandler::SentSocksDone, shared_from_this(), std::placeholders::_1));
+							ad.ip = s->GetServer ()->ResolveAddress (addrCopy).to_uint();
+							boost::asio::async_write(*s->m_sock, s->GenerateSOCKS5Response(SOCKS5_OK, ADDR_IPV4, ad, s->m_port),
+								std::bind(&SOCKSHandler::SentSocksDone, s, std::placeholders::_1));
 						});
 					return;
 				}
@@ -703,7 +706,7 @@ namespace proxy
 				LogPrint(eLogInfo, "SOCKS: Requested ", addr, ":" , m_port);
 				const size_t addrlen = addr.size();
 				// does it end with .i2p?
-				if (addr.rfind(".i2p") == addrlen - 4)
+				if (addrlen > 4 && addr.ends_with (".i2p"))
 				{
 					// yes it does
 					switch (m_cmd)
@@ -727,9 +730,11 @@ namespace proxy
 							m_UDPTunnel = std::make_shared<i2p::client::I2PUDPClientTunnel>("", addr,
 								GetServer ()->GetNextLocalUDPEndpoint (),
 							    owner->GetLocalDestination (), m_port, false, i2p::datagram::eDatagramV3);
-							boost::asio::post (owner->GetService (), [this](void)
+							auto s = shared_from_this ();
+							boost::asio::post (owner->GetService (), [s](void)
 								{
-									SocksRequestSuccess();
+									if (s->m_sock)
+										s->SocksRequestSuccess();
 								});
 						}
 						break;

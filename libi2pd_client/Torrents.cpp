@@ -659,6 +659,11 @@ namespace torrents
 			hashes = hashes.substr (SHA_DIGEST_LENGTH);
 			totalLen += l;
 		}
+		if (totalLen != m_Length || !hashes.empty ())
+		{
+			LogPrint (eLogError, "Torrents: Pieces hash length mismatch");
+			m_Error = eTorrentErrorMalformedMetaInfo;
+		}
 		return len;
 	}
 
@@ -687,10 +692,10 @@ namespace torrents
 					if (l)
 					{
 						m_Name = AdjustName (name);
-						if (m_Name.empty () && !name.empty ())
+						if (m_Name.empty ())
 						{
-							LogPrint (eLogError, "Torrents: Unsafe name in torrent: ", name);
-							return 0;
+							LogPrint (eLogError, "Torrents: Unsafe or empty name in torrent: ", name);
+							m_Error = eTorrentErrorMalformedMetaInfo;
 						}
 					}
 					return l;
@@ -761,6 +766,8 @@ namespace torrents
 		memcpy (m_Info.data (), (const uint8_t *)buf.data (), len);
 		// calculate info hash
 		SHA1 (m_Info.data (), len, m_InfoHash.data ());
+		if (m_Name.empty ())
+			m_Error = eTorrentErrorMalformedMetaInfo;
 		if (m_Error) m_IsStopped = true;
 		return len;
 	}
@@ -1591,15 +1598,16 @@ namespace torrents
 
 	void Torrent::SetPaddingBlocks ()
 	{
+		if (!m_PieceLength) return;
 		size_t offset  = 0;
 		for (const auto& it: m_Files)
 		{
 			if (it->IsPadding ())
 			{
 				auto [pieceIndex, pieceOffset] = lldiv (offset, m_PieceLength);
-				if ((size_t)pieceIndex > m_Pieces.size ()) return;
+				if (pieceIndex < 0 || (size_t)pieceIndex >= m_Pieces.size ()) return;
 				size_t fileOffset = 0;
-				while (fileOffset < it->GetFileLength ())
+				while (fileOffset < it->GetFileLength () && (size_t)pieceIndex < m_Pieces.size ())
 				{
 					if (!pieceOffset && fileOffset + m_PieceLength <= it->GetFileLength ())
 					{
@@ -1625,6 +1633,7 @@ namespace torrents
 								blockOffset += REQUEST_BLOCK_SIZE;
 							}
 							fileOffset += remainingPieceSize;
+							pieceOffset = 0;
 							pieceIndex++;
 						}
 						else

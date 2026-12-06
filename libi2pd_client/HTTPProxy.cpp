@@ -291,14 +291,12 @@ namespace proxy
 
 	bool HTTPReqHandler::VerifyAddressHelper (std::string_view jump)
 	{
-		auto pos = jump.find(".b32.i2p");
-		if (pos != std::string::npos)
+		static constexpr std::string_view b32Suffix = ".b32.i2p";
+		if (jump.size () > b32Suffix.size () && jump.ends_with (b32Suffix))
 		{
-			// must be exactly <base32>.b32.i2p, nothing after it
-			if (pos + 8 != jump.length ()) return false;
-			auto b32 = jump.substr (0, pos);
-			if (b32.length () < 52) return false; // 52 for regular, 56+ for blinded
-			for (auto& ch: b32)
+			auto b32 = jump.substr (0, jump.size () - b32Suffix.size ());
+			if (b32.size () < 52) return false; // 52 for regular, 56+ for blinded
+			for (auto ch: b32)
 				if (!i2p::data::IsBase32(ch)) return false;
 			return true;
 		}
@@ -424,20 +422,24 @@ namespace proxy
 					{
 						LogPrint (eLogWarning, "HTTPProxy: Address update from addresshelper rejected for ", m_RequestURL.host, " (referer is ", m_RequestURL.host.empty() ? "empty" : "harmful", ")");
 						std::string full_url = m_RequestURL.to_string();
+						auto safeHost = i2p::http::HtmlEscape (m_RequestURL.host);
+						auto safeUrl = i2p::http::HtmlEscape (full_url);
+						auto safeJump = i2p::http::HtmlEscape (jump);
 						std::stringstream ss;
 						ss << tr("Host %s is <font color=red>already in router's addressbook</font>. <b>Be careful: source of this URL may be harmful!</b> Click here to update record: <a href=\"%s%s%s&update=true\">Continue</a>.",
-							i2p::http::HtmlEscape (m_RequestURL.host).c_str(), i2p::http::HtmlEscape (full_url).c_str(),
-							(full_url.find('?') != std::string::npos ? "&i2paddresshelper=" : "?i2paddresshelper="), i2p::http::HtmlEscape (jump).c_str());
+							safeHost.c_str(), safeUrl.c_str(), (full_url.find('?') != std::string::npos ? "&amp;i2paddresshelper=" : "?i2paddresshelper="), safeJump.c_str());
 						GenericProxyInfo(tr("Addresshelper forced update rejected"), ss.str());
 					}
 					else // Preventing unauthorized additions to the address book
 					{
 						LogPrint (eLogDebug, "HTTPProxy: Adding address from addresshelper for ", m_RequestURL.host, " (generate refer-base page)");
 						std::string full_url = m_RequestURL.to_string();
+						auto safeHost = i2p::http::HtmlEscape (m_RequestURL.host);
+						auto safeUrl = i2p::http::HtmlEscape (full_url);
+						auto safeJump = i2p::http::HtmlEscape (jump);
 						std::stringstream ss;
 						ss << tr("To add host <b>%s</b> in router's addressbook, click here: <a href=\"%s%s%s\">Continue</a>.",
-							i2p::http::HtmlEscape (m_RequestURL.host).c_str(), i2p::http::HtmlEscape (full_url).c_str(),
-							(full_url.find('?') != std::string::npos ? "&i2paddresshelper=" : "?i2paddresshelper="), i2p::http::HtmlEscape (jump).c_str());
+							safeHost.c_str(), safeUrl.c_str(), (full_url.find('?') != std::string::npos ? "&amp;i2paddresshelper=" : "?i2paddresshelper="), safeJump.c_str());
 						GenericProxyInfo(tr("Addresshelper request"), ss.str());
 					}
 					return true; /* request processed */
@@ -446,19 +448,23 @@ namespace proxy
 				i2p::client::context.GetAddressBook ().InsertAddress (m_RequestURL.host, jump);
 				LogPrint (eLogInfo, "HTTPProxy: Added address from addresshelper for ", m_RequestURL.host);
 				std::string full_url = m_RequestURL.to_string();
+				auto safeHost = i2p::http::HtmlEscape (m_RequestURL.host);
+				auto safeUrl = i2p::http::HtmlEscape (full_url);
 				std::stringstream ss;
 				ss << tr("Host %s added to router's addressbook from helper. Click here to proceed: <a href=\"%s\">Continue</a>.",
-					i2p::http::HtmlEscape (m_RequestURL.host).c_str(), i2p::http::HtmlEscape (full_url).c_str());
+					safeHost.c_str(), safeUrl.c_str());
 				GenericProxyInfo(tr("Addresshelper adding"), ss.str());
 				return true; /* request processed */
 			}
 			else
 			{
 				std::string full_url = m_RequestURL.to_string();
+				auto safeHost = i2p::http::HtmlEscape (m_RequestURL.host);
+				auto safeUrl = i2p::http::HtmlEscape (full_url);
+				auto safeJump = i2p::http::HtmlEscape (jump);
 				std::stringstream ss;
 				ss << tr("Host %s is <font color=red>already in router's addressbook</font>. Click here to update record: <a href=\"%s%s%s&update=true\">Continue</a>.",
-					i2p::http::HtmlEscape (m_RequestURL.host).c_str(), i2p::http::HtmlEscape (full_url).c_str(),
-					(full_url.find('?') != std::string::npos ? "&i2paddresshelper=" : "?i2paddresshelper="), i2p::http::HtmlEscape (jump).c_str());
+					safeHost.c_str(), safeUrl.c_str(), (full_url.find('?') != std::string::npos ? "&amp;i2paddresshelper=" : "?i2paddresshelper="), safeJump.c_str());
 				GenericProxyInfo(tr("Addresshelper update"), ss.str());
 				return true; /* request processed */
 			}
@@ -645,10 +651,12 @@ namespace proxy
 			}
 			else
 			{
-				m_proxy_resolver.async_resolve(m_ProxyURL.host, std::to_string(m_ProxyURL.port), std::bind(&HTTPReqHandler::HandleUpstreamProxyResolved, this,
-				    std::placeholders::_1, std::placeholders::_2, [&](boost::asio::ip::tcp::endpoint ep)
+				auto s = shared_from_this ();
+				m_proxy_resolver.async_resolve(m_ProxyURL.host, std::to_string(m_ProxyURL.port), std::bind(&HTTPReqHandler::HandleUpstreamProxyResolved, s,
+				    std::placeholders::_1, std::placeholders::_2, [s](boost::asio::ip::tcp::endpoint ep)
 				    {
-					 	m_proxysock->async_connect(ep, std::bind(&HTTPReqHandler::HandleUpstreamHTTPProxyConnect, this, std::placeholders::_1));
+					 	if (s->m_proxysock)
+					 		s->m_proxysock->async_connect(ep, std::bind(&HTTPReqHandler::HandleUpstreamHTTPProxyConnect, s, std::placeholders::_1));
 					}));
 			}
 		}
@@ -656,10 +664,12 @@ namespace proxy
 		{
 			/* handle upstream socks proxy */
 			if (!m_ProxyURL.port) m_ProxyURL.port = 9050; // default to tor default if not specified
-			m_proxy_resolver.async_resolve(m_ProxyURL.host, std::to_string(m_ProxyURL.port), std::bind(&HTTPReqHandler::HandleUpstreamProxyResolved, this,
-			    std::placeholders::_1, std::placeholders::_2, [&](boost::asio::ip::tcp::endpoint ep)
+			auto s = shared_from_this ();
+			m_proxy_resolver.async_resolve(m_ProxyURL.host, std::to_string(m_ProxyURL.port), std::bind(&HTTPReqHandler::HandleUpstreamProxyResolved, s,
+			    std::placeholders::_1, std::placeholders::_2, [s](boost::asio::ip::tcp::endpoint ep)
 			    {
-					m_proxysock->async_connect(ep, std::bind(&HTTPReqHandler::HandleUpstreamSocksProxyConnect, this, std::placeholders::_1));
+					if (s->m_proxysock)
+						s->m_proxysock->async_connect(ep, std::bind(&HTTPReqHandler::HandleUpstreamSocksProxyConnect, s, std::placeholders::_1));
 				}));
 		}
 		else
@@ -672,6 +682,7 @@ namespace proxy
 	void HTTPReqHandler::HandleUpstreamProxyResolved(const boost::system::error_code & ec, boost::asio::ip::tcp::resolver::results_type endpoints, ProxyResolvedHandler handler)
 	{
 		if(ec) GenericProxyError(tr("Cannot resolve upstream proxy"), ec.message(), HTTP_CODE_BAD_GATEWAY);
+		else if (endpoints.empty ()) GenericProxyError(tr("Cannot resolve upstream proxy"), "Empty resolver result", HTTP_CODE_BAD_GATEWAY);
 		else handler(*endpoints.begin ());
 	}
 
@@ -759,21 +770,24 @@ namespace proxy
 
 	void HTTPReqHandler::SocksProxySuccess()
 	{
+		auto s = shared_from_this ();
 		if(m_ClientRequest.method == "CONNECT") {
+			if (!m_sock) { Terminate (); return; }
 			m_ClientResponse.code = 200;
 			m_send_buf = m_ClientResponse.to_string();
-			boost::asio::async_write(*m_sock, boost::asio::buffer(m_send_buf), boost::asio::transfer_all(), [&] (const boost::system::error_code & ec, std::size_t transferred)
+			boost::asio::async_write(*m_sock, boost::asio::buffer(m_send_buf), boost::asio::transfer_all(), [s] (const boost::system::error_code & ec, std::size_t transferred)
 				{
-					if(ec) GenericProxyError(tr("SOCKS proxy error"), ec.message(), HTTP_CODE_BAD_GATEWAY);
-					else HandoverToUpstreamProxy();
+					if(ec) s->GenericProxyError(tr("SOCKS proxy error"), ec.message(), HTTP_CODE_BAD_GATEWAY);
+					else s->HandoverToUpstreamProxy();
 				});
 		} else {
+			if (!m_proxysock) { Terminate (); return; }
 			m_send_buf = m_ClientRequestBuffer.str();
 			LogPrint(eLogDebug, "HTTPProxy: Send ", m_send_buf.size(), " bytes");
-			boost::asio::async_write(*m_proxysock, boost::asio::buffer(m_send_buf), boost::asio::transfer_all(), [&](const boost::system::error_code & ec, std::size_t transferred)
+			boost::asio::async_write(*m_proxysock, boost::asio::buffer(m_send_buf), boost::asio::transfer_all(), [s](const boost::system::error_code & ec, std::size_t transferred)
 				{
-					if(ec) GenericProxyError(tr("Failed to send request to upstream"), ec.message(), HTTP_CODE_BAD_GATEWAY);
-					else HandoverToUpstreamProxy();
+					if(ec) s->GenericProxyError(tr("Failed to send request to upstream"), ec.message(), HTTP_CODE_BAD_GATEWAY);
+					else s->HandoverToUpstreamProxy();
 				});
 		}
 	}

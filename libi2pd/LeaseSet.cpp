@@ -54,6 +54,11 @@ namespace data
 	{
 		if (readIdentity || !m_Identity)
 			m_Identity = netdb.NewIdentity (m_Buffer, m_BufferLen);
+		if (!m_Identity || !m_Identity->GetFullLen ())
+		{
+			m_IsValid = false;
+			return;
+		}
 		size_t size = m_Identity->GetFullLen ();
 		if (size + 256 > m_BufferLen)
 		{
@@ -305,10 +310,25 @@ namespace data
 
 	void LeaseSet2::Update (const uint8_t * buf, size_t len, std::shared_ptr<LocalDestination> dest, bool verifySignature)
 	{
+		if (GetStoreType () == NETDB_STORE_TYPE_ENCRYPTED_LEASESET2)
+			return; // TODO: implement encrypted
+		if (len > MAX_LS_BUFFER_SIZE)
+		{
+			LogPrint (eLogError, "LeaseSet2: Update buffer is too long ", len);
+			return;
+		}
+		if (verifySignature)
+		{
+			// Validate signature and identity before mutating existing cached LeaseSet2 state
+			LeaseSet2 candidate (GetStoreType (), buf, len, false);
+			if (!candidate.IsValid () || (GetIdentity () && candidate.GetStoreHash () != GetStoreHash ()))
+			{
+				LogPrint (eLogWarning, "LeaseSet2: Rejected invalid update");
+				return;
+			}
+		}
 		SetBuffer (buf, len);
-		if (GetStoreType () != NETDB_STORE_TYPE_ENCRYPTED_LEASESET2)
-			ReadFromBuffer (buf, len, dest, false, verifySignature);
-		// TODO: implement encrypted
+		ReadFromBuffer (buf, len, dest, false, verifySignature);
 	}
 
 	bool LeaseSet2::IsNewer (const uint8_t * buf, size_t len) const
@@ -321,6 +341,7 @@ namespace data
 		bool readIdentity, bool verifySignature)
 	{
 		SetIsValid (false); // set at the end if everything is fine
+		if (len > MAX_LS_BUFFER_SIZE) return;
 		// standard LS2 header
 		std::shared_ptr<const IdentityEx> identity;
 		if (readIdentity || !GetIdentity ())
@@ -383,12 +404,10 @@ namespace data
 	bool LeaseSet2::VerifySignature (Verifier& verifier, const uint8_t * buf, size_t len, size_t signatureOffset)
 	{
 		if (signatureOffset + verifier->GetSignatureLen () > len) return false;
-		// we assume buf inside DatabaseStore message, so buf[-1] is valid memory
-		// change it for signature verification, and restore back
-		uint8_t c = buf[-1];
-		const_cast<uint8_t *>(buf)[-1] = m_StoreType;
-		bool verified = verifier->Verify (buf - 1, signatureOffset + 1, buf + signatureOffset);
-		const_cast<uint8_t *>(buf)[-1] = c;
+		std::vector<uint8_t> signedBuf (signatureOffset + 1);
+		signedBuf[0] = m_StoreType;
+		memcpy (signedBuf.data () + 1, buf, signatureOffset);
+		bool verified = verifier->Verify (signedBuf.data (), signedBuf.size (), buf + signatureOffset);
 		if (!verified)
 			LogPrint (eLogWarning, "LeaseSet2: Verification failed");
 		return verified;
@@ -495,6 +514,7 @@ namespace data
 	void LeaseSet2::ReadFromBufferEncrypted (const uint8_t * buf, size_t len,
 		std::shared_ptr<const BlindedPublicKey> key, std::shared_ptr<LocalDestination> dest, const uint8_t * secret)
 	{
+		SetIsValid (false);
 		size_t offset = 0;
 		// blinded key
 		if (len < 2) return;
@@ -505,6 +525,7 @@ namespace data
 		auto blindedKeyLen = blindedVerifier->GetPublicKeyLen ();
 		if (offset + blindedKeyLen >= len) return;
 		const uint8_t * blindedPublicKey = buf + offset;
+		SHA256 (stA1, 2 + blindedKeyLen, m_StoreHash);
 		blindedVerifier->SetPublicKey (blindedPublicKey); offset += blindedKeyLen;
 		// expiration
 		if (offset + 8 >= len) return;
@@ -825,13 +846,18 @@ namespace data
 		return ts > m_ExpirationTime;
 	}
 
-	bool LeaseSetBufferValidate(const uint8_t * ptr, size_t sz, uint64_t & expires)
+	bool LeaseSetBufferValidate(const uint8_t * ptr, size_t sz, uint64_t & expires, const IdentHash * expectedIdent)
 	{
 		IdentityEx ident(ptr, sz);
 		size_t size = ident.GetFullLen ();
-		if (size > sz)
+		if (!size || size > sz)
 		{
 			LogPrint (eLogError, "LeaseSet: Identity length ", size, " exceeds buffer size ", sz);
+			return false;
+		}
+		if (expectedIdent && ident.GetIdentHash () != *expectedIdent)
+		{
+			LogPrint (eLogWarning, "LeaseSet: Store hash mismatch");
 			return false;
 		}
 		// encryption key

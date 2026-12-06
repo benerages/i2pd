@@ -897,11 +897,15 @@ namespace client
 		{
 			LogPrint (eLogError, "SAM: Naming failed, unknown address ", name);
 #ifdef _MSC_VER
-			size_t len = sprintf_s (m_Buffer, SAM_SOCKET_BUFFER_SIZE, SAM_NAMING_REPLY_INVALID_KEY, name.c_str());
+			int len = sprintf_s (m_Buffer, SAM_SOCKET_BUFFER_SIZE, SAM_NAMING_REPLY_INVALID_KEY, name.c_str());
 #else
-			size_t len = snprintf (m_Buffer, SAM_SOCKET_BUFFER_SIZE, SAM_NAMING_REPLY_INVALID_KEY, name.c_str());
+			int len = snprintf (m_Buffer, SAM_SOCKET_BUFFER_SIZE, SAM_NAMING_REPLY_INVALID_KEY, name.c_str());
 #endif
-			SendMessageReply ({m_Buffer, len}, false);
+			if (len > 0)
+			{
+				if ((size_t)len >= SAM_SOCKET_BUFFER_SIZE) len = SAM_SOCKET_BUFFER_SIZE - 1;
+				SendMessageReply ({m_Buffer, (size_t)len}, false);
+			}
 		}
 	}
 
@@ -1047,11 +1051,15 @@ namespace client
 	void SAMSocket::SendReplyWithMessage (const char * reply, const std::string & msg, bool close)
 	{
 #ifdef _MSC_VER
-		size_t len = sprintf_s (m_Buffer, SAM_SOCKET_BUFFER_SIZE, reply, msg.c_str());
+		int len = sprintf_s (m_Buffer, SAM_SOCKET_BUFFER_SIZE, reply, msg.c_str());
 #else
-		size_t len = snprintf (m_Buffer, SAM_SOCKET_BUFFER_SIZE, reply, msg.c_str());
+		int len = snprintf (m_Buffer, SAM_SOCKET_BUFFER_SIZE, reply, msg.c_str());
 #endif
-		SendMessageReply ({m_Buffer, len}, close);
+		if (len > 0)
+		{
+			if ((size_t)len >= SAM_SOCKET_BUFFER_SIZE) len = SAM_SOCKET_BUFFER_SIZE - 1;
+			SendMessageReply ({m_Buffer, (size_t)len}, close);
+		}
 	}
 
 	void SAMSocket::SendSessionI2PError(const std::string & msg)
@@ -1082,11 +1090,15 @@ namespace client
 		{
 			LogPrint (eLogError, "SAM: Naming lookup failed. LeaseSet for ", name, " not found");
 #ifdef _MSC_VER
-			size_t len = sprintf_s (m_Buffer, SAM_SOCKET_BUFFER_SIZE, SAM_NAMING_REPLY_INVALID_KEY, name.c_str());
+			int len = sprintf_s (m_Buffer, SAM_SOCKET_BUFFER_SIZE, SAM_NAMING_REPLY_INVALID_KEY, name.c_str());
 #else
-			size_t len = snprintf (m_Buffer, SAM_SOCKET_BUFFER_SIZE, SAM_NAMING_REPLY_INVALID_KEY, name.c_str());
+			int len = snprintf (m_Buffer, SAM_SOCKET_BUFFER_SIZE, SAM_NAMING_REPLY_INVALID_KEY, name.c_str());
 #endif
-			SendMessageReply ({m_Buffer, len}, false);
+			if (len > 0)
+			{
+				if ((size_t)len >= SAM_SOCKET_BUFFER_SIZE) len = SAM_SOCKET_BUFFER_SIZE - 1;
+				SendMessageReply ({m_Buffer, (size_t)len}, false);
+			}
 		}
 	}
 

@@ -158,7 +158,10 @@ namespace transport
 		m_PeerTests.clear ();
 		m_Introducers.clear ();
 		m_IntroducersV6.clear ();
-		m_ConnectedRecently.clear ();
+		{
+			std::lock_guard<std::mutex> l(m_ConnectedRecentlyMutex);
+			m_ConnectedRecently.clear ();
+		}
 		m_RequestedPeerTests.clear ();
 
 		m_PacketsPool.ReleaseAndClearMt (m_ReceivedPacketsQueue);
@@ -1168,12 +1171,15 @@ namespace transport
 					it++;
 			}
 
-			for (auto it = m_ConnectedRecently.begin (); it != m_ConnectedRecently.end (); )
 			{
-				if (ts > it->second + SSU2_MAX_HOLE_PUNCH_EXPIRATION)
-					it = m_ConnectedRecently.erase (it);
-				else
-					it++;
+				std::lock_guard<std::mutex> l(m_ConnectedRecentlyMutex);
+				for (auto it = m_ConnectedRecently.begin (); it != m_ConnectedRecently.end (); )
+				{
+					if (ts > it->second + SSU2_MAX_HOLE_PUNCH_EXPIRATION)
+						it = m_ConnectedRecently.erase (it);
+					else
+						it++;
+				}
 			}
 
 			for (auto it = m_RequestedPeerTests.begin (); it != m_RequestedPeerTests.end ();)

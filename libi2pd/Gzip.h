@@ -18,6 +18,8 @@ namespace i2p
 {
 namespace data
 {
+	constexpr size_t GZIP_MAX_DECOMPRESSED_SIZE = 32 * 1024 * 1024; // 32 MiB cap against zip bombs
+
 	class GzipInflator
 	{
 		public:
@@ -27,13 +29,15 @@ namespace data
 
 			size_t Inflate (const uint8_t * in, size_t inLen, uint8_t * out, size_t outLen);
 			/** @note @a os failbit will be set in case of error */
-			void Inflate (const uint8_t * in, size_t inLen, std::ostream& os);
-			void Inflate (std::istream& in, std::ostream& out);
+			void Inflate (const uint8_t * in, size_t inLen, std::ostream& os, size_t maxOutLen = GZIP_MAX_DECOMPRESSED_SIZE);
+			void Inflate (std::istream& in, std::ostream& out, size_t maxOutLen = GZIP_MAX_DECOMPRESSED_SIZE);
 
 		private:
 
 			z_stream m_Inflator;
 			bool m_IsDirty;
+			bool m_IsEnded;
+			size_t m_TotalOut;
 	};
 
 	class GzipDeflator

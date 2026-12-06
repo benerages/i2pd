@@ -72,8 +72,8 @@ namespace crypto
 			void SetPublicKey (const uint8_t * pub);
 			size_t GetKeyLen () const { return m_KeyLen; };
 			size_t GetCTLen () const { return m_CTLen; };
-			void Encaps (uint8_t * ciphertext, uint8_t * shared);
-			void Decaps (const uint8_t * ciphertext, uint8_t * shared);
+			bool Encaps (uint8_t * ciphertext, uint8_t * shared);
+			bool Decaps (const uint8_t * ciphertext, uint8_t * shared);
 
 
 		private:
@@ -87,8 +87,9 @@ namespace crypto
 #ifndef LIBRESSL_VERSION_NUMBER
 			EVP_PKEY * m_Pkey;
 #else
+			int m_Rank;
 			MLKEM_private_key * m_Pkey;
-			uint8_t m_CachedPub[MLKEM768_KEY_LENGTH];
+			uint8_t m_CachedPub[MLKEM1024_KEY_LENGTH];
 			bool m_IsPubCached = false;
 #endif
 	};

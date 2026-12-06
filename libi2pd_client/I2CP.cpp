@@ -935,6 +935,12 @@ namespace client
 					uint16_t keyType = bufbe16toh (buf + offset); offset += 2; // encryption type
 					uint16_t keyLen = bufbe16toh (buf + offset); offset += 2; // private key length
 					if (offset + keyLen > len) return;
+					auto expectedKeyLen = i2p::crypto::GetCryptoPrivateKeyLen (keyType);
+					if (!expectedKeyLen || keyLen < expectedKeyLen)
+					{
+						LogPrint (eLogError, "I2CP: Invalid private key length ", keyLen, " for type ", keyType);
+						return;
+					}
 					if (keyType >= i2p::data::CRYPTO_KEY_TYPE_ECIES_X25519_AEAD)
 						m_Destination->SetECIESx25519EncryptionPrivateKey (keyType, buf + offset);
 					else
@@ -1024,6 +1030,11 @@ namespace client
 
 	void I2CPSession::HostLookupMessageHandler (const uint8_t * buf, size_t len)
 	{
+		if (len < 11)
+		{
+			LogPrint (eLogError, "I2CP: HostLookup message is too short ", len);
+			return;
+		}
 		uint16_t sessionID = bufbe16toh (buf);
 		if (sessionID == m_SessionID || sessionID == 0xFFFF) // -1 means without session
 		{
@@ -1033,6 +1044,11 @@ namespace client
 			switch (buf[10])
 			{
 				case 0: // hash
+					if (len < 11 + 32)
+					{
+						LogPrint (eLogError, "I2CP: HostLookup hash message is too short ", len);
+						return;
+					}
 					ident = i2p::data::IdentHash (buf + 11);
 				break;
 				case 1: // address

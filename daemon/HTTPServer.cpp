@@ -673,14 +673,16 @@ namespace http {
 			  << "</tr></thead>\r\n"
 			  << "<tbody class=\"tableitem\">\r\n";
 
+			auto safeB32 = HtmlEscape (b32);
 			for (const auto& it: dest->GetAllStreams ())
 			{
-				auto streamDest = i2p::client::context.GetAddressBook ().ToAddress(it->GetRemoteIdentity ());
-				std::string streamDestShort = streamDest.substr(0,12) + "&hellip;.b32.i2p";
+				auto remoteIdent = it->GetRemoteIdentity ();
+				std::string streamDest = remoteIdent ? i2p::client::context.GetAddressBook ().ToAddress (remoteIdent) : "unknown";
+				std::string streamDestShort = (streamDest.length () > 12) ? (streamDest.substr (0, 12) + "&hellip;.b32.i2p") : streamDest;
 				s << "<tr>";
 				s << "<td>" << it->GetRecvStreamID () << "</td>";
 				if (it->GetRecvStreamID ()) {
-					s << "<td><a class=\"button\" href=\"" << webroot << "?cmd=" << HTTP_COMMAND_KILLSTREAM << "&b32=" << b32 << "&streamID="
+					s << "<td><a class=\"button\" href=\"" << webroot << "?cmd=" << HTTP_COMMAND_KILLSTREAM << "&b32=" << safeB32 << "&streamID="
 					  << it->GetRecvStreamID () << "&token=" << token << "\" title=\"" << tr("Close stream") << "\"> &#10008; </a></td>";
 				}
 				else {
@@ -1134,7 +1136,7 @@ namespace http {
 	{
 		std::string webroot; i2p::config::GetOption("http.webroot", webroot);
 
-		auto& clientTunnels = i2p::client::context.GetClientTunnels ();
+		auto clientTunnels = i2p::client::context.GetClientTunnels ();
 		auto httpProxy = i2p::client::context.GetHttpProxy ();
 		auto socksProxy = i2p::client::context.GetSocksProxy ();
 		if (!clientTunnels.empty () || httpProxy || socksProxy)
@@ -1170,7 +1172,7 @@ namespace http {
 			s << "</div>\r\n<br>\r\n";
 		}
 
-		auto& serverTunnels = i2p::client::context.GetServerTunnels ();
+		auto serverTunnels = i2p::client::context.GetServerTunnels ();
 		if (!serverTunnels.empty ()) {
 			s << "<br>\r\n<b>" << tr("Server Tunnels") << ":</b><br>\r\n<div class=\"list\">\r\n";
 			for (auto& it: serverTunnels)
@@ -1185,7 +1187,7 @@ namespace http {
 			s << "</div>\r\n<br>\r\n";
 		}
 
-		auto& clientForwards = i2p::client::context.GetClientForwards ();
+		auto clientForwards = i2p::client::context.GetClientForwards ();
 		if (!clientForwards.empty ())
 		{
 			s << "<br>\r\n<b>" << tr("Client Forwards") << ":</b><br>\r\n<div class=\"list\">\r\n";
@@ -1199,7 +1201,7 @@ namespace http {
 			}
 			s << "</div>\r\n<br>\r\n";
 		}
-		auto& serverForwards = i2p::client::context.GetServerForwards ();
+		auto serverForwards = i2p::client::context.GetServerForwards ();
 		if (!serverForwards.empty ())
 		{
 			s << "<br>\r\n<b>" << tr("Server Forwards") << ":</b><br>\r\n<div class=\"list\">\r\n";
@@ -1217,7 +1219,7 @@ namespace http {
 		auto findTunnelEndpoint = [](const std::string& tunnelname) -> std::pair<uint16_t, std::string>
 			{
 				LogPrint(eLogDebug,"HTTPServer: GetTorrentsRPC");
-				for (auto& [port, server] : i2p::client::context.GetTorrentsRPCServers())
+				for (auto [port, server] : i2p::client::context.GetTorrentsRPCServers())
 				{
 					if (!server)
 					{
@@ -1240,7 +1242,7 @@ namespace http {
 				return { 0, "" };
 		};
 
-		auto& torrentsTunnels = i2p::client::context.GetTorrentsTunnels ();
+		auto torrentsTunnels = i2p::client::context.GetTorrentsTunnels ();
 		if (!torrentsTunnels.empty ())
 		{
 			s << "<br>\r\n<b>" << tr("Torrents") << ":</b><br>\r\n<div class=\"list\">\r\n";
@@ -1282,7 +1284,12 @@ namespace http {
 
 	void HTTPConnection::Receive ()
 	{
-		m_Socket->async_read_some (boost::asio::buffer (m_Buffer, HTTP_CONNECTION_BUFFER_SIZE),
+		if (m_BufferLen >= HTTP_CONNECTION_BUFFER_SIZE)
+		{
+			Terminate (boost::system::error_code ());
+			return;
+		}
+		m_Socket->async_read_some (boost::asio::buffer (m_Buffer + m_BufferLen, HTTP_CONNECTION_BUFFER_SIZE - m_BufferLen),
 			std::bind(&HTTPConnection::HandleReceive, shared_from_this (),
 				std::placeholders::_1, std::placeholders::_2));
 	}
@@ -1294,31 +1301,31 @@ namespace http {
 				Terminate (ecode);
 			return;
 		}
-		if (bytes_transferred <= HTTP_CONNECTION_BUFFER_SIZE) {
-			m_Buffer[bytes_transferred] = '\0';
-			m_BufferLen = bytes_transferred;
-		}
-		else {
-			m_Buffer[HTTP_CONNECTION_BUFFER_SIZE] = '\0';
+		if (bytes_transferred <= HTTP_CONNECTION_BUFFER_SIZE - m_BufferLen)
+			m_BufferLen += bytes_transferred;
+		else
 			m_BufferLen = HTTP_CONNECTION_BUFFER_SIZE;
-		}
-		RunRequest();
-		Receive ();
+		m_Buffer[m_BufferLen] = '\0';
+
+		if (!RunRequest ())
+			Receive ();
 	}
 
-	void HTTPConnection::RunRequest ()
+	bool HTTPConnection::RunRequest ()
 	{
 		HTTPReq request;
 		int ret = request.parse(m_Buffer);
 		if (ret < 0) {
 			m_Buffer[0] = '\0';
 			m_BufferLen = 0;
-			return; /* error */
+			Terminate (boost::system::error_code ());
+			return true; /* error */
 		}
 		if (ret == 0)
-			return; /* need more data */
+			return false; /* need more data */
 
 		HandleRequest (request);
+		return true; /* reply dispatched; Terminate will close socket on write completion */
 	}
 
 	void HTTPConnection::Terminate (const boost::system::error_code& ecode)
@@ -1384,6 +1391,7 @@ namespace http {
 		}
 
 		// HTML head start
+		res.code = 200;
 		std::stringstream s;
 		ShowPageHead (s);
 		if (req.uri.find ("page=") != std::string::npos)
@@ -1397,7 +1405,6 @@ namespace http {
 		}
 		ShowPageTail (s);
 
-		res.code = 200;
 		SendReply (std::move (res), s.str ());
 	}
 
@@ -1405,6 +1412,7 @@ namespace http {
 
 	uint32_t HTTPConnection::CreateToken ()
 	{
+		constexpr size_t MAX_WEBCONSOLE_TOKENS = 256;
 		uint32_t token;
 		RAND_bytes ((uint8_t *)&token, 4);
 		token &= 0x7FFFFFFF; // clear first bit
@@ -1415,6 +1423,14 @@ namespace http {
 				it = m_Tokens.erase (it);
 			else
 				++it;
+		}
+		while (m_Tokens.size () >= MAX_WEBCONSOLE_TOKENS)
+		{
+			auto oldest = m_Tokens.begin ();
+			for (auto it = m_Tokens.begin (); it != m_Tokens.end (); ++it)
+				if (it->second < oldest->second)
+					oldest = it;
+			m_Tokens.erase (oldest);
 		}
 		m_Tokens[token] = ts;
 		return token;
@@ -1460,7 +1476,7 @@ namespace http {
 			ShowLeasesSets(s);
         	else {
 			res.code = 400;
-			ShowError(s, std::string (tr("Unknown page")) + ": " + page); // TODO
+			ShowError(s, std::string (tr("Unknown page")) + ": " + HtmlEscape (page));
 			return;
 		}
 	}
@@ -1489,11 +1505,16 @@ namespace http {
 			ShowError(s, tr("Invalid token"));
 			return;
 		}
-		if (m_Tokens.find (tokenValue) == m_Tokens.end ())
+		auto tokenIt = m_Tokens.find (tokenValue);
+		auto now = i2p::util::GetSecondsSinceEpoch ();
+		if (tokenIt == m_Tokens.end () || now > tokenIt->second + TOKEN_EXPIRATION_TIMEOUT)
 		{
+			if (tokenIt != m_Tokens.end ())
+				m_Tokens.erase (tokenIt);
 			ShowError(s, tr("Invalid token"));
 			return;
 		}
+		m_Tokens.erase (tokenIt); // single-use CSRF token
 
 		std::string cmd = params["cmd"];
 		if (cmd == HTTP_COMMAND_RUN_PEER_TEST)
@@ -1562,10 +1583,14 @@ namespace http {
 			else
 				s << "<b>" << tr("ERROR") << "</b>:&nbsp;" << tr("StreamID can't be null") << "<br>\r\n<br>\r\n";
 
-			s << "<a href=\"" << webroot << "?page=local_destination&b32=" << b32 << "\">" << tr("Return to destination page") << "</a><br>\r\n";
+			std::string safeB32 = dest ? ident.ToBase32 () : HtmlEscape (b32);
+			s << "<a href=\"" << webroot << "?page=local_destination&b32=" << safeB32 << "\">" << tr("Return to destination page") << "</a><br>\r\n";
 			s << "<p>" << tr("You will be redirected in %d seconds", COMMAND_REDIRECT_TIMEOUT) << "</b>";
-			redirect = std::to_string(COMMAND_REDIRECT_TIMEOUT) + "; url=" + webroot + "?page=local_destination&b32=" + b32;
-			res.add_header("Refresh", redirect.c_str());
+			if (dest)
+			{
+				redirect = std::to_string(COMMAND_REDIRECT_TIMEOUT) + "; url=" + webroot + "?page=local_destination&b32=" + ident.ToBase32 ();
+				res.add_header("Refresh", redirect.c_str());
+			}
 			return;
 		}
 		else if (cmd == HTTP_COMMAND_EXPIRELEASE)
@@ -1592,10 +1617,14 @@ namespace http {
 			else
 				s << "<b>" << tr("ERROR") << "</b>:&nbsp;" << tr("Destination not found") << "<br>\r\n<br>\r\n";
 
-			s << "<a href=\"" << webroot << "?page=local_destination&b32=" << b32 << "\">" << tr("Return to destination page") << "</a><br>\r\n";
+			std::string safeB32 = dest ? ident.ToBase32 () : HtmlEscape (b32);
+			s << "<a href=\"" << webroot << "?page=local_destination&b32=" << safeB32 << "\">" << tr("Return to destination page") << "</a><br>\r\n";
 			s << "<p>" << tr("You will be redirected in %d seconds", COMMAND_REDIRECT_TIMEOUT) << "</b>";
-			redirect = std::to_string(COMMAND_REDIRECT_TIMEOUT) + "; url=" + webroot + "?page=local_destination&b32=" + b32;
-			res.add_header("Refresh", redirect.c_str());
+			if (dest)
+			{
+				redirect = std::to_string(COMMAND_REDIRECT_TIMEOUT) + "; url=" + webroot + "?page=local_destination&b32=" + ident.ToBase32 ();
+				res.add_header("Refresh", redirect.c_str());
+			}
 			return;
 		}
 		else if (cmd == HTTP_COMMAND_LIMITTRANSIT)
@@ -1625,12 +1654,18 @@ namespace http {
 
 			if (dest)
 			{
-				std::size_t pos;
-				pos = name.find (".i2p");
-				if (pos == (name.length () - 4))
+				bool validHostChars = !name.empty () && name.length () <= 253;
+				for (unsigned char ch : name)
 				{
-					pos = name.find (".b32.i2p");
-					if (pos == std::string::npos)
+					if (!std::isalnum (ch) && ch != '-' && ch != '.')
+					{
+						validHostChars = false;
+						break;
+					}
+				}
+				if (validHostChars && name.length () > 4 && name.ends_with (".i2p"))
+				{
+					if (!(name.length () >= 8 && name.ends_with (".b32.i2p")))
 					{
 						auto signatureLen = dest->GetIdentity ()->GetSignatureLen ();
 						uint8_t * signature = new uint8_t[signatureLen];
@@ -1641,7 +1676,7 @@ namespace http {
 						auto sig = i2p::data::ByteStreamToBase64 (signature, signatureLen);
 						out << "#!sig=" << sig;
 						s << "<b>" << tr("SUCCESS") << "</b>:<br>\r\n<form action=\"http://shx5vqsw7usdaunyzr2qmes2fq37oumybpudrd4jjj4e4vk4uusa.b32.i2p/add\" method=\"post\" rel=\"noreferrer\" target=\"_blank\">\r\n"
-						     "<textarea readonly name=\"record\" cols=\"80\" rows=\"10\">" << out.str () << "</textarea>\r\n<br>\r\n<br>\r\n"
+						     "<textarea readonly name=\"record\" cols=\"80\" rows=\"10\">" << HtmlEscape (out.str ()) << "</textarea>\r\n<br>\r\n<br>\r\n"
 						     "<b>" << tr("Register at reg.i2p") << ":</b>\r\n<br>\r\n"
 						     "<b>" << tr("Description") << ":</b>\r\n<input type=\"text\" maxlength=\"64\" name=\"desc\" placeholder=\"" << tr("A bit information about service on domain") << "\">\r\n"
 						     "<input type=\"submit\" value=\"" << tr("Submit") << "\">\r\n"
@@ -1657,7 +1692,7 @@ namespace http {
 			else
 				s << "<b>" << tr("ERROR") << "</b>:&nbsp;" << tr("Such destination is not found") << "\r\n<br>\r\n<br>\r\n";
 
-			s << "<a href=\"" << webroot << "?page=local_destination&b32=" << b32 << "\">" << tr("Return to destination page") << "</a>\r\n";
+			s << "<a href=\"" << webroot << "?page=local_destination&b32=" << HtmlEscape (b32) << "\">" << tr("Return to destination page") << "</a>\r\n";
 			return;
 		}
 		else if (cmd == HTTP_COMMAND_SETLANGUAGE)
@@ -1678,7 +1713,7 @@ namespace http {
 		else
 		{
 			res.code = 400;
-			ShowError(s, std::string (tr("Unknown command")) + ": " + cmd); // TODO
+			ShowError(s, std::string (tr("Unknown command")) + ": " + HtmlEscape (cmd));
 			return;
 		}
 

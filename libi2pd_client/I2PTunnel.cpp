@@ -535,7 +535,7 @@ namespace client
 						else if (boost::istarts_with (line, "Connection:"))
 						{
 							auto x = line.find("pgrade");
-							if (x != std::string::npos && x && std::tolower(line[x - 1]) == 'u') // upgrade or Upgrade
+							if (x != std::string::npos && x && std::tolower(static_cast<unsigned char>(line[x - 1])) == 'u') // upgrade or Upgrade
 							{
 								m_OutHeader << line << "\n";
 								m_IsUpgradeRequested = true;
@@ -626,7 +626,7 @@ namespace client
 						};
 						bool matched = false;
 						for (const auto& it: excluded)
-							if (line.starts_with (it))
+							if (boost::istarts_with (line, it))
 							{
 								matched = true;
 								break;

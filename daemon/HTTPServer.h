@@ -40,7 +40,7 @@ namespace http
 			void HandleReceive (const boost::system::error_code& ecode, std::size_t bytes_transferred);
 			void Terminate     (const boost::system::error_code& ecode);
 
-			void RunRequest ();
+			bool RunRequest ();
 			bool CheckAuth     (const HTTPReq & req);
 			void HandleRequest (const HTTPReq & req);
 			void HandlePage    (const HTTPReq & req, HTTPRes & res, std::stringstream& data);

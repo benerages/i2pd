@@ -260,7 +260,11 @@ namespace transport
             size_t cipherTextLen = i2p::crypto::GetMLKEMCipherTextLen (m_CryptoType);
 			std::vector<uint8_t> kemCiphertext(cipherTextLen);
 			uint8_t sharedSecret[32];
-			m_PQKeys->Encaps (kemCiphertext.data (), sharedSecret);
+			if (!m_PQKeys->Encaps (kemCiphertext.data (), sharedSecret))
+			{
+				LogPrint (eLogWarning, "NTCP2: SessionCreated ML-KEM encapsulation failed");
+				return false;
+			}
 			if (!Encrypt (kemCiphertext.data (), m_Buffer + offset, cipherTextLen))
 			{
 				LogPrint (eLogWarning, "NTCP2: SessionCreated ML-KEM ciphertext section AEAD encryption failed");
@@ -465,7 +469,11 @@ namespace transport
 			offset += cipherTextLen + 16;
 			// decaps
 			uint8_t sharedSecret[32];
-			m_PQKeys->Decaps (kemCiphertext.data (), sharedSecret);
+			if (!m_PQKeys || !m_PQKeys->Decaps (kemCiphertext.data (), sharedSecret))
+			{
+				LogPrint (eLogWarning, "NTCP2: SessionCreated ML-KEM decapsulation failed");
+				return false;
+			}
 			MixKey (sharedSecret);
 		}
 #endif
@@ -1474,6 +1482,7 @@ namespace transport
 		if (totalLen > NTCP2_UNENCRYPTED_FRAME_MAX_SIZE)
 		{
 			LogPrint (eLogError, "NTCP2: Frame to send is too long ", totalLen);
+			delete[] m_NextSendBuffer; m_NextSendBuffer = nullptr;
 			return;
 		}
 		uint8_t nonce[12];
@@ -1632,6 +1641,12 @@ namespace transport
 	void NTCP2Session::SendRouterInfo ()
 	{
 		if (!IsEstablished ()) return;
+		if (m_IsSending)
+		{
+			// Defer until the in-flight async_write finishes in HandleNextFrameSent
+			m_NextRouterInfoResendTime = 1;
+			return;
+		}
 		auto riBuffer =  i2p::context.CopyRouterInfoBuffer ();
 		auto riLen = riBuffer->GetBufferLen ();
 		size_t payloadLen = riLen + 3 + 1 + 7; // 3 bytes block header + 1 byte RI flag + 7 bytes DateTime
@@ -1654,7 +1669,7 @@ namespace transport
 
 	void NTCP2Session::SendTermination (NTCP2TerminationReason reason)
 	{
-		if (!m_SendKey ||
+		if (m_IsSending || !m_SendKey ||
 #if OPENSSL_SIPHASH
 			!m_SendMDCtx
 #else
@@ -2238,12 +2253,12 @@ namespace transport
 				if (!m_ProxyAuthorization.empty ())
 					req.AddHeader("Proxy-Authorization", m_ProxyAuthorization);
 
-				boost::asio::streambuf writebuff;
-				std::ostream out(&writebuff);
+				auto writebuff = std::make_shared<boost::asio::streambuf>();
+				std::ostream out(writebuff.get());
 				out << req.to_string();
 
-				boost::asio::async_write(conn->GetSocket(), writebuff.data(), boost::asio::transfer_all(),
-					[](const boost::system::error_code & ec, std::size_t transferred)
+				boost::asio::async_write(conn->GetSocket(), writebuff->data(), boost::asio::transfer_all(),
+					[writebuff](const boost::system::error_code & ec, std::size_t transferred)
 					{
 						(void) transferred;
 						if(ec)

@@ -198,7 +198,11 @@ namespace stream
 			uint32_t GetSendStreamID () const { return m_SendStreamID; };
 			uint32_t GetRecvStreamID () const { return m_RecvStreamID; };
 			std::shared_ptr<const i2p::data::LeaseSet> GetRemoteLeaseSet () const { return m_RemoteLeaseSet; };
-			std::shared_ptr<const i2p::data::IdentityEx> GetRemoteIdentity () const { return m_RemoteIdentity; };
+			std::shared_ptr<const i2p::data::IdentityEx> GetRemoteIdentity () const
+			{
+				std::lock_guard<std::mutex> l(m_RemoteIdentityMutex);
+				return m_RemoteIdentity;
+			}
 			bool IsOpen () const { return m_Status == eStreamStatusOpen; };
 			bool IsEstablished () const { return m_SendStreamID; };
 			bool IsIncoming () const { return m_IsIncoming; };
@@ -270,6 +274,12 @@ namespace stream
 			void ResetWindowSize ();
 			void CancelRemoteLeaseChange ();
 
+			void SetRemoteIdentity (std::shared_ptr<const i2p::data::IdentityEx> identity)
+			{
+				std::lock_guard<std::mutex> l(m_RemoteIdentityMutex);
+				m_RemoteIdentity = std::move (identity);
+			}
+
 		private:
 
 			boost::asio::io_context& m_Service;
@@ -286,6 +296,7 @@ namespace stream
 				m_IsRemoteLeaseChangeInProgress, m_IsBufferEmpty, m_IsJavaClient, m_DontSign;
 			StreamingDestination& m_LocalDestination;
 			// own reference to the pool: the destination can be gone by the time we are destroyed
+			mutable std::mutex m_RemoteIdentityMutex;
 			std::shared_ptr<const i2p::data::IdentityEx> m_RemoteIdentity;
 			std::shared_ptr<const i2p::crypto::Verifier> m_TransientVerifier; // in case of offline key
 			std::shared_ptr<const i2p::data::LeaseSet> m_RemoteLeaseSet;

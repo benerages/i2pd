@@ -9,6 +9,7 @@
 #ifndef DAEMON_H__
 #define DAEMON_H__
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -36,7 +37,7 @@ namespace util
 	public:
 		
 		bool isDaemon;
-		bool running;
+		std::atomic<bool> running;
 
 	protected:
 
@@ -134,7 +135,7 @@ namespace util
 
 		public:
 
-			int gracefulShutdownInterval; // in seconds
+			std::atomic<int> gracefulShutdownInterval; // in seconds
 	};
 #if !defined(__HAIKU__)
 	#define Daemon i2p::util::DaemonUnix::Instance()

@@ -384,7 +384,7 @@ namespace client
 			client_tunnels.add_child(it.second->GetName (), ct);
 		}
 
-		auto& serverTunnels = i2p::client::context.GetServerTunnels ();
+		auto serverTunnels = i2p::client::context.GetServerTunnels ();
 		if (!serverTunnels.empty ()) {
 			for (auto& it: serverTunnels)
 			{
@@ -396,7 +396,7 @@ namespace client
 			}
 		}
 
-		auto& clientForwards = i2p::client::context.GetClientForwards ();
+		auto clientForwards = i2p::client::context.GetClientForwards ();
 		if (!clientForwards.empty ())
 		{
 			for (auto& it: clientForwards)
@@ -408,7 +408,7 @@ namespace client
 			}
 		}
 
-		auto& serverForwards = i2p::client::context.GetServerForwards ();
+		auto serverForwards = i2p::client::context.GetServerForwards ();
 		if (!serverForwards.empty ())
 		{
 			for (auto& it: serverForwards)

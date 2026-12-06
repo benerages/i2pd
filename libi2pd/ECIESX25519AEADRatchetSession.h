@@ -88,6 +88,8 @@ namespace garlic
 			std::shared_ptr<ECIESX25519AEADRatchetSession> GetSession () { return m_Session; };
 			void SetTrimBehind (int index) { if (index > m_TrimBehindIndex) m_TrimBehindIndex = index; };
 			int GetTrimBehind () const { return m_TrimBehindIndex; };
+			void SetPairedSendTagset (std::shared_ptr<RatchetTagSet> sendTagset) { m_PairedSendTagset = std::move (sendTagset); };
+			std::shared_ptr<RatchetTagSet> GetPairedSendTagset () const { return m_PairedSendTagset; };
 
 			void Expire ();
 			bool IsExpired (uint64_t ts) const;
@@ -100,6 +102,7 @@ namespace garlic
 
 			int m_TrimBehindIndex = 0;
 			std::shared_ptr<ECIESX25519AEADRatchetSession> m_Session;
+			std::shared_ptr<RatchetTagSet> m_PairedSendTagset;
 			bool m_IsNS;
 			uint64_t m_ExpirationTimestamp = 0;
 	};
@@ -155,7 +158,8 @@ namespace garlic
 		{
 			int keyID = 0;
 			std::shared_ptr<i2p::crypto::X25519Keys> key;
-			uint8_t remote[32]; // last remote public key
+			uint8_t remote[32] = {}; // last remote public key
+			bool hasRemote = false;
 			bool newKey = true;
 			int GetReceiveTagSetID () const { return newKey ? (2*keyID + 1) : 2*keyID; }
 		};
@@ -235,12 +239,10 @@ namespace garlic
 			i2p::data::CryptoKeyType m_RemoteStaticKeyType;
 			uint8_t m_RemoteStaticKey[32];
 			uint8_t m_Aepk[32]; // Alice's ephemeral keys, for incoming only
-			uint8_t m_NSREncodedKey[32], m_NSRH[32], m_NSRKey[32]; // new session reply, for incoming only
+			uint8_t m_NSRH[32], m_NSRInitialCK[64]; // new session reply initial Noise state, for incoming only
 			std::shared_ptr<i2p::crypto::X25519Keys> m_EphemeralKeys;
 #if OPENSSL_PQ
 			std::unique_ptr<i2p::crypto::MLKEMKeys> m_PQKeys;
-			std::unique_ptr<std::array<uint8_t, 64> > m_NSRCK; // before cipher text encryption
-			std::unique_ptr<std::vector<uint8_t> > m_NSRCT;
 #endif
 			SessionState m_State = eSessionStateNew;
 			uint64_t m_SessionCreatedTimestamp = 0, m_LastActivityTimestamp = 0, // incoming (in seconds)

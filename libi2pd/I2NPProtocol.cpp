@@ -307,14 +307,16 @@ namespace i2p
 	std::shared_ptr<I2NPMessage> CreateDatabaseStoreMsg (const i2p::data::IdentHash& storeHash, std::shared_ptr<const i2p::data::LeaseSet> leaseSet)
 	{
 		if (!leaseSet) return nullptr;
-		auto m = NewI2NPMessage (DATABASE_STORE_HEADER_SIZE + leaseSet->GetBufferLen ());
+		size_t lsLen = leaseSet->GetBufferLen ();
+		if (lsLen > i2p::data::MAX_LS_BUFFER_SIZE) return nullptr;
+		auto m = NewI2NPMessage (DATABASE_STORE_HEADER_SIZE + lsLen);
 		uint8_t * payload = m->GetPayload ();
 		memcpy (payload + DATABASE_STORE_KEY_OFFSET, storeHash, 32);
 		payload[DATABASE_STORE_TYPE_OFFSET] = leaseSet->GetStoreType (); // 1 for LeaseSet
 		htobe32buf (payload + DATABASE_STORE_REPLY_TOKEN_OFFSET, 0);
 		size_t size = DATABASE_STORE_HEADER_SIZE;
-		memcpy (payload + size, leaseSet->GetBuffer (), leaseSet->GetBufferLen ());
-		size += leaseSet->GetBufferLen ();
+		memcpy (payload + size, leaseSet->GetBuffer (), lsLen);
+		size += lsLen;
 		m->len += size;
 		m->FillI2NPMessageHeader (eI2NPDatabaseStore);
 		return m;
@@ -323,7 +325,9 @@ namespace i2p
 	std::shared_ptr<I2NPMessage> CreateDatabaseStoreMsg (std::shared_ptr<const i2p::data::LocalLeaseSet> leaseSet, uint32_t replyToken, std::shared_ptr<const i2p::tunnel::InboundTunnel> replyTunnel)
 	{
 		if (!leaseSet) return nullptr;
-		auto m = NewI2NPMessage (DATABASE_STORE_HEADER_SIZE + (replyToken && replyTunnel ? 4 + 32 : 0) + leaseSet->GetBufferLen ());
+		size_t lsLen = leaseSet->GetBufferLen ();
+		if (lsLen > i2p::data::MAX_LS_BUFFER_SIZE) return nullptr;
+		auto m = NewI2NPMessage (DATABASE_STORE_HEADER_SIZE + (replyToken && replyTunnel ? 4 + 32 : 0) + lsLen);
 		uint8_t * payload = m->GetPayload ();
 		memcpy (payload + DATABASE_STORE_KEY_OFFSET, leaseSet->GetStoreHash (), 32);
 		payload[DATABASE_STORE_TYPE_OFFSET] = leaseSet->GetStoreType (); // LeaseSet or LeaseSet2
@@ -331,18 +335,15 @@ namespace i2p
 		size_t size = DATABASE_STORE_HEADER_SIZE;
 		if (replyToken && replyTunnel)
 		{
-			if (replyTunnel)
-			{
-				htobe32buf (payload + size, replyTunnel->GetNextTunnelID ());
-				size += 4; // reply tunnelID
-				memcpy (payload + size, replyTunnel->GetNextIdentHash (), 32);
-				size += 32; // reply tunnel gateway
-			}
-			else
-				htobe32buf (payload + DATABASE_STORE_REPLY_TOKEN_OFFSET, 0);
+			htobe32buf (payload + size, replyTunnel->GetNextTunnelID ());
+			size += 4; // reply tunnelID
+			memcpy (payload + size, replyTunnel->GetNextIdentHash (), 32);
+			size += 32; // reply tunnel gateway
 		}
-		memcpy (payload + size, leaseSet->GetBuffer (), leaseSet->GetBufferLen ());
-		size += leaseSet->GetBufferLen ();
+		else if (replyToken)
+			htobe32buf (payload + DATABASE_STORE_REPLY_TOKEN_OFFSET, 0);
+		memcpy (payload + size, leaseSet->GetBuffer (), lsLen);
+		size += lsLen;
 		m->len += size;
 		m->FillI2NPMessageHeader (eI2NPDatabaseStore);
 		return m;

@@ -59,6 +59,13 @@ namespace client
 			void HandleRequestReceived (const boost::system::error_code& ecode, size_t bytes_transferred,
 				std::shared_ptr<ssl_socket> socket, std::shared_ptr<I2PControlBuffer> buf);
 			template<typename ssl_socket>
+			void ReadBodyAndProcess (std::shared_ptr<ssl_socket> socket,
+				std::shared_ptr<std::stringstream> ss, std::shared_ptr<I2PControlBuffer> buf,
+				std::shared_ptr<boost::asio::steady_timer> timer, size_t rem, bool isHtml);
+			template<typename ssl_socket>
+			void ProcessRequest (std::shared_ptr<ssl_socket> socket,
+				std::shared_ptr<std::stringstream> ss, bool isHtml);
+			template<typename ssl_socket>
 			void SendResponse (std::shared_ptr<ssl_socket> socket,
 				std::ostringstream& response, bool isHtml);
 

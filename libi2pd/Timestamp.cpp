@@ -263,16 +263,18 @@ namespace util
 
 	void GetDateString (uint64_t timestamp, char * date)
 	{
-		using clock = std::chrono::system_clock;
+		// Clamp to valid 4-digit year range (1970..9999) and avoid 64-bit nanosecond overflow
+		constexpr uint64_t MAX_SAFE_TIMESTAMP = 253402300799ULL; // 9999-12-31T23:59:59Z
+		if (timestamp > MAX_SAFE_TIMESTAMP) timestamp = MAX_SAFE_TIMESTAMP;
 #if defined(__cpp_lib_format) && !defined(MAC_OSX)
-		std::string d = std::format("{:%Y%m%d}", clock::time_point (std::chrono::seconds(timestamp)));
+		std::string d = std::format("{:%Y%m%d}", std::chrono::sys_seconds (std::chrono::seconds (timestamp)));
 		if (d.length () >= 8)
 			memcpy (date, d.c_str (), 8);
 		else
 			memset (date, '0', 8);
 		date[8] = 0;
 #else
-		auto t = clock::to_time_t (clock::time_point (std::chrono::seconds(timestamp)));
+		time_t t = static_cast<time_t>(timestamp);
 		struct tm tm;
 #ifdef _WIN32
 		gmtime_s(&tm, &t);

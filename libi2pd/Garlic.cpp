@@ -490,11 +490,17 @@ namespace garlic
 
 	void GarlicDestination::HandleGarlicMessage (std::shared_ptr<I2NPMessage> msg)
 	{
+		size_t payloadLen = msg->GetPayloadLength ();
+		if (payloadLen < 4)
+		{
+			LogPrint (eLogWarning, "Garlic: Message payload is too short ", payloadLen);
+			return;
+		}
 		uint8_t * buf = msg->GetPayload ();
 		uint32_t length = bufbe32toh (buf);
-		if (length > msg->GetLength ())
+		if (length > payloadLen - 4)
 		{
-			LogPrint (eLogWarning, "Garlic: Message length ", length, " exceeds I2NP message length ", msg->GetLength ());
+			LogPrint (eLogWarning, "Garlic: Message length ", length, " exceeds I2NP payload length ", payloadLen - 4);
 			return;
 		}
 		auto mod = length & 0x0f; // %16
@@ -504,7 +510,7 @@ namespace garlic
 		bool found = HandleECIESx25519TagMessage (buf, length);
 		if (!found)
 		{
-			auto it = !mod ? m_Tags.find (SessionTag(buf)) : m_Tags.end (); // AES block is multiple of 16
+			auto it = (!mod && length >= 32) ? m_Tags.find (SessionTag(buf)) : m_Tags.end (); // AES block is multiple of 16 and >= 32 bytes
 			// AES tag might be used even if encryption type is not ElGamal/AES
 			if (it != m_Tags.end ()) // try AES tag
 			{
@@ -559,6 +565,7 @@ namespace garlic
 
 	bool GarlicDestination::HandleECIESx25519TagMessage (uint8_t * buf, size_t len)
 	{
+		if (len < 8) return false;
 		uint64_t tag;
 		memcpy (&tag, buf, 8);
 		auto it = m_ECIESx25519Tags.find (tag);
@@ -644,6 +651,11 @@ namespace garlic
 		buf++; len--;
 		for (int i = 0; i < numCloves; i++)
 		{
+			if (len < 1)
+			{
+				LogPrint (eLogError, "Garlic: Clove payload is truncated");
+				break;
+			}
 			const uint8_t * buf1 = buf;
 			// delivery instructions
 			uint8_t flag = buf[0];

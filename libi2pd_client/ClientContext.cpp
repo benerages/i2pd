@@ -157,19 +157,22 @@ namespace client
 			socksProxy->Stop();
 		}
 
-		for (auto& it: m_ClientTunnels)
 		{
-			LogPrint(eLogInfo, "Clients: Stopping I2P client tunnel on port ", it.first);
-			it.second->Stop ();
-		}
-		m_ClientTunnels.clear ();
+			std::lock_guard<std::mutex> l(m_TunnelsMutex);
+			for (auto& it: m_ClientTunnels)
+			{
+				LogPrint(eLogInfo, "Clients: Stopping I2P client tunnel on port ", it.first);
+				it.second->Stop ();
+			}
+			m_ClientTunnels.clear ();
 
-		for (auto& it: m_ServerTunnels)
-		{
-			LogPrint(eLogInfo, "Clients: Stopping I2P server tunnel");
-			it.second->Stop ();
+			for (auto& it: m_ServerTunnels)
+			{
+				LogPrint(eLogInfo, "Clients: Stopping I2P server tunnel");
+				it.second->Stop ();
+			}
+			m_ServerTunnels.clear ();
 		}
-		m_ServerTunnels.clear ();
 
 		if (m_SamBridge)
 		{
@@ -206,22 +209,28 @@ namespace client
 		}
 
 #ifndef NO_TORRENTS
-		// start torrents RPC server
-		for (auto& it: m_TorrentsRPCServers)
-			it.second->Stop ();
-
-		for (auto& it: m_TorrentsTunnels)
+		// stop torrents RPC server and tunnels
+		bool hadTorrents = false;
 		{
-			LogPrint(eLogInfo, "Clients: Stopping torrents tunnel");
-			it.second->Stop ();
+			std::lock_guard<std::mutex> l(m_TunnelsMutex);
+			for (auto& it: m_TorrentsRPCServers)
+				it.second->Stop ();
+
+			for (auto& it: m_TorrentsTunnels)
+			{
+				LogPrint(eLogInfo, "Clients: Stopping torrents tunnel");
+				it.second->Stop ();
+			}
+			hadTorrents = !m_TorrentsTunnels.empty ();
+			m_TorrentsTunnels.clear ();
+			m_TorrentsRPCServers.clear ();
 		}
-		if (!m_TorrentsTunnels.empty ())
+		if (hadTorrents)
 		{
 			// let torrent tunnels finish
 			LogPrint(eLogInfo, "Clients: Waiting for ", STOP_DESTINATIONS_TIMEOUT, "seconds");
 			std::this_thread::sleep_for (std::chrono::seconds (STOP_DESTINATIONS_TIMEOUT));
 		}
-		m_TorrentsTunnels.clear ();
 #endif
 
 		{
@@ -263,8 +272,11 @@ namespace client
 		// handle tunnels
 		// take the acceptors off first, a tunnel still in the config sets its own back
 		// while it is read, incoming streams wait in the queue meanwhile
-		for (auto& it: m_ServerTunnels)
-			it.second->DetachAcceptor ();
+		{
+			std::lock_guard<std::mutex> l(m_TunnelsMutex);
+			for (auto& it: m_ServerTunnels)
+				it.second->DetachAcceptor ();
+		}
 		// reset isUpdated for each tunnel
 		VisitTunnels (false);
 		// reload tunnels
@@ -773,6 +785,7 @@ namespace client
 							LogPrint(eLogInfo, "Clients: UDP Client tunnel keep alive interval set to ", keepAlive);
 						}
 
+						std::lock_guard<std::mutex> lock(m_ForwardsMutex);
 						auto ins = m_ClientForwards.insert (std::make_pair (end, clientTunnel));
 						if (ins.second)
 						{
@@ -850,6 +863,7 @@ namespace client
 							clientTunnel->SetNewDestOnResume(section.second.get (boost::property_tree::ptree::path_type (I2P_CLIENT_TUNNEL_NEW_DEST_ON_RESUME, '/'), false));
 						}
 
+						std::lock_guard<std::mutex> lock(m_TunnelsMutex);
 						auto ins = m_ClientTunnels.insert (std::make_pair (clientEndpoint, clientTunnel));
 						if (ins.second)
 						{
@@ -1009,6 +1023,7 @@ namespace client
 						while (comma != std::string::npos);
 						serverTunnel->SetAccessList (idents);
 					}
+					std::lock_guard<std::mutex> lock(m_TunnelsMutex);
 					auto ins = m_ServerTunnels.insert (std::make_pair (
 							std::make_pair (localDestination->GetIdentHash (), inPort),
 							serverTunnel));
@@ -1088,7 +1103,11 @@ namespace client
 					}
 					auto torrentsTunnel = std::make_shared<i2p::torrents::TorrentsTunnel> (name,
 						localDestination, torrentsDir, trackers, dht, dhtFileName, web);
-					auto [iit, inserted] = m_TorrentsTunnels.emplace (localDestination->GetIdentHash (), torrentsTunnel);
+					bool inserted = false;
+					{
+						std::lock_guard<std::mutex> lock(m_TunnelsMutex);
+						inserted = m_TorrentsTunnels.emplace (localDestination->GetIdentHash (), torrentsTunnel).second;
+					}
 					if (inserted)
 					{
 						torrentsTunnel->Start ();
@@ -1249,48 +1268,54 @@ namespace client
 
 	void ClientContext::VisitTunnels (bool clean)
 	{
-		for (auto it = m_ClientTunnels.begin (); it != m_ClientTunnels.end ();)
 		{
-			if(clean && !it->second->isUpdated) {
-				it->second->Stop ();
-				it = m_ClientTunnels.erase(it);
-			} else {
-				it->second->isUpdated = false;
-				it++;
+			std::lock_guard<std::mutex> l(m_TunnelsMutex);
+			for (auto it = m_ClientTunnels.begin (); it != m_ClientTunnels.end ();)
+			{
+				if(clean && !it->second->isUpdated) {
+					it->second->Stop ();
+					it = m_ClientTunnels.erase(it);
+				} else {
+					it->second->isUpdated = false;
+					it++;
+				}
 			}
-		}
 
-		for (auto it = m_ServerTunnels.begin (); it != m_ServerTunnels.end ();)
-		{
-			if(clean && !it->second->isUpdated) {
-				it->second->Stop ();
-				it = m_ServerTunnels.erase(it);
-			} else {
-				it->second->isUpdated = false;
-				it++;
+			for (auto it = m_ServerTunnels.begin (); it != m_ServerTunnels.end ();)
+			{
+				if(clean && !it->second->isUpdated) {
+					it->second->Stop ();
+					it = m_ServerTunnels.erase(it);
+				} else {
+					it->second->isUpdated = false;
+					it++;
+				}
 			}
 		}
 
 		// TODO: Write correct UDP tunnels stop
-		for (auto it = m_ClientForwards.begin (); it != m_ClientForwards.end ();)
 		{
-			if(clean && !it->second->isUpdated) {
-				it->second->Stop ();
-				it = m_ClientForwards.erase(it);
-			} else {
-				it->second->isUpdated = false;
-				it++;
+			std::lock_guard<std::mutex> l(m_ForwardsMutex);
+			for (auto it = m_ClientForwards.begin (); it != m_ClientForwards.end ();)
+			{
+				if(clean && !it->second->isUpdated) {
+					it->second->Stop ();
+					it = m_ClientForwards.erase(it);
+				} else {
+					it->second->isUpdated = false;
+					it++;
+				}
 			}
-		}
 
-		for (auto it = m_ServerForwards.begin (); it != m_ServerForwards.end ();)
-		{
-			if(clean && !it->second->isUpdated) {
-				it->second->Stop ();
-				it = m_ServerForwards.erase(it);
-			} else {
-				it->second->isUpdated = false;
-				it++;
+			for (auto it = m_ServerForwards.begin (); it != m_ServerForwards.end ();)
+			{
+				if(clean && !it->second->isUpdated) {
+					it->second->Stop ();
+					it = m_ServerForwards.erase(it);
+				} else {
+					it->second->isUpdated = false;
+					it++;
+				}
 			}
 		}
 	}
@@ -1308,6 +1333,7 @@ namespace client
 		{
 			LogPrint (eLogError, "Clients: Can't create torrents RPC server of port: ", port, " :", ex.what());
 		}
+		std::lock_guard<std::mutex> l(m_TunnelsMutex);
 		if (server)
 			return m_TorrentsRPCServers.try_emplace (port, server).first->second;
 		else

@@ -242,17 +242,26 @@ namespace crypto
 	{
 		// signature
 		ECDSA_SIG * sig = ECDSA_SIG_new();
+		if (!sig) return false;
 		ECDSA_SIG_set0 (sig, BN_bin2bn (signature, GetSignatureLen ()/2, NULL),
 			BN_bin2bn (signature + GetSignatureLen ()/2, GetSignatureLen ()/2, NULL));
 		// to DER format
-		std::vector<uint8_t> sign(GetSignatureLen () + 8);
+		int derLen = i2d_ECDSA_SIG (sig, nullptr);
+		if (derLen <= 0)
+		{
+			ECDSA_SIG_free (sig);
+			return false;
+		}
+		std::vector<uint8_t> sign(derLen);
 		uint8_t * s = sign.data ();
 		auto l = i2d_ECDSA_SIG (sig, &s);
 		ECDSA_SIG_free(sig);
+		if (l <= 0) return false;
 		// verify
 		EVP_MD_CTX * ctx = EVP_MD_CTX_create ();
-		EVP_DigestVerifyInit (ctx, NULL, m_Hash, NULL, m_PublicKey);
-		auto ret = EVP_DigestVerify (ctx, sign.data (), l, buf, len) == 1;
+		if (!ctx) return false;
+		bool ret = EVP_DigestVerifyInit (ctx, NULL, m_Hash, NULL, m_PublicKey) == 1 &&
+			EVP_DigestVerify (ctx, sign.data (), l, buf, len) == 1;
 		EVP_MD_CTX_destroy (ctx);
 		return ret;
 	}
@@ -443,8 +452,9 @@ namespace crypto
 			uint8_t digest[64];
 			SHA512 (buf, len, digest);
 			EVP_MD_CTX * ctx = EVP_MD_CTX_create ();
-			EVP_DigestVerifyInit_ex (ctx, NULL, NULL, NULL, NULL, pkey, EDDSA25519phParams);
-			auto ret = EVP_DigestVerify (ctx, signature, 64, digest, 64);
+			if (!ctx) return false;
+			bool ret = EVP_DigestVerifyInit_ex (ctx, NULL, NULL, NULL, NULL, pkey, EDDSA25519phParams) == 1 &&
+				EVP_DigestVerify (ctx, signature, 64, digest, 64) == 1;
 			EVP_MD_CTX_destroy (ctx);
 			return ret;
 		}

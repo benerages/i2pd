@@ -440,28 +440,32 @@ namespace torrents
 	std::pair<std::shared_ptr<Torrent>, int> TorrentsTunnel::AddTorrent (std::string_view torrentFileContent)
 	{
 		auto torrent = std::make_shared<Torrent> (torrentFileContent);
-		auto it = m_Torrents.find (torrent->GetInfoHash ());
-		if (it == m_Torrents.end ())
+		if (torrent->GetError () != eTorrentErrorNoError || torrent->GetName ().empty ())
 		{
-			torrent->SetFullPath (m_TorrentsDir/std::filesystem::path (torrent->GetName ()));
-			auto [id, inserted] = InsertTorrent (torrent);
-			if (inserted)
-				boost::asio::post (GetDiskIOService (), [this, torrent]()
-					{
-						SaveTorrentFile (torrent);
-						InitTorrentFiles (torrent);
-					});
-			if (!torrent->GetError ())
-				boost::asio::post (GetService (), [this, torrent]
-				{
-					RequestTorrentTrackers (torrent, eTrackerAnnounceEventNone);
-					if (m_DHT) m_DHT->GetPeersAndAnnounce (torrent);
-				});
-			return { torrent, id };
+			LogPrint (eLogError, "TorrentsTunnel: Rejecting invalid torrent");
+			return { nullptr, 0 };
 		}
-		else
-			return { it->second, FindTorrentID (it->second) };
-		return { torrent, 0 };
+		{
+			std::lock_guard<std::mutex> l(m_TorrentsMutex);
+			auto it = m_Torrents.find (torrent->GetInfoHash ());
+			if (it != m_Torrents.end ())
+				return { it->second, FindTorrentID (it->second) };
+		}
+		torrent->SetFullPath (m_TorrentsDir/std::filesystem::path (torrent->GetName ()));
+		auto [id, inserted] = InsertTorrent (torrent);
+		if (inserted)
+			boost::asio::post (GetDiskIOService (), [this, torrent]()
+				{
+					SaveTorrentFile (torrent);
+					InitTorrentFiles (torrent);
+				});
+		if (!torrent->GetError ())
+			boost::asio::post (GetService (), [this, torrent]
+			{
+				RequestTorrentTrackers (torrent, eTrackerAnnounceEventNone);
+				if (m_DHT) m_DHT->GetPeersAndAnnounce (torrent);
+			});
+		return { torrent, id };
 	}
 
 	std::pair<std::shared_ptr<Torrent>, int> TorrentsTunnel::AddMagnet (std::string_view magnet)
@@ -528,18 +532,18 @@ namespace torrents
 			}
 			if (isInfoHashFound)
 			{
-				auto it = m_Torrents.find (infoHash);
-				if (it == m_Torrents.end ())
 				{
-					auto [torrent, id] = AddMagnet (infoHash, name.empty () ? hexStr : name, announce);
-					boost::asio::post (GetDiskIOService (), [this, torrent]()
-					{
-						SaveMagnetFile (torrent);
-					});
-					return { torrent, id };
+					std::lock_guard<std::mutex> l(m_TorrentsMutex);
+					auto it = m_Torrents.find (infoHash);
+					if (it != m_Torrents.end ())
+						return { it->second, FindTorrentID (it->second) };
 				}
-				else
-					return { it->second, FindTorrentID (it->second) };
+				auto [torrent, id] = AddMagnet (infoHash, name.empty () ? hexStr : name, announce);
+				boost::asio::post (GetDiskIOService (), [this, torrent]()
+				{
+					SaveMagnetFile (torrent);
+				});
+				return { torrent, id };
 			}
 		}
 		return { nullptr, 0 };
@@ -563,18 +567,18 @@ namespace torrents
 
 	std::pair<std::shared_ptr<Torrent>, int> TorrentsTunnel::AddInfoHash (const Torrent::InfoHash& infoHash)
 	{
-		auto it = m_Torrents.find (infoHash);
-		if (it == m_Torrents.end ())
 		{
-			auto [torrent, id] = AddMagnet (infoHash, infoHash.ToHexString (), "");
-			boost::asio::post (GetDiskIOService (), [this, torrent]()
-			{
-				SaveMagnetFile (torrent);
-			});
-			return { torrent, id };
+			std::lock_guard<std::mutex> l(m_TorrentsMutex);
+			auto it = m_Torrents.find (infoHash);
+			if (it != m_Torrents.end ())
+				return { it->second, FindTorrentID (it->second) };
 		}
-		else
-			return { it->second, FindTorrentID (it->second) };
+		auto [torrent, id] = AddMagnet (infoHash, infoHash.ToHexString (), "");
+		boost::asio::post (GetDiskIOService (), [this, torrent]()
+		{
+			SaveMagnetFile (torrent);
+		});
+		return { torrent, id };
 	}
 
 	std::pair<int, bool> TorrentsTunnel::InsertTorrent (std::shared_ptr<Torrent> torrent)
@@ -659,18 +663,21 @@ namespace torrents
 					std::filesystem::remove (magnetFile);
 				if (deleteFiles)
 				{
-					if (std::filesystem::exists (fullPath))
+					if (!fullPath.empty () && fullPath != m_TorrentsDir && std::filesystem::exists (fullPath))
 					{
 						std::filesystem::remove_all (fullPath, ec);
 						if (ec)
 							LogPrint (eLogError, "TorrentsTunnel: Can't delete ", fullPath);
 					}
-					auto partFilePath = fullPath; partFilePath += ".part";
-					if (std::filesystem::exists (partFilePath))
+					if (!fullPath.empty () && fullPath != m_TorrentsDir)
 					{
-						std::filesystem::remove (partFilePath, ec);
-						if (ec)
-							LogPrint (eLogError, "TorrentsTunnel: Can't delete ", partFilePath);
+						auto partFilePath = fullPath; partFilePath += ".part";
+						if (std::filesystem::exists (partFilePath))
+						{
+							std::filesystem::remove (partFilePath, ec);
+							if (ec)
+								LogPrint (eLogError, "TorrentsTunnel: Can't delete ", partFilePath);
+						}
 					}
 				}
 			});
@@ -842,6 +849,11 @@ namespace torrents
 	{
 		if (!torrent || torrent->IsStopped ()) return;
 		torrent->ParseInfo ();
+		if (torrent->GetError () != eTorrentErrorNoError || torrent->GetName ().empty ())
+		{
+			LogPrint (eLogError, "TorrentsTunnel: Rejecting invalid torrent metadata");
+			return;
+		}
 		torrent->SetFullPath (m_TorrentsDir/std::filesystem::path (torrent->GetName ()));
 		boost::asio::post (GetDiskIOService (), [this, torrent]()
 			{
@@ -1053,52 +1065,53 @@ namespace torrents
 						it++;
 				}
 			}
-			for (auto it: m_Torrents)
+			auto torrents = GetTorrents ();
+			for (const auto& torrent: torrents)
 			{
-				if (!it.second->IsStopped ())
+				if (!torrent->IsStopped ())
 				{
 					for (size_t i = 0; i < m_Trackers.size (); i++)
 					{
-						if (!it.second->GetNextTrackerRequestTime (i) &&  // first time
-							(std::get<1>(m_Trackers[i]) || it.second->GetAnnounceTrackerID () == (int)i))
+						if (!torrent->GetNextTrackerRequestTime (i) &&  // first time
+							(std::get<1>(m_Trackers[i]) || torrent->GetAnnounceTrackerID () == (int)i))
 						{
 							auto initialInterval = GetLocalDestination ()->GetRng()() %
-								(TRACKER_INITIAL_REQUEST_INTERVAL_VARIANCE*(m_Torrents.size ()/TRACKER_INITIAL_REQUEST_BATCH_SIZE + 1));
+								(TRACKER_INITIAL_REQUEST_INTERVAL_VARIANCE*(torrents.size ()/TRACKER_INITIAL_REQUEST_BATCH_SIZE + 1));
 							if (initialInterval <= TRACKER_REQUESTS_CHECK_TIMEOUT) initialInterval = 0; // request immeditely
-							it.second->SetNextTrackerRequestTime (i, ts + initialInterval);
+							torrent->SetNextTrackerRequestTime (i, ts + initialInterval);
 						}
-						if (ts >= it.second->GetNextTrackerRequestTime (i))
+						if (ts >= torrent->GetNextTrackerRequestTime (i))
 						{
-							if (i2p::util::GetSecondsSinceEpoch () > it.second->GetLastTrackerUpdateTime (i) + 2*it.second->GetInterval (i)/1000 && it.second->GetTrackerError (i).empty ())
+							if (i2p::util::GetSecondsSinceEpoch () > torrent->GetLastTrackerUpdateTime (i) + 2*torrent->GetInterval (i)/1000 && torrent->GetTrackerError (i).empty ())
 							{
-								it.second->SetTrackerError (i, "No response");
-								it.second->SetInterval (i, MIN_TRACKER_REQUESTS_INTERVAL); // try again shortly
+								torrent->SetTrackerError (i, "No response");
+								torrent->SetInterval (i, MIN_TRACKER_REQUESTS_INTERVAL); // try again shortly
 							}
-							if (RequestTracker (i, it.second, eTrackerAnnounceEventNone))
+							if (RequestTracker (i, torrent, eTrackerAnnounceEventNone))
 							{
-								auto nextInterval = it.second->GetInterval (i) + GetLocalDestination ()->GetRng()() % TRACKER_REQUESTS_INTERVAL_VARIANCE;
-								it.second->SetNextTrackerRequestTime (i, ts + nextInterval);
+								auto nextInterval = torrent->GetInterval (i) + GetLocalDestination ()->GetRng()() % TRACKER_REQUESTS_INTERVAL_VARIANCE;
+								torrent->SetNextTrackerRequestTime (i, ts + nextInterval);
 							}
 						}
 					}
 					if (SupportsDHT ())
 					{
-						uint64_t nextUpdateTime = it.second->GetNextDHTUpdateTime ()*1000;
+						uint64_t nextUpdateTime = torrent->GetNextDHTUpdateTime ()*1000;
 						if (nextUpdateTime)
 						{
 							if (ts >= nextUpdateTime)
 							{
-								if (m_DHT) m_DHT->GetPeersAndAnnounce (it.second);
-								if (it.second->GetLastDHTAnnounceTime ())
-									it.second->SetNextDHTUpdateTime (ts/1000 + DHT_TORRENT_UPDATE_INTERVAL +
+								if (m_DHT) m_DHT->GetPeersAndAnnounce (torrent);
+								if (torrent->GetLastDHTAnnounceTime ())
+									torrent->SetNextDHTUpdateTime (ts/1000 + DHT_TORRENT_UPDATE_INTERVAL +
 										GetLocalDestination ()->GetRng()() % DHT_TORRENT_UPDATE_INTERVAL_VARIANCE);
 								else
-									it.second->SetNextDHTUpdateTime (ts/1000 + DHT_TORRENT_INITIAL_UPDATE_INTERVAL +
+									torrent->SetNextDHTUpdateTime (ts/1000 + DHT_TORRENT_INITIAL_UPDATE_INTERVAL +
 										GetLocalDestination ()->GetRng()() % DHT_TORRENT_INITIAL_UPDATE_INTERVAL_VARIANCE);
 							}
 						}
 						else
-							it.second->SetNextDHTUpdateTime (ts/1000 + DHT_TORRENT_INITIAL_UPDATE_INTERVAL +
+							torrent->SetNextDHTUpdateTime (ts/1000 + DHT_TORRENT_INITIAL_UPDATE_INTERVAL +
 								GetLocalDestination ()->GetRng()() % DHT_TORRENT_INITIAL_UPDATE_INTERVAL_VARIANCE);
 					}
 				}
@@ -1141,16 +1154,16 @@ namespace torrents
 		if (ecode != boost::asio::error::operation_aborted)
 		{
 			auto ts = i2p::util::GetMonotonicSeconds ();
-			for (auto it: m_Torrents)
-				if (ts > it.second->GetNextReconnectTime ())
+			for (const auto& torrent: GetTorrents ())
+				if (ts > torrent->GetNextReconnectTime ())
 				{
-					if (!it.second->IsComplete () && !it.second->IsStopped ())
+					if (!torrent->IsComplete () && !torrent->IsStopped ())
 					{
-						auto numPeers = ConnectToPeers (it.second);
+						auto numPeers = ConnectToPeers (torrent);
 						if (numPeers)
 							LogPrint (eLogDebug, "TorrentsTunnel: Reconnecting to ", numPeers, " peers");
 					}
-					it.second->SetNextReconnectTime (ts + RECONNECT_INTERVAL + GetLocalDestination ()->GetRng ()() % RECONNECT_INTERVAL_VARIANCE);
+					torrent->SetNextReconnectTime (ts + RECONNECT_INTERVAL + GetLocalDestination ()->GetRng ()() % RECONNECT_INTERVAL_VARIANCE);
 				}
 
 			ScheduleReconnectCheck ();
@@ -1170,26 +1183,26 @@ namespace torrents
 		if (ecode != boost::asio::error::operation_aborted)
 		{
 			auto ts = i2p::util::GetMonotonicSeconds ();
-			for (auto it: m_Torrents)
-				if (ts > it.second->GetNextUpdateStatusTime ())
+			for (const auto& torrent: GetTorrents ())
+				if (ts > torrent->GetNextUpdateStatusTime ())
 				{
-					if (!it.second->IsStopped () && (it.second->IsActive () || !it.second->IsComplete ()))
+					if (!torrent->IsStopped () && (torrent->IsActive () || !torrent->IsComplete ()))
 					{
-						if (it.second->UpdateStatus (ts))
+						if (torrent->UpdateStatus (ts))
 						{
-							if (!it.second->IsComplete ())
-								VerifyAndCompleteTorrent (it.second);
+							if (!torrent->IsComplete ())
+								VerifyAndCompleteTorrent (torrent);
 						}
 						else
-							UpdatePeersPerPiece (it.second);
+							UpdatePeersPerPiece (torrent);
 					}
-					boost::asio::post (GetDiskIOService (), [torrent = it.second, ts]()
+					boost::asio::post (GetDiskIOService (), [torrent, ts]()
 					{
 						for (auto it: torrent->GetFiles ())
 							if (ts > it->GetLastAccessTime () + TORRENT_FILE_INACTIVITY_TIMEOUT)
 								it->Close ();
 					});
-					it.second->SetNextUpdateStatusTime (ts + TORRENTS_STATUS_UPDATE_INTERVAL + GetLocalDestination ()->GetRng ()() % TORRENTS_STATUS_UPDATE_INTERVAL_VARIANCE);
+					torrent->SetNextUpdateStatusTime (ts + TORRENTS_STATUS_UPDATE_INTERVAL + GetLocalDestination ()->GetRng ()() % TORRENTS_STATUS_UPDATE_INTERVAL_VARIANCE);
 				}
 			ScheduleStatusUpdate ();
 		}

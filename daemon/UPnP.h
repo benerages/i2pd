@@ -70,13 +70,14 @@ namespace transport
 			boost::asio::io_context m_Service;
 			boost::asio::steady_timer m_Timer;
 			bool m_upnpUrlsInitialized = false;
-			struct UPNPUrls m_upnpUrls;
-			struct IGDdatas m_upnpData;
+			bool m_upnpValidConnected = false;
+			struct UPNPUrls m_upnpUrls = {};
+			struct IGDdatas m_upnpData = {};
 
 			// For miniupnpc
 			struct UPNPDev * m_Devlist = 0;
-			char m_NetworkAddr[64];
-			char m_externalIPAddress[40];
+			char m_NetworkAddr[64] = {};
+			char m_externalIPAddress[40] = {};
 	};
 }
 }

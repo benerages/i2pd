@@ -17,7 +17,7 @@ namespace data
 {
 	constexpr size_t GZIP_CHUNK_SIZE = 16384;
 
-	GzipInflator::GzipInflator (): m_IsDirty (false)
+	GzipInflator::GzipInflator (): m_IsDirty (false), m_IsEnded (false), m_TotalOut (0)
 	{
 		memset (&m_Inflator, 0, sizeof (m_Inflator));
 		inflateInit2 (&m_Inflator, MAX_WBITS + 16); // gzip
@@ -25,7 +25,8 @@ namespace data
 
 	GzipInflator::~GzipInflator ()
 	{
-		inflateEnd (&m_Inflator);
+		if (!m_IsEnded)
+			inflateEnd (&m_Inflator);
 	}
 
 	size_t GzipInflator::Inflate (const uint8_t * in, size_t inLen, uint8_t * out, size_t outLen)
@@ -61,39 +62,58 @@ namespace data
 		}
 	}
 
-	void GzipInflator::Inflate (const uint8_t * in, size_t inLen, std::ostream& os)
+	void GzipInflator::Inflate (const uint8_t * in, size_t inLen, std::ostream& os, size_t maxOutLen)
 	{
+		if (m_IsEnded)
+		{
+			os.setstate (std::ios_base::failbit);
+			return;
+		}
 		m_IsDirty = true;
-		uint8_t * out = new uint8_t[GZIP_CHUNK_SIZE];
+		std::vector<uint8_t> out (GZIP_CHUNK_SIZE);
 		m_Inflator.next_in = const_cast<uint8_t *>(in);
 		m_Inflator.avail_in = inLen;
 		int ret;
 		do
 		{
-			m_Inflator.next_out = out;
+			m_Inflator.next_out = out.data ();
 			m_Inflator.avail_out = GZIP_CHUNK_SIZE;
 			ret = inflate (&m_Inflator, Z_NO_FLUSH);
 			if (ret < 0)
 			{
 				inflateEnd (&m_Inflator);
-				os.setstate(std::ios_base::failbit);
+				m_IsEnded = true;
+				os.setstate (std::ios_base::failbit);
 				break;
 			}
-			os.write ((char *)out, GZIP_CHUNK_SIZE - m_Inflator.avail_out);
+			size_t produced = GZIP_CHUNK_SIZE - m_Inflator.avail_out;
+			if (maxOutLen && (produced > maxOutLen || m_TotalOut > maxOutLen - produced))
+			{
+				LogPrint (eLogError, "Gzip: Decompressed output exceeds maximum size ", maxOutLen);
+				inflateEnd (&m_Inflator);
+				m_IsEnded = true;
+				os.setstate (std::ios_base::failbit);
+				break;
+			}
+			m_TotalOut += produced;
+			if (produced)
+				os.write ((char *)out.data (), produced);
 		}
-		while (!m_Inflator.avail_out); // more data to read
-		delete[] out;
+		while (!m_Inflator.avail_out && ret != Z_STREAM_END && !os.fail ()); // more data to read
 	}
 
-	void GzipInflator::Inflate (std::istream& in, std::ostream& out)
+	void GzipInflator::Inflate (std::istream& in, std::ostream& out, size_t maxOutLen)
 	{
-		uint8_t * buf = new uint8_t[GZIP_CHUNK_SIZE];
-		while (!in.eof ())
+		std::vector<uint8_t> buf (GZIP_CHUNK_SIZE);
+		while (in && !out.fail () && !m_IsEnded)
 		{
-			in.read ((char *) buf, GZIP_CHUNK_SIZE);
-			Inflate (buf, in.gcount (), out);
+			in.read ((char *)buf.data (), GZIP_CHUNK_SIZE);
+			auto n = in.gcount ();
+			if (n > 0)
+				Inflate (buf.data (), (size_t)n, out, maxOutLen);
+			else
+				break;
 		}
-		delete[] buf;
 	}
 
 	GzipDeflator::GzipDeflator (): m_IsDirty (false)

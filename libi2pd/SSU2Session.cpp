@@ -983,7 +983,11 @@ namespace transport
 		m_NoiseState->MixHash ( { {header.buf, 16}, {headerX, 16} } ); // h = SHA256(h || header)
 		m_NoiseState->MixHash (headerX + 16, 32); // h = SHA256(h || bepk);
 		uint8_t sharedSecret[32];
-		m_EphemeralKeys->Agree (X, sharedSecret);
+		if (!m_EphemeralKeys->Agree (X, sharedSecret))
+		{
+			LogPrint (eLogWarning, "SSU2: SessionCreated X25519 agreement failed");
+			return;
+		}
 		m_NoiseState->MixKey (sharedSecret);
 		// payload
 		size_t maxPayloadSize = m_MaxPayloadSize - 48;
@@ -993,7 +997,11 @@ namespace transport
         {
             size_t cipherTextLen = m_PQKeys->GetCTLen ();
 			std::vector<uint8_t> kemCiphertext(cipherTextLen);
-			m_PQKeys->Encaps (kemCiphertext.data (), sharedSecret);
+			if (!m_PQKeys->Encaps (kemCiphertext.data (), sharedSecret))
+			{
+				LogPrint (eLogWarning, "SSU2: SessionCreated ML-KEM encapsulation failed");
+				return;
+			}
 			if (!m_NoiseState->Encrypt (kemCiphertext.data (), payload, cipherTextLen))
 			{
 				LogPrint (eLogWarning, "SSU2: SessionCreated ML-KEM ciphertext section AEAD encryption failed");
@@ -1090,6 +1098,11 @@ namespace transport
 		{
 			i2p::data::CryptoKeyType cryptoType = (i2p::data::CryptoKeyType)(m_Version + 2);
 			size_t cipherTextLen = i2p::crypto::GetMLKEMCipherTextLen (cryptoType);
+			if (!cipherTextLen || offset + cipherTextLen + 16 > len)
+			{
+				LogPrint (eLogWarning, "SSU2: SessionCreated ML-KEM ciphertext section is too short ", len);
+				return false;
+			}
 			std::vector<uint8_t> kemCiphertext(cipherTextLen);
 			if (!m_NoiseState->Decrypt (buf + offset, kemCiphertext.data (), cipherTextLen))
 			{
@@ -1098,7 +1111,11 @@ namespace transport
 			}
 			m_NoiseState->MixHash (buf + offset, cipherTextLen + 16);
 			offset += cipherTextLen + 16;
-			m_PQKeys->Decaps (kemCiphertext.data (), sharedSecret);
+			if (!m_PQKeys || !m_PQKeys->Decaps (kemCiphertext.data (), sharedSecret))
+			{
+				LogPrint (eLogWarning, "SSU2: SessionCreated ML-KEM decapsulation failed");
+				return false;
+			}
 			m_NoiseState->MixKey (sharedSecret);
 		}
 #endif
@@ -3060,7 +3077,7 @@ namespace transport
 							m_Ranges[numRanges*2] = 0; m_Ranges[numRanges*2 + 1] = SSU2_MAX_NUM_ACNT; // NACKs 0, Acks 255
 							numRanges++;
 						}
-						if (d.rem > 0)
+						if (d.rem > 0 && numRanges < maxNumRanges)
 						{
 							m_Ranges[numRanges*2] = 0; m_Ranges[numRanges*2 + 1] = d.rem;
 							numRanges++;
@@ -3099,13 +3116,16 @@ namespace transport
 							numAcks -= SSU2_MAX_NUM_ACNT;
 							numRanges++;
 							numPackets += SSU2_MAX_NUM_ACNT;
-							m_Ranges[numRanges*2] = 0; // NACKs 0
 							if (numRanges >= maxNumRanges || numPackets >= SSU2_MAX_NUM_ACK_PACKETS) break;
+							m_Ranges[numRanges*2] = 0; // NACKs 0
 						}
-						if (numAcks > SSU2_MAX_NUM_ACNT) numAcks = SSU2_MAX_NUM_ACNT;
-						m_Ranges[numRanges*2 + 1] = (uint8_t)numAcks; // Acks
-						numPackets += numAcks;
-						numRanges++;
+						if (numRanges < maxNumRanges && numPackets < SSU2_MAX_NUM_ACK_PACKETS)
+						{
+							if (numAcks > SSU2_MAX_NUM_ACNT) numAcks = SSU2_MAX_NUM_ACNT;
+							m_Ranges[numRanges*2 + 1] = (uint8_t)numAcks; // Acks
+							numPackets += numAcks;
+							numRanges++;
+						}
 					}
 					if (it == m_OutOfSequencePackets.rend () &&
 						numRanges < maxNumRanges && numPackets < SSU2_MAX_NUM_ACK_PACKETS)
@@ -3122,13 +3142,18 @@ namespace transport
 					}
 					m_NumRanges = numRanges;
 				}
-				if (m_NumRanges)
-					memcpy (buf + 8, m_Ranges, m_NumRanges*2);
+				size_t maxCopyRanges = (len - 8) >> 1;
+				size_t numCopyRanges = std::min<size_t> (m_NumRanges, maxCopyRanges);
+				if (numCopyRanges)
+					memcpy (buf + 8, m_Ranges, numCopyRanges*2);
+				buf[7] = (uint8_t)acnt; // acnt
+				htobe16buf (buf + 1, 5 + numCopyRanges*2);
+				return 8 + numCopyRanges*2;
 			}
 		}
 		buf[7] = (uint8_t)acnt; // acnt
-		htobe16buf (buf + 1, 5 + m_NumRanges*2);
-		return 8 + m_NumRanges*2;
+		htobe16buf (buf + 1, 5);
+		return 8;
 	}
 
 	size_t SSU2Session::CreatePaddingBlock (uint8_t * buf, size_t len, size_t minSize)
@@ -3413,7 +3438,7 @@ namespace transport
 		// address block
 		payloadSize += CreateAddressBlock (payload + payloadSize, m_MaxPayloadSize  - payloadSize, m_RemoteEndpoint);
 		// path response
-		if (payloadSize + len > m_MaxPayloadSize)
+		if (payloadSize + len + 3 > m_MaxPayloadSize)
 		{
 			LogPrint (eLogWarning, "SSU2: Incorrect data size for path response ", len);
 			return;

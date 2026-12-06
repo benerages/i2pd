@@ -487,9 +487,21 @@ namespace garlic
 				(m_NextSendRatchet->newKey && keyID == m_NextSendRatchet->keyID -1))
 			{
 				if (flag & ECIESX25519_NEXT_KEY_KEY_PRESENT_FLAG)
+				{
 					memcpy (m_NextSendRatchet->remote, buf, 32);
+					m_NextSendRatchet->hasRemote = true;
+				}
+				if (!m_NextSendRatchet->hasRemote || !m_NextSendRatchet->key)
+				{
+					LogPrint (eLogWarning, "Garlic: Missing remote or local key for reverse next key");
+					return;
+				}
 				uint8_t sharedSecret[32], tagsetKey[32];
-				m_NextSendRatchet->key->Agree (m_NextSendRatchet->remote, sharedSecret);
+				if (!m_NextSendRatchet->key->Agree (m_NextSendRatchet->remote, sharedSecret))
+				{
+					LogPrint (eLogWarning, "Garlic: Incorrect reverse next key");
+					return;
+				}
 				i2p::crypto::HKDF (sharedSecret, nullptr, 0, "XDHRatchetTagSet", tagsetKey, 32); // tagsetKey = HKDF(sharedSecret, ZEROLEN, "XDHRatchetTagSet", 32)
 				auto newTagset = std::make_shared<RatchetTagSet> ();
 				newTagset->SetTagSetID (1 + m_NextSendRatchet->keyID + keyID);
@@ -533,10 +545,22 @@ namespace garlic
 			}
 			auto tagsetID = m_NextReceiveRatchet->GetReceiveTagSetID ();
 			if (flag & ECIESX25519_NEXT_KEY_KEY_PRESENT_FLAG)
+			{
 				memcpy (m_NextReceiveRatchet->remote, buf, 32);
+				m_NextReceiveRatchet->hasRemote = true;
+			}
+			if (!m_NextReceiveRatchet->hasRemote)
+			{
+				LogPrint (eLogWarning, "Garlic: Missing remote key for forward next key");
+				return;
+			}
 
 			uint8_t sharedSecret[32], tagsetKey[32];
-			m_NextReceiveRatchet->key->Agree (m_NextReceiveRatchet->remote, sharedSecret);
+			if (!m_NextReceiveRatchet->key->Agree (m_NextReceiveRatchet->remote, sharedSecret))
+			{
+				LogPrint (eLogWarning, "Garlic: Incorrect forward next key");
+				return;
+			}
 			i2p::crypto::HKDF (sharedSecret, nullptr, 0, "XDHRatchetTagSet", tagsetKey, 32); // tagsetKey = HKDF(sharedSecret, ZEROLEN, "XDHRatchetTagSet", 32)
 			auto newTagset = std::make_shared<ReceiveRatchetTagSet>(shared_from_this ());
 			newTagset->SetTagSetID (tagsetID);
@@ -668,18 +692,47 @@ namespace garlic
 		// we are Bob
 		m_NSRSendTagset = std::make_shared<RatchetTagSet>();
 		InitNewSessionTagset (m_NSRSendTagset);
-		uint64_t tag = m_NSRSendTagset->GetNextSessionTag (GetOwner ()->GetHKDFContext ());
+		memcpy (m_NSRH, m_H, 32);
+		memcpy (m_NSRInitialCK, m_CK, 64);
+		if (!NextNewSessionReplyMessage (payload, len, out, outLen))
+			return false;
+		m_State = eSessionStateNewSessionReplySent;
+		m_SessionCreatedTimestamp = i2p::util::GetSecondsSinceEpoch ();
+		return true;
+	}
 
+	bool ECIESX25519AEADRatchetSession::NextNewSessionReplyMessage (const uint8_t * payload, size_t len, uint8_t * out, size_t outLen)
+	{
+		// we are Bob: generate fresh ephemeral key (and ML-KEM encaps if PQ) for every NSR
+		// so no ChaCha20-Poly1305 (key, nonce=0) pair is ever reused.
+		size_t pqSectionLen = 0;
+#if OPENSSL_PQ
+		size_t cipherTextLen = 0;
+		if (m_PQKeys)
+		{
+			cipherTextLen = i2p::crypto::GetMLKEMCipherTextLen (m_RemoteStaticKeyType);
+			if (!cipherTextLen) return false;
+			pqSectionLen = cipherTextLen + 16;
+		}
+#endif
+		if (outLen < 8 + 32 + pqSectionLen + 16 + len + 16)
+		{
+			LogPrint (eLogError, "Garlic: NSR output buffer is too short ", outLen);
+			return false;
+		}
+		memcpy (m_H, m_NSRH, 32);
+		memcpy (m_CK, m_NSRInitialCK, 64);
+		m_N = 0;
+
+		uint64_t tag = m_NSRSendTagset->GetNextSessionTag (GetOwner ()->GetHKDFContext ());
 		size_t offset = 0;
 		memcpy (out + offset, &tag, 8);
 		offset += 8;
-		if (!GenerateEphemeralKeysAndEncode (out + offset)) // bepk
+		if (!GenerateEphemeralKeysAndEncode (out + offset)) // fresh bepk
 		{
 			LogPrint (eLogError, "Garlic: Can't encode elligator");
 			return false;
 		}
-		memcpy (m_NSREncodedKey, out + offset, 32); // for possible next NSR
-		memcpy (m_NSRH, m_H, 32);
 		offset += 32;
 		// KDF for Reply Key Section
 		MixHash ((const uint8_t *)&tag, 8); // h = SHA256(h || tag)
@@ -694,13 +747,13 @@ namespace garlic
 #if OPENSSL_PQ
 		if (m_PQKeys)
 		{
-			m_NSRCK = std::make_unique<std::array<uint8_t, 64> >();
-			memcpy (m_NSRCK->data (), m_CK, 64);
-			size_t cipherTextLen = i2p::crypto::GetMLKEMCipherTextLen (m_RemoteStaticKeyType);
-			m_NSRCT = std::make_unique<std::vector<uint8_t> >(cipherTextLen);
-			m_PQKeys->Encaps (m_NSRCT->data (), sharedSecret);
-
-			if (!Encrypt (m_NSRCT->data (), out + offset, cipherTextLen))
+			std::vector<uint8_t> kemCiphertext (cipherTextLen);
+			if (!m_PQKeys->Encaps (kemCiphertext.data (), sharedSecret))
+			{
+				LogPrint (eLogWarning, "Garlic: NSR ML-KEM encapsulation failed");
+				return false;
+			}
+			if (!Encrypt (kemCiphertext.data (), out + offset, cipherTextLen))
 			{
 				LogPrint (eLogWarning, "Garlic: NSR ML-KEM ciphertext section AEAD encryption failed");
 				return false;
@@ -728,76 +781,24 @@ namespace garlic
 		uint8_t keydata[64];
 		i2p::crypto::HKDF (m_CK, nullptr, 0, "", keydata); // keydata = HKDF(chainKey, ZEROLEN, "", 64)
 		// k_ab = keydata[0:31], k_ba = keydata[32:63]
-		auto receiveTagset = std::make_shared<ReceiveRatchetTagSet>(shared_from_this());
+		auto receiveTagset = std::make_shared<ReceiveRatchetTagSet>(shared_from_this ());
 		receiveTagset->DHInitialize (m_CK, keydata); // tagset_ab = DH_INITIALIZE(chainKey, k_ab)
 		receiveTagset->NextSessionTagRatchet ();
-		m_SendTagset = std::make_shared<RatchetTagSet>();
-		m_SendTagset->DHInitialize (m_CK, keydata + 32); // tagset_ba = DH_INITIALIZE(chainKey, k_ba)
-		m_SendTagset->NextSessionTagRatchet ();
+		auto sendTagset = std::make_shared<RatchetTagSet>();
+		sendTagset->DHInitialize (m_CK, keydata + 32); // tagset_ba = DH_INITIALIZE(chainKey, k_ba)
+		sendTagset->NextSessionTagRatchet ();
+		receiveTagset->SetPairedSendTagset (sendTagset);
+		if (!m_SendTagset)
+			m_SendTagset = sendTagset;
 		GenerateMoreReceiveTags (receiveTagset, (GetOwner () && GetOwner ()->GetNumRatchetInboundTags () > 0) ?
 			GetOwner ()->GetNumRatchetInboundTags () : ECIESX25519_MIN_NUM_GENERATED_TAGS);
-		i2p::crypto::HKDF (keydata + 32, nullptr, 0, "AttachPayloadKDF", m_NSRKey, 32); // k = HKDF(k_ba, ZEROLEN, "AttachPayloadKDF", 32)
+		uint8_t nsrKey[32];
+		i2p::crypto::HKDF (keydata + 32, nullptr, 0, "AttachPayloadKDF", nsrKey, 32); // k = HKDF(k_ba, ZEROLEN, "AttachPayloadKDF", 32)
 		// encrypt payload
 		uint8_t nonce[12]; memset (nonce, 0, 12); // seqn = 0
-		if (!i2p::crypto::AEADChaCha20Poly1305 (payload, len, m_H, 32, m_NSRKey, nonce, out + offset, len + 16, true)) // encrypt
+		if (!i2p::crypto::AEADChaCha20Poly1305 (payload, len, m_H, 32, nsrKey, nonce, out + offset, len + 16, true)) // encrypt
 		{
 			LogPrint (eLogWarning, "Garlic: NSR payload section AEAD encryption failed");
-			return false;
-		}
-		m_State = eSessionStateNewSessionReplySent;
-		m_SessionCreatedTimestamp = i2p::util::GetSecondsSinceEpoch ();
-
-		return true;
-	}
-
-	bool ECIESX25519AEADRatchetSession::NextNewSessionReplyMessage (const uint8_t * payload, size_t len, uint8_t * out, size_t outLen)
-	{
-		// we are Bob and sent NSR already
-		uint64_t tag = m_NSRSendTagset->GetNextSessionTag (GetOwner ()->GetHKDFContext ()); // next tag
-		memcpy (out, &tag, 8);
-		memcpy (out + 8, m_NSREncodedKey, 32);
-		// recalculate h with new tag
-		memcpy (m_H, m_NSRH, 32);
-		MixHash ((const uint8_t *)&tag, 8); // h = SHA256(h || tag)
-		MixHash (m_EphemeralKeys->GetPublicKey (), 32); // h = SHA256(h || bepk)
-		m_N = 0;
-		size_t offset = 40;
-#if OPENSSL_PQ
-		if (m_PQKeys)
-		{
-			if (m_NSRCT && m_NSRCK)
-			{
-				uint8_t ck[64];
-				memcpy (ck, m_CK, 64);
-				memcpy (m_CK, m_NSRCK->data (), 64); // restore key
-				size_t cipherTextLen = i2p::crypto::GetMLKEMCipherTextLen (m_RemoteStaticKeyType);
-				if (!Encrypt (m_NSRCT->data (), out + offset, cipherTextLen))
-				{
-					LogPrint (eLogWarning, "Garlic: Next NSR ML-KEM ciphertext section AEAD encryption failed");
-					return false;
-				}
-				MixHash (out + offset, cipherTextLen + 16);
-				offset += cipherTextLen + 16;
-				memcpy (m_CK, ck, 64); m_N = 0; // restore CK and nonce
-			}
-			else
-			{
-				LogPrint (eLogWarning, "Garlic: No stored CK or CT");
-				return false;
-			}
-		}
-#endif
-		if (!Encrypt (m_NSRH /* can be anything */, out + offset, 0)) // encrypt, ciphertext = ENCRYPT(k, n, ZEROLEN, ad)
-		{
-			LogPrint (eLogWarning, "Garlic: Reply key section AEAD encryption failed");
-			return false;
-		}
-		MixHash (out + offset, 16); // h = SHA256(h || ciphertext)
-		// encrypt payload
-		uint8_t nonce[12]; memset (nonce, 0, 12);
-		if (!i2p::crypto::AEADChaCha20Poly1305 (payload, len, m_H, 32, m_NSRKey, nonce, out + offset + 16, len + 16, true)) // encrypt
-		{
-			LogPrint (eLogWarning, "Garlic: Next NSR payload section AEAD encryption failed");
 			return false;
 		}
 		return true;
@@ -852,7 +853,11 @@ namespace garlic
 			buf += cipherTextLen + 16;
 			len -= cipherTextLen + 16;
 			// decaps
-			m_PQKeys->Decaps (kemCiphertext.data (), sharedSecret);
+			if (!m_PQKeys || !m_PQKeys->Decaps (kemCiphertext.data (), sharedSecret))
+			{
+				LogPrint (eLogWarning, "Garlic: Reply ML-KEM decapsulation failed");
+				return false;
+			}
 			MixKey (sharedSecret);
 		}
 #endif
@@ -1001,13 +1006,13 @@ namespace garlic
 		switch (m_State)
 		{
 			case eSessionStateNewSessionReplySent:
+				if (receiveTagset && receiveTagset->GetPairedSendTagset ())
+					m_SendTagset = receiveTagset->GetPairedSendTagset ();
 				m_State = eSessionStateEstablished;
 				m_NSRSendTagset = nullptr;
 				m_EphemeralKeys = nullptr;
 #if OPENSSL_PQ
 				m_PQKeys = nullptr;
-				m_NSRCK = nullptr;
-				m_NSRCT = nullptr;
 #endif
 				[[fallthrough]];
 			case eSessionStateEstablished:
@@ -1321,7 +1326,7 @@ namespace garlic
 	{
 		if (!msg) return 0;
 		uint16_t cloveSize = msg->GetPayloadLength () + 9 + 1;
-		if (m_Destination) cloveSize += 32;
+		if (!alwaysLocal && m_Destination) cloveSize += 32;
 		if ((int)len < cloveSize + 3) return 0;
 		buf[0] = eECIESx25519BlkGalicClove; // clove type
 		htobe16buf (buf + 1, cloveSize); // size

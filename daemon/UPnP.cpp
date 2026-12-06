@@ -78,7 +78,6 @@ namespace transport
 			catch (std::exception& ex)
 			{
 				LogPrint (eLogError, "UPnP: Runtime exception: ", ex.what ());
-				PortMapping ();
 			}
 		}
 	}
@@ -121,8 +120,9 @@ namespace transport
 #else
 		err = UPNP_GetValidIGD (m_Devlist, &m_upnpUrls, &m_upnpData, m_NetworkAddr, sizeof (m_NetworkAddr));
 #endif
-		m_upnpUrlsInitialized=err!=0;
-		if (err == UPNP_IGD_VALID_CONNECTED)
+		m_upnpUrlsInitialized = (err > 0);
+		m_upnpValidConnected = (err == UPNP_IGD_VALID_CONNECTED);
+		if (m_upnpValidConnected)
 		{
 #if (MINIUPNPC_API_VERSION < 18)
 			err = UPNP_GetExternalIPAddress (m_upnpUrls.controlURL, m_upnpData.first.servicetype, m_externalIPAddress);
@@ -150,7 +150,12 @@ namespace transport
 
 		// UPnP discovered
 		LogPrint (eLogDebug, "UPnP: ExternalIPAddress is ", m_externalIPAddress);
-		i2p::context.UpdateAddress (boost::asio::ip::make_address (m_externalIPAddress));
+		boost::system::error_code ec;
+		auto extAddr = boost::asio::ip::make_address (m_externalIPAddress, ec);
+		if (!ec)
+			i2p::context.UpdateAddress (extAddr);
+		else
+			LogPrint (eLogWarning, "UPnP: Invalid external IP address '", m_externalIPAddress, "': ", ec.message ());
 		// port mapping
 		PortMapping ();
 	}
@@ -234,7 +239,7 @@ namespace transport
 
 	void UPnP::CloseMapping (std::shared_ptr<i2p::data::RouterInfo::Address> address)
 	{
-		if(!m_upnpUrlsInitialized) {
+		if(!m_upnpUrlsInitialized || !m_upnpValidConnected) {
 			return;
 		}
 		std::string strType (GetProto (address)), strPort (std::to_string (address->port));
@@ -254,7 +259,8 @@ namespace transport
 		m_Devlist = 0;
 		if(m_upnpUrlsInitialized){
 			FreeUPNPUrls (&m_upnpUrls);
-			m_upnpUrlsInitialized=false;
+			m_upnpUrlsInitialized = false;
+			m_upnpValidConnected = false;
 		}
 	}
 

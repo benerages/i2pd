@@ -177,10 +177,11 @@ namespace client
 
 			mutable std::mutex m_ProxyMutex;
 			std::shared_ptr<I2PService> m_HttpProxy, m_SocksProxy;
+			mutable std::mutex m_TunnelsMutex;
 			std::map<boost::asio::ip::tcp::endpoint, std::shared_ptr<I2PService> > m_ClientTunnels; // local endpoint -> tunnel
 			std::map<std::pair<i2p::data::IdentHash, int>, std::shared_ptr<I2PServerTunnel> > m_ServerTunnels; // <destination,port> -> tunnel
 
-			std::mutex m_ForwardsMutex;
+			mutable std::mutex m_ForwardsMutex;
 			std::map<boost::asio::ip::udp::endpoint, std::shared_ptr<I2PUDPClientTunnel> > m_ClientForwards; // local endpoint -> udp tunnel
 			std::map<std::pair<i2p::data::IdentHash, int>, std::shared_ptr<I2PUDPServerTunnel> > m_ServerForwards; // <destination,port> -> udp tunnel
 
@@ -205,13 +206,37 @@ namespace client
 				std::lock_guard<std::mutex> l(m_DestinationsMutex);
 				return std::vector<std::pair<i2p::data::IdentHash, std::shared_ptr<ClientDestination> > > (m_Destinations.begin (), m_Destinations.end ());
 			}
-			const decltype(m_ClientTunnels)& GetClientTunnels () const { return m_ClientTunnels; };
-			const decltype(m_ServerTunnels)& GetServerTunnels () const { return m_ServerTunnels; };
-			const decltype(m_ClientForwards)& GetClientForwards () const { return m_ClientForwards; }
-			const decltype(m_ServerForwards)& GetServerForwards () const { return m_ServerForwards; }
+			decltype(m_ClientTunnels) GetClientTunnels () const
+			{
+				std::lock_guard<std::mutex> l(m_TunnelsMutex);
+				return m_ClientTunnels;
+			}
+			decltype(m_ServerTunnels) GetServerTunnels () const
+			{
+				std::lock_guard<std::mutex> l(m_TunnelsMutex);
+				return m_ServerTunnels;
+			}
+			decltype(m_ClientForwards) GetClientForwards () const
+			{
+				std::lock_guard<std::mutex> l(m_ForwardsMutex);
+				return m_ClientForwards;
+			}
+			decltype(m_ServerForwards) GetServerForwards () const
+			{
+				std::lock_guard<std::mutex> l(m_ForwardsMutex);
+				return m_ServerForwards;
+			}
 #ifndef NO_TORRENTS
-			const decltype(m_TorrentsTunnels)& GetTorrentsTunnels () const { return m_TorrentsTunnels; }
-			const decltype(m_TorrentsRPCServers)& GetTorrentsRPCServers () const { return m_TorrentsRPCServers; }
+			decltype(m_TorrentsTunnels) GetTorrentsTunnels () const
+			{
+				std::lock_guard<std::mutex> l(m_TunnelsMutex);
+				return m_TorrentsTunnels;
+			}
+			decltype(m_TorrentsRPCServers) GetTorrentsRPCServers () const
+			{
+				std::lock_guard<std::mutex> l(m_TunnelsMutex);
+				return m_TorrentsRPCServers;
+			}
 #endif
 			std::shared_ptr<const I2PService> GetHttpProxy () const
 			{

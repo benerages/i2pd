@@ -23,12 +23,10 @@ namespace i2p
 namespace crypto
 {
 	MLKEMKeys::MLKEMKeys (MLKEMTypes type):
-#ifndef LIBRESSL_VERSION_NUMBER
 		m_Name (std::get<0>(MLKEMS[type])), m_KeyLen (std::get<1>(MLKEMS[type])),
 		m_CTLen (std::get<2>(MLKEMS[type])),
-#else
-		m_Name (std::get<0>(MLKEMS[eMLKEM768])), m_KeyLen (std::get<1>(MLKEMS[eMLKEM768])),
-		m_CTLen (std::get<2>(MLKEMS[eMLKEM768])),
+#ifdef LIBRESSL_VERSION_NUMBER
+		m_Rank (type == eMLKEM512 ? MLKEM512_RANK : (type == eMLKEM1024 ? MLKEM1024_RANK : MLKEM768_RANK)),
 #endif
 		m_Pkey (nullptr)
 	{
@@ -56,7 +54,7 @@ namespace crypto
 		m_Pkey = EVP_PKEY_Q_keygen(NULL, NULL, m_Name.c_str ());
 		LogPrint(eLogDebug, "MLKEM: GenerateKeys [ openssl ]");
 #else
-		m_Pkey = MLKEM_private_key_new( MLKEM768_RANK);
+		m_Pkey = MLKEM_private_key_new(m_Rank);
 
 		uint8_t * pub_key = nullptr;
 		size_t pub_key_len = 0;
@@ -100,7 +98,7 @@ namespace crypto
 
 			if (m_IsPubCached)
 			{
-				memcpy(pub, m_CachedPub, MLKEM768_KEY_LENGTH);
+				memcpy(pub, m_CachedPub, m_KeyLen);
 				LogPrint(eLogDebug,"MLKEM [libressl]: copy pubkey");
 			}
 			else
@@ -135,12 +133,15 @@ namespace crypto
 		else
 			LogPrint(eLogError, "MLKEM: can't create PKEY context");
 #else
-		MLKEM_public_key * pub_key = MLKEM_public_key_new(MLKEM768_RANK);
-		if (MLKEM_parse_public_key(pub_key, pub, m_KeyLen))
+		MLKEM_public_key * pub_key = MLKEM_public_key_new(m_Rank);
+		if (pub_key && MLKEM_parse_public_key(pub_key, pub, m_KeyLen))
 		{
-			memcpy(m_CachedPub, pub, m_KeyLen);
-			m_IsPubCached = true;
-			LogPrint(eLogDebug, "MLKEM: SetPublicKey [ libressl ] success");
+			if (m_KeyLen <= sizeof(m_CachedPub))
+			{
+				memcpy(m_CachedPub, pub, m_KeyLen);
+				m_IsPubCached = true;
+				LogPrint(eLogDebug, "MLKEM: SetPublicKey [ libressl ] success");
+			}
 		}
 		else
 			LogPrint(eLogError, "MLKEM: failed to parse public key");
@@ -148,86 +149,114 @@ namespace crypto
 #endif
 	}
 
-	void MLKEMKeys::Encaps (uint8_t * ciphertext, uint8_t * shared)
+	bool MLKEMKeys::Encaps (uint8_t * ciphertext, uint8_t * shared)
 	{
 #ifndef LIBRESSL_VERSION_NUMBER
 		if (!m_Pkey)
 		{
 			LogPrint(eLogError, "MLKEM: No public key for Encaps");
-			return;
-        }
-		auto ctx = EVP_PKEY_CTX_new_from_pkey (NULL, m_Pkey, NULL);
-		if (ctx)
-		{
-			EVP_PKEY_encapsulate_init (ctx, NULL);
-			size_t len = m_CTLen, sharedLen = 32;
-			EVP_PKEY_encapsulate (ctx, ciphertext, &len, shared, &sharedLen);
-			EVP_PKEY_CTX_free (ctx);
+			return false;
 		}
-		else
+		auto ctx = EVP_PKEY_CTX_new_from_pkey (NULL, m_Pkey, NULL);
+		if (!ctx)
+		{
 			LogPrint (eLogError, "MLKEM can't create PKEY context");
+			return false;
+		}
+		bool ret = false;
+		if (EVP_PKEY_encapsulate_init (ctx, NULL) > 0)
+		{
+			size_t len = m_CTLen, sharedLen = 32;
+			if (EVP_PKEY_encapsulate (ctx, ciphertext, &len, shared, &sharedLen) > 0 &&
+				len == m_CTLen && sharedLen == 32)
+				ret = true;
+			else
+				LogPrint (eLogError, "MLKEM: encapsulation failed");
+		}
+		EVP_PKEY_CTX_free (ctx);
+		return ret;
 #else
 		if (!m_IsPubCached)
 		{
 			LogPrint(eLogError, "MLKEM: No public key for Encaps");
-			return;
+			return false;
 		}
-		auto pub_key = MLKEM_public_key_new(MLKEM768_RANK);
-		if (MLKEM_parse_public_key (pub_key, m_CachedPub, m_KeyLen) != 1)
+		auto pub_key = MLKEM_public_key_new(m_Rank);
+		if (!pub_key || MLKEM_parse_public_key (pub_key, m_CachedPub, m_KeyLen) != 1)
 		{
+			if (pub_key) MLKEM_public_key_free(pub_key);
 			LogPrint(eLogError, "MLKEM can't parse cached public key");
-			return;
+			return false;
 		}
 		uint8_t * out_ct = nullptr;
 		size_t out_ct_len = 0;
 		uint8_t * out_ss = nullptr;
 		size_t out_ss_len = 0;
+		bool ret = false;
 		if (MLKEM_encap(pub_key, &out_ct, &out_ct_len, &out_ss, &out_ss_len) == 1)
 		{
-			memcpy(ciphertext, out_ct, out_ct_len);
-			memcpy(shared, out_ss, out_ss_len);
+			if (out_ct_len == m_CTLen && out_ss_len == 32)
+			{
+				memcpy(ciphertext, out_ct, out_ct_len);
+				memcpy(shared, out_ss, out_ss_len);
+				ret = true;
+				LogPrint(eLogDebug, "MLKEM [libressl] successfully encaps");
+			}
+			else
+				LogPrint(eLogError, "MLKEM [libressl]: unexpected encaps lengths");
 			OPENSSL_cleanse(out_ct, out_ct_len);
 			OPENSSL_cleanse(out_ss, out_ss_len);
 			OPENSSL_free(out_ct);
 			OPENSSL_free(out_ss);
-			LogPrint(eLogDebug, "MLKEM [libressl] successfully encaps");
 		}
 		else
 			LogPrint(eLogError, "MLKEM [libressl]: encapsulation failed");
 		MLKEM_public_key_free(pub_key);
+		return ret;
 #endif
 	}
 
-	void MLKEMKeys::Decaps (const uint8_t * ciphertext, uint8_t * shared)
+	bool MLKEMKeys::Decaps (const uint8_t * ciphertext, uint8_t * shared)
 	{
-		if (!m_Pkey) return;
+		if (!m_Pkey) return false;
 #ifndef LIBRESSL_VERSION_NUMBER
 		auto ctx = EVP_PKEY_CTX_new_from_pkey (NULL, m_Pkey, NULL);
-		if (ctx)
+		if (!ctx)
 		{
-			EVP_PKEY_decapsulate_init (ctx, NULL);
-			size_t sharedLen = 32;
-			EVP_PKEY_decapsulate (ctx, shared, &sharedLen, ciphertext, m_CTLen);
-			EVP_PKEY_CTX_free (ctx);
-		}
-		else
 			LogPrint (eLogError, "MLKEM can't create PKEY context");
+			return false;
+		}
+		bool ret = false;
+		if (EVP_PKEY_decapsulate_init (ctx, NULL) > 0)
+		{
+			size_t sharedLen = 32;
+			if (EVP_PKEY_decapsulate (ctx, shared, &sharedLen, ciphertext, m_CTLen) > 0 && sharedLen == 32)
+				ret = true;
+			else
+				LogPrint (eLogError, "MLKEM: decapsulation failed");
+		}
+		EVP_PKEY_CTX_free (ctx);
+		return ret;
 #else
-			uint8_t * out_shared_secret = nullptr;
-			size_t out_shared_secret_len = 0;
-			if (MLKEM_decap(m_Pkey, ciphertext, m_CTLen, &out_shared_secret, &out_shared_secret_len) == 1)
+		uint8_t * out_shared_secret = nullptr;
+		size_t out_shared_secret_len = 0;
+		bool ret = false;
+		if (MLKEM_decap(m_Pkey, ciphertext, m_CTLen, &out_shared_secret, &out_shared_secret_len) == 1)
+		{
+			if (out_shared_secret_len == 32)
 			{
 				memcpy(shared, out_shared_secret, out_shared_secret_len);
-
-				OPENSSL_cleanse(out_shared_secret, out_shared_secret_len);
-
-				OPENSSL_free(out_shared_secret);
+				ret = true;
 				LogPrint(eLogDebug, "MLKEM [libressl] successfully decrypt");
 			}
-			else
-			{
-				LogPrint(eLogError, "MLKEM [libressl]: decapsulation failed");
-			}
+			OPENSSL_cleanse(out_shared_secret, out_shared_secret_len);
+			OPENSSL_free(out_shared_secret);
+		}
+		else
+		{
+			LogPrint(eLogError, "MLKEM [libressl]: decapsulation failed");
+		}
+		return ret;
 #endif
 	}
 
