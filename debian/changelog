@@ -1,3 +1,23 @@
+i2pd (3.0.0+git20261206-1+deb13u2) trixie; urgency=medium
+
+  * Web Console overhaul:
+    - Add "All Good" health banner with 5 live router health checks
+    - Modern responsive offline dark/light/system UI with KPI cards
+    - Add 60-minute in-memory metrics history with inline SVG sparklines
+    - Add /?page=api_stats JSON endpoint with smooth JS auto-refresh
+    - Add live Settings panel (bandwidth, share %, transit limit, floodfill,
+      log level, theme, language, refresh interval) with optional persistence
+      to <datadir>/webconsole.conf (ProtectSystem=strict friendly)
+    - Switch mutating router commands to POST + single-use CSRF token
+    - Add in-memory Live Log Viewer (/?page=logs) with level & text filters
+    - Add Connection: close & Content-Length headers for reverse-proxy safety
+    - Fix Torrents Web Panel links behind standard-port HTTPS reverse proxies
+  * Docker & Docker Compose:
+    - Add hardened non-root multi-stage Debian 13 Dockerfile (amd64/arm64)
+    - Add docker-compose.yml with cap_drop ALL, no-new-privileges, healthcheck
+
+ -- benerages <97194040+benerages@users.noreply.github.com>  Sun, 06 Dec 2026 12:35:00 +0100
+
 i2pd (3.0.0-1+deb13u1) trixie; urgency=high
 
   * Synced with upstream PurpleI2P/i2pd openssl (21253219)

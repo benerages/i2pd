@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/github/license/benerages/i2pd)](https://github.com/benerages/i2pd/blob/openssl/LICENSE)
 [![Downloads](https://img.shields.io/github/downloads/benerages/i2pd/total)](https://github.com/benerages/i2pd/releases)
 
-A security-hardened fork of **[PurpleI2P/i2pd](https://github.com/PurpleI2P/i2pd)** (the C++ I2P router daemon) with a modernized offline BitTorrent Web UI, salted SHA-256 RPC authentication, memory-leak fixes, and prebuilt **Debian 13 (`trixie`)** packages for **`amd64`** and **`arm64`**.
+A security-hardened fork of **[PurpleI2P/i2pd](https://github.com/PurpleI2P/i2pd)** (the C++ I2P router daemon) with an upgraded Web Console (health dashboard, live sparklines, persistent runtime settings, log viewer), a modernized offline BitTorrent Web UI, salted SHA-256 RPC authentication, Docker / Docker Compose support, and prebuilt **Debian 13 (`trixie`)** packages for **`amd64`** and **`arm64`**.
 
 I2P (Invisible Internet Protocol) is a universal anonymous network layer. All communications over I2P are anonymous and end-to-end encrypted without exposing real IP addresses.
 
@@ -19,6 +19,11 @@ Synced with upstream `PurpleI2P/i2pd` (`openssl` branch) plus:
   * Protocol & memory safety: bounds checks across SSU2 ACK range caching, `CreateDatabaseStoreMsg`, Garlic/Streaming/I2CP/SAM parsers, async lifetime fixes (`NTCP2`, `Streaming`, `HTTPServer`, `HTTPProxy`, `SOCKS`), Gzip decompression cap, UPnP safety fixes, and non-blocking async I2PControl reads with timeout.
   * Thread safety: synchronized `NetDb::m_RouterInfos`, `StreamingDestination::m_Streams`, `Stream::m_RemoteIdentity`, `SSU2Server::m_ConnectedRecently`, `ClientContext` tunnel maps, `TorrentsTunnel::m_Torrents`, and atomic daemon shutdown flags.
   * Build hardening: passes `$(CPPFLAGS)` to the compiler so Debian's `-D_FORTIFY_SOURCE=3` and full hardening flags apply cleanly.
+* **Upgraded Web Console (`http://<host>:7070/`)**
+  * **"All Good" Health Banner:** evaluates IPv4/IPv6 reachability, tunnel creation success rate (TCSR), NetDB/peer count, transit congestion/queues, and active client tunnels at a glance.
+  * **Live Statistics & Inline SVG Sparklines:** 60-minute in-memory history for Inbound, Outbound, Transit KiB/s, and TCSR %, bandwidth/share utilization bars, process RSS memory & open FDs, and a live Torrents summary card. Polls `/?page=api_stats` smoothly via JS (with `<noscript>` fallback).
+  * **Live & Persistent Settings Panel (`/?page=commands`):** change bandwidth limit, transit share %, transit tunnel acceptance & max limit, floodfill mode, log level, theme (`system`/`dark`/`light`), language, total TCSR visibility, and auto-refresh interval right in the browser. Optional **Save across restarts** writes `<datadir>/webconsole.conf` so `/etc/i2pd/i2pd.conf` stays read-only under systemd `ProtectSystem=strict`.
+  * **Live Log Viewer (`/?page=logs`)** with severity and text filtering, **POST + single-use CSRF token** router commands (including NetDB reseed & confirmation dialogs), and reverse-proxy-safe `Connection: close` / `Content-Length` headers and Torrents Web UI links.
 * **Modern Offline Torrents Web UI & Password Utility**
   * Zero-dependency dark/light Web UI bundled directly into `/usr/share/i2pd/torrents/web/` (overridable via `<datadir>/torrents/web`), with no external CDNs or network leaks.
   * Drag-and-drop `.torrent` uploads, multi-line Magnet/InfoHash modal, search & status filters, bulk actions (*Start / Pause / Verify / Reannounce / Copy Magnet / Delete*), tabbed details drawer (interactive Bar/Grid piece map, Files, Peers, Trackers + Add Tracker), and real disk free-space reporting.
@@ -40,7 +45,29 @@ sudo apt install ./i2pd_*_amd64.deb
 sudo apt install ./i2pd_*_arm64.deb
 ```
 
-Both packages include UPnP support, OpenSSL 3.5 post-quantum (`ML-KEM`) support, Debian hardening flags (`hardening=+all` with `_FORTIFY_SOURCE=3`), and the bundled Torrents Web UI at `/usr/share/i2pd/torrents/web/`.
+Both packages include UPnP support, OpenSSL 3.5 post-quantum (`ML-KEM`) support, Debian hardening flags (`hardening=+all` with `_FORTIFY_SOURCE=3`), the upgraded Web Console, and the bundled Torrents Web UI at `/usr/share/i2pd/torrents/web/`.
+
+---
+
+## Running with Docker & Docker Compose
+
+A hardened, non-root multi-stage Debian 13 `Dockerfile` (~46 MB runtime image, `amd64` & `arm64`) and `docker-compose.yml` are included in the repository root:
+
+```bash
+git clone https://github.com/benerages/i2pd.git
+cd i2pd
+docker compose up -d --build
+```
+
+* **Web Console:** `http://127.0.0.1:7070/`
+* **Torrents Web UI:** `http://127.0.0.1:7657/torrents/web/`
+* **HTTP / SOCKS Proxies:** `127.0.0.1:4444` / `127.0.0.1:4447`
+* **I2P Transport Port:** `26584/tcp` & `26584/udp` (forward on your router for `OK` reachability)
+* Runs as non-root `i2pd` (`1000:1000`) with `cap_drop: [ALL]`, `no-new-privileges:true`, built-in `HEALTHCHECK`, and persistent volumes for `/var/lib/i2pd` and `/etc/i2pd` (seeded from `docker/i2pd.conf` and `docker/tunnels.conf` on first boot).
+* Multi-arch build:
+  ```bash
+  docker buildx build --platform linux/amd64,linux/arm64 -t i2pd-hardened:latest .
+  ```
 
 ---
 

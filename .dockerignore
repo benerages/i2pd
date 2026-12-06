@@ -1,0 +1,16 @@
+.git
+.github
+dist
+obj
+*.deb
+*.buildinfo
+*.changes
+*.ddeb
+debian/.debhelper
+debian/i2pd
+debian/files
+debian/*.log
+debian/*.substvars
+i2pd
+libi2pd.a
+libi2pdclient.a

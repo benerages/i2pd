@@ -1,0 +1,32 @@
+services:
+  i2pd:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: i2pd-hardened:latest
+    container_name: i2pd
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      # Bind web console, torrents UI, and proxies to localhost by default (put behind a reverse proxy for LAN/WAN)
+      - "127.0.0.1:7070:7070/tcp"   # Web Console
+      - "127.0.0.1:7657:7657/tcp"   # Torrents Web UI (/torrents/web/) & RPC (/torrents/rpc)
+      - "127.0.0.1:4444:4444/tcp"   # HTTP Proxy
+      - "127.0.0.1:4447:4447/tcp"   # SOCKS Proxy
+      # Public I2P transport port (forward this port on your router for "OK" reachability)
+      - "26584:26584/tcp"
+      - "26584:26584/udp"
+    volumes:
+      - i2pd-data:/var/lib/i2pd
+      - i2pd-config:/etc/i2pd
+      # Optional: mount a host directory for torrent downloads instead of the named volume
+      # - ./downloads:/var/lib/i2pd/torrents
+    # Optional extra i2pd flags (e.g. --floodfill or --bandwidth=X)
+    # command: ["--bandwidth=P"]
+
+volumes:
+  i2pd-data:
+  i2pd-config:
