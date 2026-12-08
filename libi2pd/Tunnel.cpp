@@ -50,14 +50,23 @@ namespace tunnel
 			m_Config->CreatePhonyHop ();
 			numHops++;
 		}
-		int numRecords;
-		if (numHops <= STANDARD_NUM_RECORDS)
-			// periodically send a 5th record so 4-hop inbound builds, which need 5, blend in
-			numRecords = (tunnels.GetRng ()() % NUM_RECORDS_COVER_RATE) ? STANDARD_NUM_RECORDS : MEDIUM_NUM_RECORDS;
-		else if (numHops <= MEDIUM_NUM_RECORDS)
-			numRecords = MEDIUM_NUM_RECORDS;
-		else
-			numRecords = MAX_NUM_RECORDS;
+		// record count follows the creator-inclusive hop count (hops + 1) in both directions, so
+		// the message size doesn't reveal the tunnel direction; inbound already counts the creator
+		// as the phony record. a recreated tunnel over the same path carries the previous count in
+		// its config so the random cover doesn't vary across rebuilds
+		int numRecords = m_Config->GetNumRecords ();
+		if (!numRecords)
+		{
+			int recordClass = insertPhonyRecord ? numHops : numHops + 1;
+			if (recordClass <= STANDARD_NUM_RECORDS)
+				// 1 in NUM_RECORDS_COVER_RATE short builds carries a 5th record as cover for 4-hop tunnels
+				numRecords = (tunnels.GetRng ()() % NUM_RECORDS_COVER_RATE) ? STANDARD_NUM_RECORDS : MEDIUM_NUM_RECORDS;
+			else if (recordClass <= MEDIUM_NUM_RECORDS)
+				numRecords = MEDIUM_NUM_RECORDS;
+			else
+				numRecords = MAX_NUM_RECORDS;
+		}
+		m_NumRecords = numRecords; // keep in the tunnel; m_Config is freed after the build completes
 		auto msg = numRecords <= MEDIUM_NUM_RECORDS ? NewI2NPShortMessage () : NewI2NPMessage ();
 		*msg->GetPayload () = numRecords;
 		msg->len += numRecords*SHORT_TUNNEL_BUILD_RECORD_SIZE + 1;

@@ -440,9 +440,9 @@ namespace torrents
 	std::pair<std::shared_ptr<Torrent>, int> TorrentsTunnel::AddTorrent (std::string_view torrentFileContent)
 	{
 		auto torrent = std::make_shared<Torrent> (torrentFileContent);
-		if (torrent->GetError () != eTorrentErrorNoError || torrent->GetName ().empty ())
+		if (!torrent->IsValid () || torrent->GetError () != eTorrentErrorNoError || torrent->GetName ().empty ())
 		{
-			LogPrint (eLogError, "TorrentsTunnel: Rejecting invalid torrent");
+			LogPrint (eLogError, "TorrentsTunnel: Rejecting invalid torrent ", (int)torrent->GetError ());
 			return { nullptr, 0 };
 		}
 		{
@@ -644,6 +644,12 @@ namespace torrents
 			{
 				// delete torrent file
 				auto fullPath = torrent->GetFullPath ();
+				auto rel = std::filesystem::relative (fullPath, m_TorrentsDir);
+				if (rel.empty () || rel == ".")
+				{
+					LogPrint (eLogError, "TorrentsTunnel: Torrent's path ", fullPath, " is not inside torrents dir ", m_TorrentsDir);
+					return;
+				}
 				auto torrentFilePath = fullPath; torrentFilePath += ".torrent";
 				std::error_code ec;
 				std::filesystem::remove (torrentFilePath, ec);
