@@ -1,3 +1,20 @@
+i2pd (3.0.0+git20261208-1+deb13u3) trixie; urgency=medium
+
+  * Synced with upstream PurpleI2P/i2pd openssl (d46f03c0, 37 commits):
+    - SSU2: cap incomplete fragmented messages & evict oldest when full
+    - SSU2: call FromNTCP2 on message completed by out-of-sequence follow-on
+    - SSU2: don't narrow GetMTU int result to uint16_t in SetLocalAddress
+    - ECDSA: check signing result in Sign to avoid NULL dereference
+    - Gost: verify 0 < r, s < q range check in signature verification
+    - Tunnel: fix crash keeping record count in tunnel object after m_Config free
+    - Tunnel: sticky TBM record count across rebuilds, Java hops+1 class,
+      outbound SetRecreated, and TunnelPool variance re-clamping
+    - Torrents: guard against creating/deleting files for malformed torrents
+    - RouterInfo: atomic pointer for m_Profile + GCC 12 compatibility
+    - OpenRC init/confd script updates
+
+ -- benerages <97194040+benerages@users.noreply.github.com>  Tue, 08 Dec 2026 21:17:00 +0100
+
 i2pd (3.0.0+git20261206-1+deb13u2) trixie; urgency=medium
 
   * Web Console overhaul:
