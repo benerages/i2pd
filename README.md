@@ -2,7 +2,9 @@
 
 [![GitHub release](https://img.shields.io/github/v/release/benerages/i2pd?label=latest%20release)](https://github.com/benerages/i2pd/releases/latest)
 [![License](https://img.shields.io/github/license/benerages/i2pd)](https://github.com/benerages/i2pd/blob/openssl/LICENSE)
-[![Downloads](https://img.shields.io/github/downloads/benerages/i2pd/total)](https://github.com/benerages/i2pd/releases)
+[![Docker pulls](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/benerages/i2pd/badges/docker-pulls.json&cacheSeconds=3600)](https://github.com/benerages/i2pd/pkgs/container/i2pd)
+[![.deb downloads](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/benerages/i2pd/badges/deb-downloads.json&cacheSeconds=3600)](https://github.com/benerages/i2pd/releases)
+[![All downloads](https://img.shields.io/github/downloads/benerages/i2pd/total?label=all%20downloads)](https://github.com/benerages/i2pd/releases)
 
 A security-hardened fork of **[PurpleI2P/i2pd](https://github.com/PurpleI2P/i2pd)** (the C++ I2P router daemon) with an upgraded Web Console (health dashboard, live sparklines, persistent runtime settings, log viewer), a modernized offline BitTorrent Web UI, salted SHA-256 RPC authentication, Docker / Docker Compose support, and prebuilt **Debian 13 (`trixie`)** packages for **`amd64`** and **`arm64`**.
 
@@ -35,7 +37,17 @@ Synced with upstream `PurpleI2P/i2pd` (`openssl` branch) plus:
 
 ## Installing on Debian 13 (`trixie`)
 
-Download the latest `.deb` for your architecture from the [Releases](https://github.com/benerages/i2pd/releases/latest) page:
+[![.deb amd64](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/benerages/i2pd/badges/deb-amd64.json&cacheSeconds=3600)](https://github.com/benerages/i2pd/releases/latest)
+[![.deb arm64](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/benerages/i2pd/badges/deb-arm64.json&cacheSeconds=3600)](https://github.com/benerages/i2pd/releases/latest)
+
+Download the latest `.deb` for your architecture (plus `SHA256SUMS`) from the [Releases](https://github.com/benerages/i2pd/releases/latest) page, or with the GitHub CLI:
+
+```bash
+gh release download -R benerages/i2pd -p "i2pd_*_$(dpkg --print-architecture).deb" -p SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+Then install it:
 
 ```bash
 # x86_64 (amd64)
@@ -51,7 +63,17 @@ Both packages include UPnP support, OpenSSL 3.5 post-quantum (`ML-KEM`) support,
 
 ## Running with Docker & Docker Compose
 
-A hardened, non-root multi-stage Debian 13 `Dockerfile` (~46 MB runtime image, `amd64` & `arm64`) and `docker-compose.yml` are included in the repository root:
+[![Docker pulls](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/benerages/i2pd/badges/docker-pulls.json&cacheSeconds=3600)](https://github.com/benerages/i2pd/pkgs/container/i2pd)
+
+A prebuilt multi-arch image (`linux/amd64` & `linux/arm64`) is published to the GitHub Container Registry on every push to `openssl` and every release tag:
+
+```bash
+docker pull ghcr.io/benerages/i2pd:latest
+```
+
+Tags: `latest`, release tags (e.g. `v3.0.0-deb13u3`) and `sha-<commit>`.
+
+The hardened, non-root multi-stage Debian 13 `Dockerfile` (~46 MB runtime image) and `docker-compose.yml` are included in the repository root. To use the prebuilt image with Compose, set `image: ghcr.io/benerages/i2pd:latest` and run `docker compose pull && docker compose up -d --no-build`; to build locally instead:
 
 ```bash
 git clone https://github.com/benerages/i2pd.git

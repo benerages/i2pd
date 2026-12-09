@@ -1,0 +1,100 @@
+name: Fork download stats badges
+
+# Collects GHCR Docker pull counts and .deb release download counts and writes
+# shields.io endpoint JSON files to the orphan `badges` branch. The README
+# renders them via https://img.shields.io/endpoint?url=<raw json url>.
+
+on:
+  schedule:
+  - cron: '17 */6 * * *'
+  release:
+    types: [published]
+  workflow_run:
+    workflows: ['Fork Docker image (GHCR)']
+    types: [completed]
+  workflow_dispatch:
+
+concurrency:
+  group: fork-stats
+  cancel-in-progress: false
+
+jobs:
+  stats:
+    name: Update badge JSON
+    if: github.repository == 'benerages/i2pd'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+    - name: Collect counts
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        REPO: ${{ github.repository }}
+        PACKAGE: i2pd
+      run: |
+        set -euo pipefail
+        mkdir -p out
+
+        # Human-friendly number formatting (1234 -> 1.2k)
+        fmt() { awk -v n="$1" 'BEGIN {
+          if (n >= 1000000) printf "%.1fM", n/1000000;
+          else if (n >= 1000) printf "%.1fk", n/1000;
+          else printf "%d", n }'; }
+        badge() { # file label message color
+          jq -n --arg l "$2" --arg m "$3" --arg c "$4" \
+            '{schemaVersion: 1, label: $l, message: $m, color: $c, namedLogo: "docker"}' > "out/$1"; }
+        badge_deb() {
+          jq -n --arg l "$2" --arg m "$3" --arg c "$4" \
+            '{schemaVersion: 1, label: $l, message: $m, color: $c, namedLogo: "debian"}' > "out/$1"; }
+
+        # --- GHCR pulls (not exposed by the REST API; read the public package page) ---
+        owner="${REPO%%/*}"
+        page=$(curl -fsSL "https://github.com/${REPO}/pkgs/container/${PACKAGE}" || true)
+        pulls=$(printf '%s' "$page" | tr -d '\n' \
+          | grep -oP 'Total downloads</span>\s*<h3 title="\K[0-9]+' | head -n1 || true)
+        if [ -z "${pulls}" ]; then
+          echo "::warning::Could not read GHCR pull count (package missing or private?)"
+          badge docker-pulls.json "docker pulls" "n/a" "lightgrey"
+        else
+          badge docker-pulls.json "docker pulls" "$(fmt "$pulls")" "blue"
+        fi
+
+        # --- .deb downloads across all releases ---
+        gh api --paginate "repos/${REPO}/releases?per_page=100" \
+          --jq '.[].assets[] | select(.name | endswith(".deb")) | [.name, .download_count] | @tsv' > debs.tsv
+        total=$(awk -F'\t' '{s+=$2} END {print s+0}' debs.tsv)
+        amd64=$(awk -F'\t' '$1 ~ /_amd64\.deb$/ {s+=$2} END {print s+0}' debs.tsv)
+        arm64=$(awk -F'\t' '$1 ~ /_arm64\.deb$/ {s+=$2} END {print s+0}' debs.tsv)
+        badge_deb deb-downloads.json ".deb downloads" "$(fmt "$total")" "A81D33"
+        badge_deb deb-amd64.json ".deb amd64" "$(fmt "$amd64")" "A81D33"
+        badge_deb deb-arm64.json ".deb arm64" "$(fmt "$arm64")" "A81D33"
+
+        jq -n --argjson p "${pulls:-null}" --argjson t "$total" --argjson a "$amd64" --argjson r "$arm64" \
+          --arg ts "$(date -u +%FT%TZ)" \
+          '{updated: $ts, docker_pulls: $p, deb: {total: $t, amd64: $a, arm64: $r}}' > out/stats.json
+        cat out/stats.json
+
+    - name: Publish to badges branch
+      env:
+        REPO: ${{ github.repository }}
+        TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        git init -q badges && cd badges
+        git config user.name  "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git remote add origin "https://x-access-token:${TOKEN}@github.com/${REPO}.git"
+        if git fetch -q --depth 1 origin badges; then
+          git checkout -q -b badges FETCH_HEAD
+        else
+          git checkout -q --orphan badges
+        fi
+        cp ../out/*.json .
+        git add -A
+        if git diff --cached --quiet; then
+          echo "No changes."
+          exit 0
+        fi
+        git commit -q -m "Update download stats ($(date -u +%F))"
+        git push -q origin HEAD:badges
