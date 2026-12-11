@@ -1,3 +1,24 @@
+i2pd (3.0.0+git20261211-1+deb13u4) trixie; urgency=medium
+
+  * Synced with upstream PurpleI2P/i2pd openssl (62ef92a9, 42 commits):
+    - RouterContext: reject nested garlic clove to stop recursive processing
+    - SSU2: reject I2NP and fragment blocks in handshake states
+    - LeaseSet: fix one-byte out-of-bounds read in ExtractExpirationTimestamp
+    - I2CP: bound payload length before size check in SendMessage
+    - Reject truncated b32/b33 addresses to avoid uninitialized key leak
+    - AddressBook: match .b32.i2p as suffix, not substring
+    - X25519: reject all-zero shared secret (low-order point)
+    - SOCKS: reject SOCKS5 greeting with zero authentication methods
+    - RouterInfo: copy-on-write addresses and SSU2 introducers (data races)
+    - SSU2: fix inverted resend throttle, retransmit lost TokenRequest,
+      remove pending session on terminate, skip reserved-range peer test
+      endpoints, restore max payload after path response
+    - NetDb: pass exploratory flag in direct lookup; Log: memory pool
+    - Torrents: delete magnet file before checking torrent path
+  * Docker image now published to ghcr.io/benerages/i2pd (amd64, arm64)
+
+ -- benerages <97194040+benerages@users.noreply.github.com>  Fri, 11 Dec 2026 22:00:32 +0100
+
 i2pd (3.0.0+git20261208-1+deb13u3) trixie; urgency=medium
 
   * Synced with upstream PurpleI2P/i2pd openssl (d46f03c0, 37 commits):
