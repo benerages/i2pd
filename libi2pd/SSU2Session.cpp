@@ -306,11 +306,28 @@ namespace transport
 			m_RelaySessions.clear ();
 			m_ReceivedI2NPMsgIDs.clear ();
 			m_Server.RemoveSession (m_SourceConnID);
+			// a pending outgoing session is otherwise only removed by the termination sweeper,
+			// which keeps the endpoint blocked for tens of seconds after a failed connect
+			if (m_Server.FindPendingOutgoingSession (m_RemoteEndpoint) == shared_from_this ())
+				m_Server.RemovePendingOutgoingSession (m_RemoteEndpoint);
 			transports.PeerDisconnected (shared_from_this ());
 			auto remoteIdentity = GetRemoteIdentity ();
 			if (remoteIdentity)
+			{
+				// stan: when in limited-connectivity mode, record how long an established session lasted
+				if (i2p::context.GetStatus () == eRouterStatusStan &&
+				    (state == eSSU2SessionStateEstablished || state == eSSU2SessionStateClosing))
+				{
+					int duration = (int)(i2p::util::GetSecondsSinceEpoch () - GetCreationTime ());
+					i2p::data::UpdateRouterProfile (remoteIdentity->GetIdentHash (),
+						[duration](std::shared_ptr<i2p::data::RouterProfile> profile)
+						{
+							if (profile) profile->StanSession (true, duration);
+						});
+				}
 				LogPrint (eLogDebug, "SSU2: Session with ", GetRemoteEndpoint (),
 					" (", i2p::data::GetIdentHashAbbreviation (remoteIdentity->GetIdentHash ()), ") terminated");
+			}
 			else
 				LogPrint (eLogDebug, "SSU2: Session with ", GetRemoteEndpoint (), " terminated");
 		}
@@ -613,7 +630,7 @@ namespace transport
 
 	size_t SSU2Session::Resend (uint64_t ts)
 	{
-		if (ts + SSU2_RESEND_ATTEMPT_MIN_INTERVAL < m_LastResendAttemptTime) return 0;
+		if (ts < m_LastResendAttemptTime + SSU2_RESEND_ATTEMPT_MIN_INTERVAL) return 0;
 		m_LastResendAttemptTime = ts;
 		// resend handshake packet
 		if (m_SentHandshakePacket && ts >= m_SentHandshakePacket->sendTime + SSU2_HANDSHAKE_RESEND_INTERVAL)
@@ -671,7 +688,7 @@ namespace transport
 	{
 		if (m_SentHandshakePacket)
 		{
-			m_Server.Send (m_SentHandshakePacket->header.buf, 16, m_SentHandshakePacket->headerX, 48,
+			m_Server.Send (m_SentHandshakePacket->header.buf, 16, m_SentHandshakePacket->headerX, m_SentHandshakePacket->headerXLen,
 				m_SentHandshakePacket->payload, m_SentHandshakePacket->payloadSize, m_RemoteEndpoint);
 			if (m_SessionConfirmedFragment && m_State == eSSU2SessionStateSessionConfirmedSent)
 				// resend second fragment of SessionConfirmed
@@ -1525,7 +1542,17 @@ namespace transport
 		m_Server.ChaCha20 (h + 16, 16, m_Address->i, nonce, h + 16);
 		// send
 		if (m_Server.AddPendingOutgoingSession (shared_from_this ()))
+		{
+			// keep the packet so the resend timer can retransmit a lost TokenRequest
+			m_SentHandshakePacket.reset (new HandshakePacket);
+			m_SentHandshakePacket->sendTime = i2p::util::GetMillisecondsSinceEpoch ();
+			memcpy (m_SentHandshakePacket->header.buf, header.buf, 16);
+			memcpy (m_SentHandshakePacket->headerX, h + 16, 16);
+			m_SentHandshakePacket->headerXLen = 16; // TokenRequest second header part is 16 bytes
+			memcpy (m_SentHandshakePacket->payload, payload, payloadSize);
+			m_SentHandshakePacket->payloadSize = payloadSize;
 			m_Server.Send (header.buf, 16, h + 16, 16, payload, payloadSize, m_RemoteEndpoint);
+		}
 		else
 		{
 			LogPrint (eLogWarning, "SSU2: TokenRequest request to ", m_RemoteEndpoint, " already pending");
@@ -1797,6 +1824,10 @@ namespace transport
 	void SSU2Session::HandlePayload (const uint8_t * buf, size_t len)
 	{
 		size_t offset = 0;
+		// I2NP and fragment blocks are not valid in handshake messages, reject them in those states
+		bool handshakeState = m_State != eSSU2SessionStateEstablished &&
+			(m_State == eSSU2SessionStateTokenRequestReceived ||
+			m_State == eSSU2SessionStateSessionRequestReceived || m_State == eSSU2SessionStateSessionCreatedReceived);
 		// the block header is three bytes: without all of them the size field below
 		// would be read past the end of the payload
 		while (offset + 3 <= len)
@@ -1827,6 +1858,11 @@ namespace transport
 				case eSSU2BlkI2NPMessage:
 				{
 					LogPrint (eLogDebug, "SSU2: I2NP message");
+					if (handshakeState)
+					{
+						LogPrint (eLogWarning, "SSU2: Unexpected I2NP message block in state ", (int)m_State, ". Ignored");
+						break;
+					}
 					if (size < 9)
 					{
 						LogPrint (eLogWarning, "SSU2: I2NP message block size ", size, " is too short");
@@ -1849,13 +1885,23 @@ namespace transport
 				}
 				case eSSU2BlkFirstFragment:
 					LogPrint (eLogDebug, "SSU2: First fragment");
-					HandleFirstFragment (buf + offset, size);
-					m_IsDataReceived = true;
+					if (handshakeState)
+						LogPrint (eLogWarning, "SSU2: Unexpected First fragment block in state ", (int)m_State, ". Ignored");
+					else
+					{
+						HandleFirstFragment (buf + offset, size);
+						m_IsDataReceived = true;
+					}
 				break;
 				case eSSU2BlkFollowOnFragment:
 					LogPrint (eLogDebug, "SSU2: Follow-on fragment");
-					HandleFollowOnFragment (buf + offset, size);
-					m_IsDataReceived = true;
+					if (handshakeState)
+						LogPrint (eLogWarning, "SSU2: Unexpected Follow-on fragment block in state ", (int)m_State, ". Ignored");
+					else
+					{
+						HandleFollowOnFragment (buf + offset, size);
+						m_IsDataReceived = true;
+					}
 				break;
 				case eSSU2BlkTermination:
 				{
@@ -1969,6 +2015,7 @@ namespace transport
 						{
 							m_RemoteEndpoint = m_PathChallenge->second;
 							m_PathChallenge.reset (nullptr);
+							AdjustMaxPayloadSize (); // path validated, restore from the minimum set in SendPathChallenge
 						}
 					}
 					break;
@@ -2698,7 +2745,8 @@ namespace transport
 							{
 								boost::asio::ip::udp::endpoint ep;
 								std::shared_ptr<const i2p::data::RouterInfo::Address> addr;
-								if (ExtractEndpoint (buf + offset + 10, asz, ep) && !ep.address ().is_unspecified () && ep.port ())
+								if (ExtractEndpoint (buf + offset + 10, asz, ep) && !ep.address ().is_unspecified () && ep.port () &&
+								    !i2p::transport::transports.IsInReservedRange (ep.address ())) // don't send msg 5 to a non-routable address
 									addr = r->GetSSU2Address (ep.address ().is_v4 ());
 								if (addr && m_Server.IsSupported (ep.address ()) &&
 								    i2p::context.GetRouterInfo ().IsSSU2PeerTesting (ep.address ().is_v4 ()))

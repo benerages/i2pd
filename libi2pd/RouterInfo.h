@@ -19,6 +19,7 @@
 #include <iostream>
 #include <memory>
 #include <filesystem>
+#include <optional>
 #include <utility> // for C++20 with boost < 1.81
 #include <boost/asio.hpp>
 #ifndef __cpp_lib_atomic_shared_ptr
@@ -158,7 +159,7 @@ namespace data
 				uint64_t date;
 				uint8_t caps;
 				bool published = false;
-				std::unique_ptr<SSUExt> ssu; // not null for SSU
+				std::optional<SSUExt> ssu; // contain value for SSU
 
 				bool IsCompatible (const boost::asio::ip::address& other) const
 				{
@@ -347,6 +348,7 @@ namespace data
 			void RefreshTimestamp ();
 			CompatibleTransports GetReachableTransports () const { return m_ReachableTransports; };
 			void SetReachableTransports (CompatibleTransports transports) { m_ReachableTransports = transports; };
+			void SetAddresses (const AddressesPtr& addresses); // atomic replace, readers keep their snapshot
 			void SetCongestion (Congestion c) { m_Congestion = c; };
 
 		private:
@@ -413,6 +415,7 @@ namespace data
 			bool AddSSU2Introducer (const Introducer& introducer, bool v4);
 			bool RemoveSSU2Introducer (const IdentHash& h, bool v4);
 			bool UpdateSSU2Introducer (const IdentHash& h, bool v4, uint32_t iTag, uint32_t iExp);
+			bool ClearSSU2Introducers (bool v4);
 
 		private:
 

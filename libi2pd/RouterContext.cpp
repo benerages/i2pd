@@ -638,12 +638,8 @@ namespace i2p
 
 	void RouterContext::ClearSSU2Introducers (bool v4)
 	{
-		auto addr = m_RouterInfo.GetSSU2Address (v4);
-		if (addr && !addr->ssu->introducers.empty ())
-		{
-			addr->ssu->introducers.clear ();
+		if (m_RouterInfo.ClearSSU2Introducers (v4))
 			UpdateRouterInfo ();
-		}
 	}
 
 	void RouterContext::SetFloodfill (bool floodfill)
@@ -1275,6 +1271,7 @@ namespace i2p
 	bool RouterContext::HandleCloveI2NPMessage (I2NPMessageType typeID, const uint8_t * payload,
 		size_t len, uint32_t msgID, i2p::garlic::ECIESX25519AEADRatchetSession * from)
 	{
+		if (typeID == eI2NPGarlic) return false; // a garlic clove must not carry another garlic message
 		if (typeID == eI2NPTunnelTest && len >= TUNNEL_TEST_SIZE)
 		{
 			// try tunnel test

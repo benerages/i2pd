@@ -98,17 +98,21 @@ namespace log
 #ifndef _WIN32
 			case eLogSyslog :
 				closelog();
-				break;
+			break;
 #endif
 			case eLogFile:
 			case eLogStream:
 					if (m_LogStream) m_LogStream->flush();
-				break;
+			break;
 			default:
 				/* do nothing */
 				break;
 		}
+
 		m_IsRunning = false;
+		std::list<LogMsg *> msgs;
+		m_Queue.GetWholeQueue (msgs);
+		m_MsgsPool.ReleaseMt (msgs);
 		m_Queue.WakeUp ();
 		if (m_Thread)
 		{
@@ -162,7 +166,7 @@ namespace log
 	 * Unfortunately, with current startup process with late fork() this
 	 * will give us nothing but pain. Maybe later. See in NetDb as example.
 	 */
-	void Log::Process(std::shared_ptr<LogMsg> msg)
+	void Log::Process(LogMsg * msg)
 	{
 		if (!msg) return;
 		std::hash<std::thread::id> hasher;
@@ -203,23 +207,35 @@ namespace log
 		i2p::util::SetThreadName("Logging");
 
 		Reopen ();
+
+		size_t numMsgsAfterLastCleanup = 0;
 		while (m_IsRunning)
 		{
 			auto s = m_Queue.GetSize ();
 			if (s > 0)
 			{
+				numMsgsAfterLastCleanup += s;
+				if (numMsgsAfterLastCleanup > NUM_MSGS_BEFORE_POOL_CLEANUP)
+				{
+					m_MsgsPool.CleanUpMt ();
+					numMsgsAfterLastCleanup = 0;
+				}
 				if (s > 1)
 				{
-					std::list<std::shared_ptr<LogMsg> > msgs;
+					std::list<LogMsg *> msgs;
 					m_Queue.GetWholeQueue (msgs);
 					for (auto& it: msgs)
 						Process (it);
+					m_MsgsPool.ReleaseMt (msgs);
 				}
 				else
 				{
-					std::shared_ptr<LogMsg> msg;
+					LogMsg * msg;
 					while ((msg = m_Queue.Get ()))
+					{
 						Process (msg);
+						m_MsgsPool.ReleaseMt (msg);
+					}
 				}
 				if (m_LogStream) m_LogStream->flush();
 			}
@@ -228,9 +244,9 @@ namespace log
 		}
 	}
 
-	void Log::Append(std::shared_ptr<i2p::log::LogMsg> & msg)
+	void Log::Append(LogMsg * msg)
 	{
-		m_Queue.Put(msg);
+		if (m_IsRunning) m_Queue.Put(msg);
 	}
 
 	void Log::SendTo (const std::filesystem::path& path)

@@ -321,14 +321,17 @@ namespace crypto
 		if (EVP_PKEY_derive_init (m_Ctx) <= 0) return false;
 		auto pkey = EVP_PKEY_new_raw_public_key (EVP_PKEY_X25519, NULL, pub, 32);
 		if (!pkey) return false;
-		bool ret = false;
-		if (EVP_PKEY_derive_set_peer (m_Ctx, pkey) > 0)
-		{
-			size_t len = 32;
-			if (EVP_PKEY_derive (m_Ctx, shared, &len) > 0 && len == 32)
-				ret = true;
-		}
+		bool ret = EVP_PKEY_derive_set_peer (m_Ctx, pkey) > 0;
+		size_t len = 32;
+		if (ret) ret = EVP_PKEY_derive (m_Ctx, shared, &len) > 0 && len == 32;
 		EVP_PKEY_free (pkey);
+		if (ret)
+		{
+			// reject all-zero shared secret from a low-order point (RFC 7748)
+			uint8_t acc = 0;
+			for (size_t i = 0; i < 32; i++) acc |= shared[i];
+			ret = acc != 0;
+		}
 		return ret;
 	}
 

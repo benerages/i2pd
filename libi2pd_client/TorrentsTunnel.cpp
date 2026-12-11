@@ -642,7 +642,11 @@ namespace torrents
 		StopTorrent (torrent);
 		boost::asio::post (GetDiskIOService (), [this, torrent, deleteFiles]()
 			{
-				// delete torrent file
+				// delete magnet file
+				auto magnetFile = m_TorrentsDir/(torrent->GetInfoHash ().ToHexString () + ".magnet");
+				if (std::filesystem::exists (magnetFile))
+					std::filesystem::remove (magnetFile);
+				// check path
 				auto fullPath = torrent->GetFullPath ();
 				auto rel = std::filesystem::relative (fullPath, m_TorrentsDir);
 				if (rel.empty () || rel == ".")
@@ -650,6 +654,7 @@ namespace torrents
 					LogPrint (eLogError, "TorrentsTunnel: Torrent's path ", fullPath, " is not inside torrents dir ", m_TorrentsDir);
 					return;
 				}
+				// delete torrent file
 				auto torrentFilePath = fullPath; torrentFilePath += ".torrent";
 				std::error_code ec;
 				std::filesystem::remove (torrentFilePath, ec);
@@ -663,10 +668,6 @@ namespace torrents
 					if (ec)
 						LogPrint (eLogError, "TorrentsTunnel: Can't delete ", resumeFilePath);
 				}
-				// delete magnet file
-				auto magnetFile = m_TorrentsDir/(torrent->GetInfoHash ().ToHexString () + ".magnet");
-				if (std::filesystem::exists (magnetFile))
-					std::filesystem::remove (magnetFile);
 				if (deleteFiles)
 				{
 					if (!fullPath.empty () && fullPath != m_TorrentsDir && std::filesystem::exists (fullPath))
