@@ -1,3 +1,20 @@
+i2pd (3.0.0+git20261212-1+deb13u5) trixie; urgency=high
+
+  * Security fixes from CodeRabbit scan review:
+    - SAM: require matching private keys before reusing an existing local
+      destination; previously the stored private keys were returned for a
+      matching public identity
+    - Crypto: return zero static key from non-X25519 encryptors for
+      Encrypt(nullptr), fixing a remote crash via ElGamal-only LeaseSet2
+    - Torrents RPC: validate Basic auth base64 before decoding (heap overflow)
+    - Torrents RPC: ignore <datadir>/torrents/web override when it overlaps a
+      download directory (downloaded torrent could replace the web UI)
+    - Torrents RPC: reject browser requests to unauthenticated RPC unless Host
+      is an IP literal or localhost (DNS rebinding)
+    - Docker: strict Host checking for the web console by default
+
+ -- benerages <97194040+benerages@users.noreply.github.com>  Sat, 12 Dec 2026 01:12:59 +0100
+
 i2pd (3.0.0+git20261211-1+deb13u4) trixie; urgency=medium
 
   * Synced with upstream PurpleI2P/i2pd openssl (62ef92a9, 42 commits):
