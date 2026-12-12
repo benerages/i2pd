@@ -174,3 +174,7 @@ CXX=aarch64-linux-gnu-g++ CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar \
 ## License
 
 This project is licensed under the BSD 3-clause license — see [LICENSE](https://github.com/benerages/i2pd/blob/openssl/LICENSE).
+
+Changes in this fork: Copyright (c) 2026 benerages, licensed under the same BSD-3-Clause terms. The Debian packaging in `debian/` is licensed under GPL-2+ (see `debian/copyright`).
+
+This fork is not affiliated with or endorsed by the PurpleI2P project; please report problems with these packages and images to the fork ([benerages/i2pd](https://github.com/benerages/i2pd)), not upstream.

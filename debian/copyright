@@ -4,6 +4,7 @@ Source: https://github.com/PurpleI2P
 
 Files: *
 Copyright: 2013-2023 PurpleI2P
+           2026 benerages (changes in the benerages/i2pd fork)
 License: BSD-3-clause
 
 Files: debian/*
@@ -11,6 +12,7 @@ Copyright: 2013-2015 Kill Your TV <killyourtv@i2pmail.org>
            2014-2016 hagen <hagen@i2pmail.org>
            2016-2023 R4SAS <r4sas@i2pmail.org>
            2017-2020 Yangfl <mmyangfl@gmail.com>
+           2026 benerages (changes in the benerages/i2pd fork)
 License: GPL-2+
 
 License: BSD-3-clause

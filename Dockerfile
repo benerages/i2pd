@@ -51,6 +51,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /src/i2pd /usr/bin/i2pd
 COPY --from=builder /src/contrib/certificates /usr/share/i2pd/certificates
 COPY --from=builder /src/contrib/torrents/web /usr/share/i2pd/torrents/web
+# BSD-3-Clause: binary redistributions must carry the copyright notice and license text
+COPY --from=builder /src/LICENSE /usr/share/doc/i2pd/LICENSE
+COPY --from=builder /src/debian/copyright /usr/share/doc/i2pd/copyright
 COPY docker/i2pd.conf /etc/i2pd/defaults/i2pd.conf
 COPY docker/tunnels.conf /etc/i2pd/defaults/tunnels.conf
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh

@@ -1,0 +1,54 @@
+name: Fork Docker license backfill (GHCR)
+
+# One-off maintenance: images published before the Dockerfile shipped the license text
+# get LICENSE and debian/copyright added under /usr/share/doc/i2pd (BSD-3-Clause requires the
+# notice and license text with binary redistributions). The existing image of each tag is used
+# as base and only files are copied in (no RUN), so both platforms build without emulation;
+# the tag is then re-pushed with the license files added.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: Space-separated image tags to patch (not "latest", which is rebuilt normally)
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  backfill:
+    if: github.repository == 'benerages/i2pd'
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Login to GitHub Container registry
+      uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Add license files to existing tags
+      env:
+        TAGS: ${{ inputs.tags }}
+        IMAGE: ghcr.io/${{ github.repository }}
+      run: |
+        set -eu
+        printf '%s\n' 'ARG BASE' 'FROM ${BASE}' \
+          'COPY LICENSE /usr/share/doc/i2pd/LICENSE' \
+          'COPY debian/copyright /usr/share/doc/i2pd/copyright' > /tmp/Dockerfile.license
+        for tag in $TAGS; do
+          case "$tag" in latest|*[!A-Za-z0-9._-]*) echo "skipping invalid tag '$tag'"; continue;; esac
+          echo "::group::$tag"
+          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false \
+            --build-arg BASE="$IMAGE:$tag" -f /tmp/Dockerfile.license -t "$IMAGE:$tag" --push .
+          docker buildx imagetools inspect "$IMAGE:$tag"
+          echo "::endgroup::"
+        done

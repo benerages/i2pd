@@ -1,12 +1,12 @@
 Source: i2pd
 Section: net
 Priority: optional
-Maintainer: r4sas <r4sas@i2pmail.org>
+Maintainer: benerages <97194040+benerages@users.noreply.github.com>
 Build-Depends: debhelper (>= 12~), libboost-program-options-dev (>= 1.81) | libboost-program-options1.81-dev, libboost-json-dev (>= 1.81) | libboost-json1.81-dev, libboost-url-dev (>= 1.81) | libboost-url1.81-dev, libminiupnpc-dev, libssl-dev (>= 3.0), zlib1g-dev
 Standards-Version: 4.3.0
-Homepage: http://i2pd.website/
-Vcs-Git: git://github.com/PurpleI2P/i2pd.git
-Vcs-Browser: https://github.com/PurpleI2P/i2pd
+Homepage: https://github.com/benerages/i2pd
+Vcs-Git: https://github.com/benerages/i2pd.git -b openssl
+Vcs-Browser: https://github.com/benerages/i2pd
 
 Package: i2pd
 Architecture: any
