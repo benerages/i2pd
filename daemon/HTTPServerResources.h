@@ -33,7 +33,7 @@ namespace http
 
 	// bundled modern offline stylesheet (supports dark/light/system themes, zero external resources)
 	const std::string internalCSS =
-R"CSS(<style>
+R"CSS(
 :root {
 	--bg: #f4f6fb;
 	--surface: #ffffff;
@@ -314,16 +314,12 @@ a:hover { text-decoration: underline; }
 	overflow: hidden;
 	margin-top: 4px;
 }
-.bar-fill {
-	height: 100%;
-	border-radius: 999px;
-	background: var(--accent);
-	transition: width 0.25s ease;
-}
-.bar-fill.ok { background: var(--ok); }
-.bar-fill.warn { background: var(--warn); }
-.bar-fill.err { background: var(--err); }
-.bar-fill.info { background: var(--info); }
+.bar-svg { display: block; width: 100%; height: 100%; }
+.bar-fill { fill: var(--accent); }
+.bar-fill.ok { fill: var(--ok); }
+.bar-fill.warn { fill: var(--warn); }
+.bar-fill.err { fill: var(--err); }
+.bar-fill.info { fill: var(--info); }
 .chart-grid {
 	display: grid;
 	grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
@@ -452,7 +448,7 @@ a.button.selected, .btn.selected {
 	color: #ffffff;
 }
 .btn-sm { padding: 4px 9px; font-size: 12px; }
-input[type="text"], input[type="number"], select {
+input[type="text"], input[type="search"], input[type="number"], select {
 	background: var(--surface-alt);
 	color: var(--text);
 	border: 1px solid var(--border);
@@ -533,8 +529,219 @@ input:focus, select:focus { outline: 2px solid var(--accent-soft); border-color:
 	.menu-sep { display: none; }
 	.log-row { grid-template-columns: 64px 58px minmax(0, 1fr); font-size: 11px; }
 }
-</style>
+[hidden] { display: none !important; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.unit-sm { font-size: 12px; font-weight: 500; }
+.mono-sm { font-family: var(--mono); font-size: 11px; text-transform: none; }
+.sub-section { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.actions-sep { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+.check-label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+.grow-input { flex: 1; min-width: 160px; }
+.empty-note { padding: 16px; color: var(--text-muted); }
+.bwcap { color: gray; }
+.mt-4 { margin-top: 4px; }
+.mt-10 { margin-top: 10px; }
+.mb-8 { margin-bottom: 8px; }
+.mb-12 { margin-bottom: 12px; }
+th.col-btn { width: 5px; }
+th.col-id { width: 25px; }
+.icon-btn { padding: 2px 8px; font-size: 12px; line-height: 1.4; }
+@media (prefers-reduced-motion: reduce) {
+	*, *::before, *::after { transition: none !important; animation: none !important; }
+}
 )CSS";
+
+	// console behaviour, served as a same-origin file so the pages can run under a strict CSP
+	// (no inline scripts or handlers, no HTML string sinks: compatible with Trusted Types)
+	const std::string consoleJS =
+R"JS((function () {
+"use strict";
+var SVGNS = "http://www.w3.org/2000/svg";
+function $(id) { return document.getElementById(id); }
+function setText(id, v) { var e = $(id); if (e) e.textContent = v; }
+function cls(v) { v = String(v); return /^[a-z-]+$/.test(v) ? v : "muted"; }
+function strong(v) { var b = document.createElement("strong"); b.textContent = String(v); return b; }
+function clamp(v) { v = Number(v) || 0; return Math.min(100, Math.max(0, v)); }
+
+// Torrents Web UI links: on direct access (non-standard console port) point to the RPC port,
+// behind a reverse proxy (standard port) keep the relative path
+function fixTorrentsLinks() {
+	var links = document.querySelectorAll("a[data-torrents-port]");
+	for (var i = 0; i < links.length; i++) {
+		var a = links[i], port = parseInt(a.getAttribute("data-torrents-port"), 10), p = location.port;
+		if (!p || p === "80" || p === "443" || !(port > 0 && port < 65536)) continue;
+		try { var u = new URL(a.getAttribute("href"), location.href); u.port = String(port); a.href = u.href; } catch (e) {}
+	}
+}
+
+// preset buttons: <button data-set-target="id" data-set-value="v">
+document.addEventListener("click", function (ev) {
+	var b = ev.target && ev.target.closest ? ev.target.closest("[data-set-target]") : null;
+	if (!b) return;
+	var t = $(b.getAttribute("data-set-target"));
+	if (t) t.value = b.getAttribute("data-set-value");
+});
+
+// confirmations: <form data-confirm="question">
+document.addEventListener("submit", function (ev) {
+	var f = ev.target, msg = f && f.getAttribute ? f.getAttribute("data-confirm") : null;
+	if (msg && !window.confirm(msg)) ev.preventDefault();
+});
+
+function initLogFilter() {
+	var inp = $("log-search"), box = $("log-box");
+	if (!inp || !box) return;
+	inp.addEventListener("input", function () {
+		var q = inp.value.toLowerCase(), rows = box.querySelectorAll(".log-row");
+		for (var i = 0; i < rows.length; i++)
+			rows[i].hidden = q !== "" && rows[i].textContent.toLowerCase().indexOf(q) < 0;
+	});
+}
+
+function fmtBytes(b) {
+	var k = b / 1024; if (k < 1024) return k.toFixed(2) + " KiB";
+	if (k < 1048576) return (k / 1024).toFixed(2) + " MiB";
+	return (k / 1048576).toFixed(2) + " GiB";
+}
+
+function spark(id, vals, color, fixedMax) {
+	var box = $(id); if (!box) return;
+	var w = 320, h = 68, p = 4, svg = document.createElementNS(SVGNS, "svg");
+	svg.setAttribute("class", "spark-svg");
+	svg.setAttribute("viewBox", "0 0 320 68");
+	svg.setAttribute("preserveAspectRatio", "none");
+	if (vals && vals.length) {
+		var mx = fixedMax || 0, i;
+		for (i = 0; i < vals.length; i++) if (vals[i] > mx) mx = vals[i];
+		if (mx <= 0) mx = 1;
+		var pts = [], area = ["0," + h];
+		for (i = 0; i < vals.length; i++) {
+			var x = vals.length === 1 ? w : (w * i / (vals.length - 1));
+			var y = h - p - Math.min(1, Math.max(0, vals[i] / mx)) * (h - 2 * p);
+			var pt = x.toFixed(1) + "," + y.toFixed(1); pts.push(pt); area.push(pt);
+		}
+		area.push(w + "," + h);
+		var poly = document.createElementNS(SVGNS, "polygon");
+		poly.setAttribute("points", area.join(" "));
+		poly.setAttribute("fill", color);
+		poly.setAttribute("fill-opacity", "0.16");
+		var line = document.createElementNS(SVGNS, "polyline");
+		line.setAttribute("points", pts.join(" "));
+		line.setAttribute("fill", "none");
+		line.setAttribute("stroke", color);
+		line.setAttribute("stroke-width", "2");
+		line.setAttribute("stroke-linejoin", "round");
+		line.setAttribute("stroke-linecap", "round");
+		svg.appendChild(poly); svg.appendChild(line);
+	}
+	box.replaceChildren(svg);
+}
+
+function bar(id, pct, level) {
+	var r = $(id); if (!r) return;
+	r.setAttribute("width", clamp(pct).toFixed(1));
+	r.setAttribute("class", "bar-fill " + level);
+}
+
+function initDashboard() {
+	var hb = $("health-banner");
+	if (!hb || !hb.hasAttribute("data-api")) return;
+	var apiUrl = hb.getAttribute("data-api");
+	var intervalSec = parseInt(hb.getAttribute("data-refresh"), 10) || 0;
+	var paused = intervalSec <= 0, timer = null;
+
+	function update(d) {
+		var h = d.health || {};
+		hb.className = "card health-banner health-" + cls(h.overall);
+		setText("st-health-headline", h.headline || "");
+		setText("st-health-summary", h.summary || "");
+		var tp = $("top-health-pill");
+		if (tp) {
+			tp.textContent = h.headline || "";
+			tp.className = "pill " + (h.overall === "ok" ? "pill-ok" : h.overall === "starting" ? "pill-info" : h.overall === "degraded" ? "pill-warn" : "pill-err");
+		}
+		var hc = $("st-health-checks");
+		if (hc && h.checks) {
+			hc.replaceChildren.apply(hc, h.checks.map(function (c) {
+				var s = document.createElement("span");
+				s.className = "pill pill-" + cls(c.status);
+				s.appendChild(strong(c.label + ":"));
+				s.appendChild(document.createTextNode(" " + c.detail));
+				return s;
+			}));
+		}
+		setText("st-uptime", d.uptimeStr);
+		if (d.net4) setText("st-net4", d.net4);
+		if (d.net6) setText("st-net6", d.net6);
+		setText("st-in", d.inKBps.toFixed(2));
+		setText("st-out", d.outKBps.toFixed(2));
+		setText("st-transit", d.transitKBps.toFixed(2));
+		setText("st-tcsr", d.tcsr.toFixed(1) + "%");
+		setText("st-tcsr-total", d.totalTcsr + "%");
+		setText("st-ctun", d.clientTunnels);
+		setText("st-ttun", d.transitTunnels);
+		setText("st-peers", d.peers);
+		setText("st-routers", d.routers);
+		setText("st-ff", d.floodfills);
+		setText("st-ls", d.leasesets);
+		setText("st-tot-in", fmtBytes(d.totalIn));
+		setText("st-tot-out", fmtBytes(d.totalOut));
+		setText("st-tot-tr", fmtBytes(d.totalTransit));
+		setText("st-queues", d.queue + " / " + d.tbmQueue + " (congestion " + d.congestion + "%)");
+		if (d.rssKB > 0) setText("st-rss", (d.rssKB / 1024).toFixed(2) + " MiB" + (d.openFds >= 0 ? (" · " + d.openFds + " FDs") : ""));
+		var ts = $("st-torrents"), t = d.torrents;
+		if (ts && t && t.enabled) {
+			ts.replaceChildren("Total: ", strong(t.total), " · Downloading: ", strong(t.downloading),
+				" · Seeding: ", strong(t.seeding), " · Rate: ", strong((t.downBps / 1024).toFixed(2)),
+				" ↓ / ", strong((t.upBps / 1024).toFixed(2)), " ↑ KiB/s");
+		}
+		bar("bar-tcsr", d.tcsr, d.tcsr >= 40 ? "ok" : d.tcsr >= 15 ? "warn" : "err");
+		bar("bar-cong", d.congestion, d.congestion > 85 ? "err" : d.congestion > 60 ? "warn" : "ok");
+		if (d.bwLimit > 0) {
+			var pct = clamp((Math.max(d.inKBps, d.outKBps) / d.bwLimit) * 100);
+			bar("bar-bw", pct, pct > 85 ? "warn" : "info");
+		}
+		if (d.history) {
+			setText("st-samples", d.history.length + " samples");
+			setText("ch-in-val", d.inKBps.toFixed(2) + " KiB/s");
+			setText("ch-out-val", d.outKBps.toFixed(2) + " KiB/s");
+			setText("ch-tr-val", d.transitKBps.toFixed(2) + " KiB/s");
+			setText("ch-tcsr-val", d.tcsr.toFixed(1) + "%");
+			spark("ch-in-svg", d.history.map(function (m) { return m.in; }), "#38bdf8", 0);
+			spark("ch-out-svg", d.history.map(function (m) { return m.out; }), "#a78bfa", 0);
+			spark("ch-tr-svg", d.history.map(function (m) { return m.tr; }), "#22c55e", 0);
+			spark("ch-tcsr-svg", d.history.map(function (m) { return m.tcsr; }), "#f59e0b", 100);
+		}
+	}
+
+	function poll() {
+		if (paused || document.hidden) return;
+		fetch(apiUrl, { credentials: "same-origin", cache: "no-store" })
+			.then(function (r) { return r.ok ? r.json() : null; })
+			.then(function (d) { if (d) update(d); })
+			.catch(function () {});
+	}
+	function schedule() {
+		if (timer) clearInterval(timer);
+		timer = (!paused && intervalSec > 0) ? setInterval(poll, intervalSec * 1000) : null;
+	}
+	var bp = $("btn-pause");
+	if (bp) bp.addEventListener("click", function () {
+		if (intervalSec <= 0) intervalSec = 10;
+		paused = !paused;
+		bp.textContent = paused ? "Resume" : "Pause";
+		setText("live-indicator", paused ? "Paused" : ("Live · " + intervalSec + "s"));
+		if (!paused) poll();
+		schedule();
+	});
+	schedule();
+}
+
+function init() { fixTorrentsLinks(); initLogFilter(); initDashboard(); }
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+else init();
+})();
+)JS";
 
 	// for external style sheet
 	std::string externalCSS;

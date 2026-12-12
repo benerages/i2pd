@@ -17,6 +17,8 @@
 #include <string>
 #include <string_view>
 #include <map>
+#include <mutex>
+#include <unordered_map>
 #include <optional>
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
@@ -44,6 +46,8 @@ namespace torrents
 			void SendRedirectResponse (std::string_view location);
 
 			void HandleWeb (const boost::beast::http::request<boost::beast::http::string_body>& req);
+			void HandleWebSession (const boost::beast::http::request<boost::beast::http::string_body>& req, std::string_view rpcPath);
+			std::string GetClientAddress () const;
 
 		private:
 
@@ -72,6 +76,14 @@ namespace torrents
 			bool IsAuthRequired (std::string_view path) const;
 			bool CheckAuth (std::string_view path, std::string_view authHeader) const;
 
+			// browser sessions of the web UI (HttpOnly cookie instead of stored credentials)
+			std::string CreateWebSession (std::shared_ptr<TorrentsTunnel> tunnel, bool persistent);
+			bool CheckWebSession (std::shared_ptr<TorrentsTunnel> tunnel, std::string_view cookieHeader);
+			void DeleteWebSessions (std::string_view cookieHeader);
+			// login brute force protection per client address
+			uint64_t GetAuthLockoutRemaining (const std::string& client);
+			void RecordAuthResult (const std::string& client, bool success);
+
 			std::pair<boost::asio::ip::tcp::endpoint, std::string> GetTunnelEndpoint (std::shared_ptr<TorrentsTunnel> tunnel) const;
 
 			const auto& GetTunnels() const { return m_Tunnels; }
@@ -92,8 +104,24 @@ namespace torrents
 				std::array<uint8_t, 32> passHash{};
 			};
 
+			struct WebSession
+			{
+				std::weak_ptr<TorrentsTunnel> tunnel;
+				uint64_t expires = 0;
+			};
+
+			struct AuthFailure
+			{
+				int count = 0;
+				uint64_t lastFailure = 0;
+				uint64_t lockedUntil = 0;
+			};
+
 			boost::asio::ip::tcp::acceptor m_Acceptor;
 			std::map<std::string, std::weak_ptr<TorrentsTunnel>, std::less<> > m_Tunnels; // path->tunnel
+			std::mutex m_SessionsMutex;
+			std::unordered_map<std::string, WebSession> m_WebSessions; // sha256 (token) -> session
+			std::unordered_map<std::string, AuthFailure> m_AuthFailures; // client address -> failures
 			std::map<std::string, AuthEntry, std::less<> > m_Auth; // path -> auth config
 	};
 }

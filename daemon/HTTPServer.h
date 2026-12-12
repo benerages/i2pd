@@ -27,7 +27,7 @@ namespace i2p
 namespace http
 {
 	const size_t HTTP_CONNECTION_BUFFER_SIZE = 16384;
-	const int TOKEN_EXPIRATION_TIMEOUT = 120; // in seconds
+	const int TOKEN_EXPIRATION_TIMEOUT = 1800; // in seconds
 	const int COMMAND_REDIRECT_TIMEOUT = 3; // in seconds
 	const int TRANSIT_TUNNELS_LIMIT = 10000000;
 
@@ -57,11 +57,14 @@ namespace http
 			void Terminate     (const boost::system::error_code& ecode);
 
 			bool RunRequest ();
-			bool CheckAuth     (const HTTPReq & req);
+			bool CheckAuth     (const HTTPReq & req, const std::string& client);
+			std::string GetClientAddress () const;
+			uint64_t GetAuthLockoutRemaining (const std::string& client) const;
 			void HandleRequest (const HTTPReq & req, std::string_view body = {});
 			void HandlePage    (const HTTPReq & req, HTTPRes & res, std::stringstream& data);
 			void HandleCommand (const HTTPReq & req, std::string_view body, HTTPRes & res, std::stringstream& data);
 			void HandleApiStats(HTTPRes & res);
+			void HandleAsset   (const std::string& name, const std::string& version, HTTPRes & res);
 			void SendReply     (HTTPRes&& res, std::string_view content, std::string_view contentType = "text/html; charset=utf-8");
 			uint32_t CreateToken ();
 

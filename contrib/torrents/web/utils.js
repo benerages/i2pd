@@ -56,27 +56,53 @@
         return `Basic ${btoa(bin)}`;
     }
 
-    const AUTH_KEY = `i2pd_torrents_auth:${window.location.pathname}`;
+    // Older versions kept the Basic credentials in Web Storage (readable by any script on the page): purge them
+    const LEGACY_AUTH_KEY = `i2pd_torrents_auth:${window.location.pathname}`;
+    try {
+        sessionStorage.removeItem(LEGACY_AUTH_KEY);
+        localStorage.removeItem(LEGACY_AUTH_KEY);
+    } catch (_) { /* storage disabled */ }
+
+    async function sessionCall(method, { auth = null, body = null } = {}) {
+        const headers = { "X-Requested-With": "i2pd-web" };
+        if (auth) headers["Authorization"] = auth;
+        if (body !== null) headers["Content-Type"] = "application/json";
+        const res = await fetch(`${util.rpc.endpoint}/session`, {
+            method,
+            headers,
+            credentials: "same-origin",
+            cache: "no-store",
+            body: body !== null ? JSON.stringify(body) : undefined
+        });
+        if (!res.ok) {
+            const err = new Error(res.status === 429
+                ? "Too many failed sign-in attempts, try again in a few minutes."
+                : `HTTP ${res.status} ${res.statusText}`);
+            err.status = res.status;
+            throw err;
+        }
+        return res.json();
+    }
 
     window.util = {
         auth: {
-            getHeader() {
-                return sessionStorage.getItem(AUTH_KEY) || localStorage.getItem(AUTH_KEY) || "";
+            // the session lives in an HttpOnly, SameSite=Strict cookie: scripts never see credentials or token
+            signedIn: false,
+            authRequired: false,
+            async status() {
+                const st = await sessionCall("GET");
+                this.authRequired = Boolean(st.authRequired);
+                this.signedIn = this.authRequired && Boolean(st.authenticated);
+                return st;
             },
-            hasCredentials() {
-                return Boolean(this.getHeader());
+            async login(user, pass, remember = false) {
+                await sessionCall("POST", { auth: encodeBasicAuth(user, pass), body: { remember: Boolean(remember) } });
+                this.signedIn = true;
+                this.authRequired = true;
             },
-            setCredentials(user, pass, remember = false) {
-                const header = encodeBasicAuth(user, pass);
-                sessionStorage.removeItem(AUTH_KEY);
-                localStorage.removeItem(AUTH_KEY);
-                if (remember) localStorage.setItem(AUTH_KEY, header);
-                else sessionStorage.setItem(AUTH_KEY, header);
-                return header;
-            },
-            clear() {
-                sessionStorage.removeItem(AUTH_KEY);
-                localStorage.removeItem(AUTH_KEY);
+            async logout() {
+                this.signedIn = false;
+                await sessionCall("DELETE");
             },
             async sha256Hex(str) {
                 if (window.crypto?.subtle) {
@@ -114,7 +140,7 @@
                 }
                 const ta = document.createElement("textarea");
                 ta.value = text;
-                ta.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+                ta.className = "offscreen-copy";
                 document.body.appendChild(ta);
                 ta.select();
                 let ok = false;
@@ -190,17 +216,17 @@
                 return new URL(this.endpoint, window.location.href).href;
             },
 
-            async request(method, args = {}, { authOverride = null, silentAuth = false } = {}) {
+            async request(method, args = {}, { silentAuth = false } = {}) {
                 const headers = {
                     "Content-Type": "application/json",
                     "X-Requested-With": "i2pd-web"
                 };
-                const auth = authOverride !== null ? authOverride : util.auth.getHeader();
-                if (auth) headers["Authorization"] = auth;
 
                 const res = await fetch(this.endpoint, {
                     method: "POST",
                     headers,
+                    credentials: "same-origin",
+                    cache: "no-store",
                     body: JSON.stringify({ method, arguments: args })
                 });
 

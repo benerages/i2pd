@@ -52,6 +52,7 @@
         statDht: $("stat-dht"),
         btnDhtToggle: $("btn-dht-toggle"),
         btnLogout: $("btn-logout"),
+        toolbar: document.querySelector(".toolbar"),
         btnTheme: $("btn-theme"),
         btnStart: $("btn-start"),
         btnPause: $("btn-pause"),
@@ -125,14 +126,23 @@
         showError(`Error: ${ev.reason?.message || ev.reason}`, ev.reason?.details || ev.reason?.stack || "");
     });
 
-    // --- Modals ---
+    // --- Modals (native <dialog>: top layer, focus trapping, Esc) ---
     function openModal(modalEl) {
-        modalEl.hidden = false;
+        if (!modalEl.open) modalEl.showModal();
     }
 
     function closeModal(modalEl) {
-        modalEl.hidden = true;
+        if (modalEl.open) modalEl.close();
     }
+
+    const closableModals = () => [el.magnetModal, el.deleteModal, el.rpcModal, el.dhtModal];
+    const anyModalOpen = () => closableModals().some(m => m.open);
+
+    // the sign-in dialog can't be dismissed while the session is locked
+    el.loginModal.addEventListener("cancel", ev => ev.preventDefault());
+    el.loginModal.addEventListener("close", () => {
+        if (state.authLocked) requestAnimationFrame(() => openModal(el.loginModal));
+    });
 
     document.querySelectorAll("[data-close-modal]").forEach(btn => {
         btn.addEventListener("click", () => {
@@ -161,13 +171,13 @@
     function hideLogin() {
         state.authLocked = false;
         closeModal(el.loginModal);
-        el.btnLogout.hidden = !util.auth.hasCredentials();
+        el.btnLogout.hidden = !util.auth.signedIn;
     }
 
     util.rpc.onUnauthorized = () => {
-        const hadCreds = util.auth.hasCredentials();
-        util.auth.clear();
-        showLogin(hadCreds ? "Invalid credentials or session expired. Please sign in again." : "");
+        const hadSession = util.auth.signedIn;
+        util.auth.signedIn = false;
+        showLogin(hadSession ? "Your session has expired. Please sign in again." : "");
     };
 
     el.loginForm.addEventListener("submit", async ev => {
@@ -179,25 +189,29 @@
         const submitBtn = $("login-submit");
         submitBtn.disabled = true;
         try {
-            const header = util.auth.setCredentials(user, pass, remember);
-            await util.rpc.session.get({ authOverride: header, silentAuth: true });
+            await util.auth.login(user, pass, remember);
+            el.loginPass.value = "";
             hideLogin();
             toast("Signed in", "success");
             await refreshAll();
             startPolling();
         } catch (err) {
-            util.auth.clear();
             el.loginError.hidden = false;
             el.loginError.textContent = err.status === 401
                 ? "Invalid username or password."
-                : `Connection failed: ${err.message}`;
+                : err.status === 429 ? err.message : `Connection failed: ${err.message}`;
         } finally {
             submitBtn.disabled = false;
         }
     });
 
-    el.btnLogout.addEventListener("click", () => {
-        util.auth.clear();
+    el.btnLogout.addEventListener("click", async () => {
+        try {
+            await util.auth.logout();
+        } catch (err) {
+            toast(`Sign out failed: ${err.message}`, "error");
+            return;
+        }
         el.btnLogout.hidden = true;
         el.loginPass.value = "";
         showLogin("Signed out.");
@@ -264,6 +278,7 @@
         el.btnReannounce.disabled = !enabled;
         el.btnCopyMagnet.disabled = !enabled;
         el.btnDelete.disabled = !enabled;
+        el.toolbar.classList.toggle("has-selection", enabled);
     }
 
     // --- Rendering ---
@@ -291,7 +306,7 @@
         } else {
             el.statDhtPill.hidden = true;
         }
-        el.btnLogout.hidden = !util.auth.hasCredentials();
+        el.btnLogout.hidden = !util.auth.signedIn;
     }
 
     function renderTorrentsTable() {
@@ -1146,15 +1161,15 @@
     document.addEventListener("keydown", async ev => {
         if (ev.key === "Escape") {
             if (!el.rcm.hidden) { el.rcm.hidden = true; return; }
-            for (const m of [el.magnetModal, el.deleteModal, el.rpcModal, el.dhtModal]) {
-                if (!m.hidden) { closeModal(m); return; }
+            for (const m of closableModals()) {
+                if (m.open) { closeModal(m); return; }
             }
             if (state.selected.size > 0) { state.selected.clear(); renderTorrentsTable(); return; }
             if (state.activeId) { state.activeId = null; el.details.hidden = true; renderTorrentsTable(); }
             return;
         }
         if (state.authLocked) return;
-        if (ev.target.closest("input, textarea, select") || ![el.magnetModal, el.deleteModal, el.rpcModal, el.dhtModal].every(m => m.hidden)) {
+        if (ev.target.closest("input, textarea, select") || anyModalOpen() || el.loginModal.open) {
             return;
         }
 
@@ -1262,5 +1277,8 @@
     // Boot
     initTheme();
     el.tunnelBadge.textContent = window.location.pathname.replace(/\/web\/?$/, "") || "/rpc";
-    refreshAll().then(startPolling);
+    util.auth.status()
+        .then(() => { el.btnLogout.hidden = !util.auth.signedIn; })
+        .catch(() => {})
+        .finally(() => refreshAll().then(startPolling));
 })();

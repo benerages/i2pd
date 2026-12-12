@@ -663,17 +663,30 @@ textarea {
     margin: 4px 0;
 }
 
-/* Modals & Login overlay */
-.modal-backdrop {
+/* Modals & Login overlay: native <dialog> (top layer, focus trap, Esc handling) */
+dialog.modal {
     position: fixed;
     inset: 0;
-    z-index: 9000;
-    background: rgba(2, 6, 23, 0.72);
-    backdrop-filter: blur(3px);
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: 16px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+}
+
+dialog.modal[open] {
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 16px;
+}
+
+dialog.modal::backdrop {
+    background: rgba(2, 6, 23, 0.72);
+    backdrop-filter: blur(3px);
 }
 
 .modal-card {
@@ -827,6 +840,25 @@ textarea {
     to { opacity: 1; transform: translateY(0); }
 }
 
+.offscreen-copy { position: fixed; opacity: 0; pointer-events: none; }
+.m-0 { margin: 0; }
+.mb-0 { margin-bottom: 0; }
+.sep { border: 0; border-top: 1px solid var(--border-subtle); width: 100%; margin: 2px 0; }
+.button-row { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.selection-actions { display: contents; }
+
+:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+    }
+}
+
 @media (max-width: 780px) {
     .topbar, .toolbar, .workspace {
         padding-left: 12px;
@@ -835,4 +867,25 @@ textarea {
     .search-input {
         width: 100%;
     }
+    /* phones: selection actions only appear (as a sticky bar) once something is selected */
+    .selection-actions { display: none; }
+    .toolbar.has-selection .selection-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 800;
+        padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+        background: var(--bg-elevated);
+        border-top: 1px solid var(--border);
+        box-shadow: var(--shadow);
+    }
+    .toolbar.has-selection .selection-actions button { flex: 1 1 auto; }
+    .toolbar.has-selection ~ .workspace { padding-bottom: 72px; }
+    .toolbar .divider { display: none; }
+    .topbar-controls { flex-wrap: wrap; }
+    body:has(.toolbar.has-selection) .toast-stack { bottom: 120px; }
 }

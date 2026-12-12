@@ -21,15 +21,20 @@ Synced with upstream `PurpleI2P/i2pd` (`openssl` branch) plus:
   * Protocol & memory safety: bounds checks across SSU2 ACK range caching, `CreateDatabaseStoreMsg`, Garlic/Streaming/I2CP/SAM parsers, async lifetime fixes (`NTCP2`, `Streaming`, `HTTPServer`, `HTTPProxy`, `SOCKS`), Gzip decompression cap, UPnP safety fixes, and non-blocking async I2PControl reads with timeout.
   * Thread safety: synchronized `NetDb::m_RouterInfos`, `StreamingDestination::m_Streams`, `Stream::m_RemoteIdentity`, `SSU2Server::m_ConnectedRecently`, `ClientContext` tunnel maps, `TorrentsTunnel::m_Torrents`, and atomic daemon shutdown flags.
   * Build hardening: passes `$(CPPFLAGS)` to the compiler so Debian's `-D_FORTIFY_SOURCE=3` and full hardening flags apply cleanly.
+* **Browser Security for the Web Console & Torrents Web UI**
+  * Strict **Content Security Policy** (`script-src 'self'`, no inline scripts, styles or event handlers) plus **Trusted Types** (`require-trusted-types-for 'script'`), so injected markup can't run code; `frame-ancestors 'none'`, COOP/CORP, `Referrer-Policy: no-referrer`, a deny-all `Permissions-Policy`, and `Cache-Control: no-store` for console pages and RPC responses.
+  * **Fetch Metadata** resource isolation (`Sec-Fetch-Site`): cross-site requests are rejected except plain top-level navigations, on top of single-use CSRF tokens, POST-only commands, Origin checks, and Host / DNS-rebinding checks.
+  * Console Basic auth: constant-time compare, credentials only from the `Authorization` header (no `user:pass@` URLs), and a per-client lockout (10 failures → 5 minutes, HTTP 429). With `auth = true` and an empty `pass`, the generated password is written to `<datadir>/webconsole.pass` (mode `0600`) instead of the log.
+  * Torrents Web UI sign-in uses an **HttpOnly, `SameSite=Strict` session cookie** (optionally kept for 30 days, `Secure` behind HTTPS proxies sending `X-Forwarded-Proto`); credentials are never stored in browser storage, and the same per-client lockout applies.
 * **Upgraded Web Console (`http://<host>:7070/`)**
   * **"All Good" Health Banner:** evaluates IPv4/IPv6 reachability, tunnel creation success rate (TCSR), NetDB/peer count, transit congestion/queues, and active client tunnels at a glance.
   * **Live Statistics & Inline SVG Sparklines:** 60-minute in-memory history for Inbound, Outbound, Transit KiB/s, and TCSR %, bandwidth/share utilization bars, process RSS memory & open FDs, and a live Torrents summary card. Polls `/?page=api_stats` smoothly via JS (with `<noscript>` fallback).
-  * **Live & Persistent Settings Panel (`/?page=commands`):** change bandwidth limit, transit share %, transit tunnel acceptance & max limit, floodfill mode, log level, theme (`system`/`dark`/`light`), language, total TCSR visibility, and auto-refresh interval right in the browser. Optional **Save across restarts** writes `<datadir>/webconsole.conf` so `/etc/i2pd/i2pd.conf` stays read-only under systemd `ProtectSystem=strict`.
+  * **Live & Persistent Settings Panel (`/?page=commands`):** change bandwidth limit (KiB/s), transit share %, transit tunnel acceptance & max limit, floodfill mode, log level, theme (`system`/`dark`/`light`), language, total TCSR visibility, and auto-refresh interval right in the browser. Optional **Save across restarts** writes `<datadir>/webconsole.conf` so `/etc/i2pd/i2pd.conf` stays read-only under systemd `ProtectSystem=strict`.
   * **Live Log Viewer (`/?page=logs`)** with severity and text filtering, **POST + single-use CSRF token** router commands (including NetDB reseed & confirmation dialogs), and reverse-proxy-safe `Connection: close` / `Content-Length` headers and Torrents Web UI links.
 * **Modern Offline Torrents Web UI & Password Utility**
-  * Zero-dependency dark/light Web UI bundled directly into `/usr/share/i2pd/torrents/web/` (overridable via `<datadir>/torrents/web`, which is ignored when it overlaps a torrents download directory), with no external CDNs or network leaks.
+  * Zero-dependency dark/light Web UI (system theme without a flash, native `<dialog>` modals, phone-friendly selection bar) bundled directly into `/usr/share/i2pd/torrents/web/` (overridable via `<datadir>/torrents/web`, which is ignored when it overlaps a torrents download directory), with no external CDNs or network leaks.
   * Drag-and-drop `.torrent` uploads, multi-line Magnet/InfoHash modal, search & status filters, bulk actions (*Start / Pause / Verify / Reannounce / Copy Magnet / Delete*), tabbed details drawer (interactive Bar/Grid piece map, Files, Peers, Trackers + Add Tracker), and real disk free-space reporting.
-  * **Password-manager & BitTorrent-client compatible auth:** standards-compliant `<form>` Sign-In modal (`autocomplete="username"` / `autocomplete="current-password"` for Bitwarden, KeePassXC, 1Password, and browser managers), constant-time HTTP Basic Auth (`CRYPTO_memcmp`), optional salted `sha256:<salt>:<hash>` passwords in `tunnels.conf`, built-in offline **RPC / Pass** generator modal, and cross-origin CSRF protection.
+  * **Password-manager & BitTorrent-client compatible auth:** standards-compliant `<form>` Sign-In modal (`autocomplete="username"` / `autocomplete="current-password"` for Bitwarden, KeePassXC, 1Password, and browser managers) that exchanges the password once for an HttpOnly session cookie, constant-time HTTP Basic Auth (`CRYPTO_memcmp`), optional salted `sha256:<salt>:<hash>` passwords in `tunnels.conf`, built-in offline **RPC / Pass** generator modal, and cross-origin CSRF protection.
 * **Torrents Memory Usage Fix**
   * Releases buffers of abandoned incomplete torrent pieces and prioritizes partially downloaded pieces to prevent unbounded memory growth.
 
@@ -119,6 +124,8 @@ rpcpass = sha256:<salt>:<64-hex-sha256>
   echo "rpcpass = sha256:${SALT}:$(printf '%s' "${SALT}${PASS}" | sha256sum | awk '{print $1}')"
   ```
 * External Transmission-compatible clients (`transmission-remote`, `transgui`, `tremc`, Sonarr/Radarr) connect to `http://127.0.0.1:9091/rpc` using standard HTTP Basic Auth with your username and plaintext password.
+* The Web UI signs in through `<rpc path>/session` and then uses an HttpOnly session cookie; sign-in sessions are kept in memory, so restarting i2pd signs browsers out.
+* A custom UI placed in `<datadir>/torrents/web` must work under the same strict CSP: no inline `<script>`, `style="..."` attributes or `on*=` handlers, and no `innerHTML` with strings.
 
 ---
 

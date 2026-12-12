@@ -24,6 +24,12 @@
 #include <utility> // for C++20 with boost < 1.81
 #include <boost/asio.hpp>
 #include <boost/algorithm/string.hpp>
+#include <openssl/crypto.h>
+#include <openssl/rand.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "Base.h"
 #include "FS.h"
@@ -68,12 +74,27 @@ namespace http {
 			externalCSS = "";
 	}
 
+	static const std::string& GetConsoleCSS ()
+	{
+		return externalCSS.empty () ? internalCSS : externalCSS;
+	}
+
+	// content hash used as cache-busting asset version
+	static std::string AssetVersion (std::string_view data)
+	{
+		uint64_t h = 1469598103934665603ULL; // FNV-1a
+		for (unsigned char c: data) { h ^= c; h *= 1099511628211ULL; }
+		char buf[17];
+		snprintf (buf, sizeof (buf), "%016llx", (unsigned long long)h);
+		return buf;
+	}
+
+	// styles and scripts are served as files (?asset=...) so the console can run under a strict CSP
 	static void GetStyles (std::stringstream& s)
 	{
-		if (externalCSS.length() != 0)
-			s << "<style>\r\n" << externalCSS << "</style>\r\n";
-		else
-			s << internalCSS;
+		std::string webroot; i2p::config::GetOption("http.webroot", webroot);
+		s << "  <link rel=\"stylesheet\" href=\"" << webroot << "?asset=console.css&amp;v=" << AssetVersion (GetConsoleCSS ()) << "\">\r\n"
+		  << "  <script src=\"" << webroot << "?asset=console.js&amp;v=" << AssetVersion (consoleJS) << "\" defer></script>\r\n";
 	}
 
 	// a page must never hang on a service that is stopped or busy: the task
@@ -399,7 +420,14 @@ namespace http {
 		if (activeErr != eRouterErrorNone)
 		{
 			bool transientBootErr = booting && (activeErr == eRouterErrorNoDescriptors || activeErr == eRouterErrorOffline);
-			h.checks.push_back ({"Network", transientBootErr ? "info" : "err", transientBootErr ? "Bootstrapping..." : errToText (activeErr)});
+			// NAT types only limit inbound reachability: the router keeps working through introducers
+			bool natLimited = (activeErr == eRouterErrorSymmetricNAT || activeErr == eRouterErrorFullConeNAT);
+			if (transientBootErr)
+				h.checks.push_back ({"Network", "info", "Bootstrapping..."});
+			else if (natLimited)
+				h.checks.push_back ({"Network", "warn", errToText (activeErr) + " - forward the router port (UDP+TCP) or enable UPnP"});
+			else
+				h.checks.push_back ({"Network", "err", errToText (activeErr)});
 		}
 		else if (anyOK)
 			h.checks.push_back ({"Network", "ok", "Reachable (OK)"});
@@ -569,10 +597,22 @@ namespace http {
 	{
 		// Works both behind HTTPS/HTTP reverse proxies (standard port -> relative path)
 		// and direct LAN access on non-standard webconsole port (switches port to rpcPort).
+		// console.js switches the link to rpcPort on direct access
 		std::string rel = webPath + "/web/";
-		std::string js = "var p=location.port;this.href=(p&&p!=='80'&&p!=='443')?(location.protocol+'//'+location.hostname+':"
-			+ std::to_string (rpcPort) + rel + "'):'" + rel + "'";
-		return "href=\"" + HtmlEscape (rel) + "\" target=\"_blank\" rel=\"noopener noreferrer\" onmouseover=\"" + js + "\" onclick=\"" + js + "\"";
+		return "href=\"" + HtmlEscape (rel) + "\" data-torrents-port=\"" + std::to_string (rpcPort)
+			+ "\" target=\"_blank\" rel=\"noopener noreferrer\"";
+	}
+
+	// progress bar as SVG geometry: no inline style attribute needed (strict CSP)
+	static std::string RenderBarSVG (const char * id, double pct, const char * level)
+	{
+		pct = std::min (100.0, std::max (0.0, pct));
+		std::ostringstream oss;
+		oss.imbue (std::locale::classic ());
+		oss << std::fixed << std::setprecision (1);
+		oss << "<svg class=\"bar-svg\" viewBox=\"0 0 100 10\" preserveAspectRatio=\"none\" aria-hidden=\"true\">"
+			<< "<rect id=\"" << id << "\" class=\"bar-fill " << level << "\" x=\"0\" y=\"0\" height=\"10\" width=\"" << pct << "\"/></svg>";
+		return oss.str ();
 	}
 
 	static std::string RenderSparklineSVG (const std::vector<double>& values, const std::string& strokeColor, double fixedMax = 0.0)
@@ -917,7 +957,8 @@ namespace http {
 		int refreshSec = g_RefreshInterval.load ();
 
 		// 1. Health Banner ("All Good")
-		s << "<section id=\"health-banner\" class=\"card health-banner health-" << health.overall << "\">\r\n"
+		s << "<section id=\"health-banner\" class=\"card health-banner health-" << health.overall << "\""
+		  << " data-api=\"" << HtmlEscape (webroot) << "?page=" << HTTP_PAGE_API_STATS << "\" data-refresh=\"" << refreshSec << "\">\r\n"
 		  << "  <div class=\"health-head\">\r\n"
 		  << "    <div class=\"health-title\"><span class=\"health-dot\"></span>"
 		  << "<span id=\"st-health-headline\">" << HtmlEscape (health.headline) << "</span></div>\r\n"
@@ -971,11 +1012,10 @@ namespace http {
 		// Bandwidth card
 		s << "  <div class=\"kpi-card\">\r\n"
 		  << "    <div class=\"kpi-label\">Bandwidth (15s avg)</div>\r\n"
-		  << "    <div class=\"kpi-value\"><span id=\"st-in\">" << inKBps << "</span> / <span id=\"st-out\">" << outKBps << "</span> <small style=\"font-size:12px;font-weight:500\">KiB/s</small></div>\r\n"
-		  << "    <div class=\"kpi-sub\">Limit: " << (bwLimit >= 1000000 ? std::string("Unlimited") : (std::to_string (bwLimit) + " KB/s"))
+		  << "    <div class=\"kpi-value\"><span id=\"st-in\">" << inKBps << "</span> / <span id=\"st-out\">" << outKBps << "</span> <small class=\"unit-sm\">KiB/s</small></div>\r\n"
+		  << "    <div class=\"kpi-sub\">Limit: " << (bwLimit >= 1000000 ? std::string("Unlimited") : (std::to_string (bwLimit) + " KiB/s"))
 		  << " &middot; Share: " << shareRatio << "% &middot; Transit: <span id=\"st-transit\">" << transitKBps << "</span> KiB/s</div>\r\n"
-		  << "    <div class=\"bar-wrap\" title=\"Bandwidth utilization\"><div id=\"bar-bw\" class=\"bar-fill "
-		  << (bwPct > 85 ? "warn" : "info") << "\" style=\"width:" << bwPct << "%\"></div></div>\r\n"
+		  << "    <div class=\"bar-wrap\" title=\"Bandwidth utilization\">" << RenderBarSVG ("bar-bw", bwPct, bwPct > 85 ? "warn" : "info") << "</div>\r\n"
 		  << "  </div>\r\n";
 
 		// TCSR card
@@ -984,20 +1024,18 @@ namespace http {
 		  << "    <div class=\"kpi-value\" id=\"st-tcsr\">" << std::setprecision (1) << preciseTcsr << "%</div>\r\n"
 		  << "    <div class=\"kpi-sub\">" << (showTotalTCSR ? ("Total since start: <strong id=\"st-tcsr-total\">" + std::to_string (totalTcsr) + "%</strong> &middot; ") : "")
 		  << "Client: <strong id=\"st-ctun\">" << clientTunnels << "</strong> &middot; Transit: <strong id=\"st-ttun\">" << transitTunnels << "</strong>/" << maxTransit << "</div>\r\n"
-		  << "    <div class=\"bar-wrap\"><div id=\"bar-tcsr\" class=\"bar-fill "
-		  << (tcsr >= 40 ? "ok" : (tcsr >= 15 ? "warn" : "err")) << "\" style=\"width:" << std::min (100, std::max (0, tcsr)) << "%\"></div></div>\r\n"
+		  << "    <div class=\"bar-wrap\">" << RenderBarSVG ("bar-tcsr", tcsr, tcsr >= 40 ? "ok" : (tcsr >= 15 ? "warn" : "err")) << "</div>\r\n"
 		  << "  </div>\r\n";
 
 		// Peers & NetDB card
 		s << std::setprecision (2);
 		s << "  <div class=\"kpi-card\">\r\n"
 		  << "    <div class=\"kpi-label\">Peers &amp; NetDB</div>\r\n"
-		  << "    <div class=\"kpi-value\"><span id=\"st-peers\">" << peers << "</span> <small style=\"font-size:12px;font-weight:500\">peers</small></div>\r\n"
+		  << "    <div class=\"kpi-value\"><span id=\"st-peers\">" << peers << "</span> <small class=\"unit-sm\">peers</small></div>\r\n"
 		  << "    <div class=\"kpi-sub\">" << tr("Routers") << ": <strong id=\"st-routers\">" << routers << "</strong> &middot; "
 		  << tr("Floodfills") << ": <strong id=\"st-ff\">" << floodfills << "</strong> &middot; "
 		  << tr("LeaseSets") << ": <strong id=\"st-ls\">" << leasesets << "</strong></div>\r\n"
-		  << "    <div class=\"bar-wrap\" title=\"Transit tunnel congestion\"><div id=\"bar-cong\" class=\"bar-fill "
-		  << (congestion > 85 ? "err" : (congestion > 60 ? "warn" : "ok")) << "\" style=\"width:" << std::min (100, std::max (0, congestion)) << "%\"></div></div>\r\n"
+		  << "    <div class=\"bar-wrap\" title=\"Transit tunnel congestion\">" << RenderBarSVG ("bar-cong", congestion, congestion > 85 ? "err" : (congestion > 60 ? "warn" : "ok")) << "</div>\r\n"
 		  << "  </div>\r\n";
 
 		s << "</div>\r\n";
@@ -1022,7 +1060,7 @@ namespace http {
 		}
 		s << "<section class=\"card\">\r\n"
 		  << "  <div class=\"card-title\"><span>Live History (up to 60 min)</span>"
-		  << "<span id=\"st-samples\" style=\"font-family:var(--mono);font-size:11px;text-transform:none\">" << history.size () << " samples</span></div>\r\n"
+		  << "<span id=\"st-samples\" class=\"mono-sm\">" << history.size () << " samples</span></div>\r\n"
 		  << "  <div class=\"chart-grid\">\r\n"
 		  << "    <div class=\"chart-box\"><div class=\"chart-head\"><strong>Inbound (KiB/s)</strong><span id=\"ch-in-val\">" << inKBps << " KiB/s</span></div>"
 		  << "<div id=\"ch-in-svg\">" << RenderSparklineSVG (histIn, "#38bdf8") << "</div></div>\r\n"
@@ -1052,7 +1090,7 @@ namespace http {
 		  << "      <tr><td>" << tr("Transit") << " (total)</td><td id=\"st-tot-tr\">";
 		ShowTraffic (s, i2p::transport::transports.GetTotalTransitTransmittedBytes ());
 		s << "</td></tr>\r\n"
-		  << "      <tr><td>Transit Bandwidth Share</td><td>" << shareRatio << "% (" << transitLimit << " KB/s &middot; " << (int)transitPct << "% used)</td></tr>\r\n"
+		  << "      <tr><td>Transit Bandwidth Share</td><td>" << shareRatio << "% (" << transitLimit << " KiB/s &middot; " << (int)transitPct << "% used)</td></tr>\r\n"
 		  << "      <tr><td>Tunnel / TBM Queues</td><td id=\"st-queues\">" << qSize << " / " << tbmQSize << " (congestion " << congestion << "%)</td></tr>\r\n";
 		if (procStats.rssKB > 0)
 		{
@@ -1089,8 +1127,8 @@ namespace http {
 
 		if (tsum.enabled)
 		{
-			s << "    <div style=\"margin-top:14px;padding-top:12px;border-top:1px solid var(--border)\">\r\n"
-			  << "      <div class=\"card-title\" style=\"margin-bottom:8px\"><span>Torrents</span>";
+			s << "    <div class=\"sub-section\">\r\n"
+			  << "      <div class=\"card-title mb-8\"><span>Torrents</span>";
 			if (tsum.webPort)
 				s << "<a class=\"btn btn-sm btn-primary\" " << BuildTorrentsWebLinkAttrs (tsum.webPort, tsum.webPath) << ">Open Web UI &#8599;</a>";
 			s << "</div>\r\n"
@@ -1125,7 +1163,7 @@ namespace http {
 			auto addresses = i2p::context.GetRouterInfo ().GetAddresses ();
 			if (addresses)
 			{
-				s << "    <div style=\"margin-top:10px\"><strong>" << tr("Our external address") << ":</strong></div>\r\n"
+				s << "    <div class=\"mt-10\"><strong>" << tr("Our external address") << ":</strong></div>\r\n"
 				  << "    <table class=\"extaddr\"><tbody>\r\n";
 				for (const auto& address : *addresses)
 				{
@@ -1159,98 +1197,7 @@ namespace http {
 		s << "  </div></div>\r\n"
 		  << "</section>\r\n";
 
-		// 6. Lightweight offline JS live poller (updates KPIs, health banner, and SVG charts without losing scroll/toggles)
-		s << "<script>\r\n"
-		  << "(function(){\r\n"
-		  << "  var intervalSec = " << refreshSec << ";\r\n"
-		  << "  var paused = (intervalSec <= 0);\r\n"
-		  << "  var timer = null;\r\n"
-		  << "  var apiUrl = '" << HtmlEscape (webroot) << "?page=" << HTTP_PAGE_API_STATS << "';\r\n"
-		  << "  function $(id){ return document.getElementById(id); }\r\n"
-		  << "  function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }\r\n"
-		  << "  function fmtBytes(b){\r\n"
-		  << "    var k = b / 1024; if (k < 1024) return k.toFixed(2) + ' KiB';\r\n"
-		  << "    if (k < 1048576) return (k/1024).toFixed(2) + ' MiB';\r\n"
-		  << "    return (k/1048576).toFixed(2) + ' GiB';\r\n"
-		  << "  }\r\n"
-		  << "  function spark(vals, color, fixedMax){\r\n"
-		  << "    var w=320,h=68,p=4; if(!vals||!vals.length) return '<svg class=\"spark-svg\" viewBox=\"0 0 320 68\"></svg>';\r\n"
-		  << "    var mx=fixedMax||0; for(var i=0;i<vals.length;i++) if(vals[i]>mx) mx=vals[i]; if(mx<=0) mx=1;\r\n"
-		  << "    var pts=[], area=['0,'+h];\r\n"
-		  << "    for(var i=0;i<vals.length;i++){\r\n"
-		  << "      var x = vals.length===1 ? w : (w*i/(vals.length-1));\r\n"
-		  << "      var y = h - p - Math.min(1,Math.max(0,vals[i]/mx))*(h-2*p);\r\n"
-		  << "      var pt = x.toFixed(1)+','+y.toFixed(1); pts.push(pt); area.push(pt);\r\n"
-		  << "    }\r\n"
-		  << "    area.push(w+','+h);\r\n"
-		  << "    return '<svg class=\"spark-svg\" viewBox=\"0 0 320 68\" preserveAspectRatio=\"none\">'"
-		  << "+'<polygon points=\"'+area.join(' ')+'\" fill=\"'+color+'\" fill-opacity=\"0.16\"/>'"
-		  << "+'<polyline points=\"'+pts.join(' ')+'\" fill=\"none\" stroke=\"'+color+'\" stroke-width=\"2\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/></svg>';\r\n"
-		  << "  }\r\n"
-		  << "  function poll(){\r\n"
-		  << "    if (paused) return;\r\n"
-		  << "    fetch(apiUrl, {credentials:'same-origin', cache:'no-store'}).then(function(r){ return r.ok ? r.json() : null; }).then(function(d){\r\n"
-		  << "      if (!d) return;\r\n"
-		  << "      var hb = $('health-banner');\r\n"
-		  << "      if (hb) hb.className = 'card health-banner health-' + d.health.overall;\r\n"
-		  << "      if ($('st-health-headline')) $('st-health-headline').textContent = d.health.headline;\r\n"
-		  << "      if ($('st-health-summary')) $('st-health-summary').textContent = d.health.summary;\r\n"
-		  << "      var tp = $('top-health-pill');\r\n"
-		  << "      if (tp){ tp.textContent = d.health.headline; tp.className = 'pill ' + (d.health.overall==='ok'?'pill-ok':d.health.overall==='starting'?'pill-info':d.health.overall==='degraded'?'pill-warn':'pill-err'); }\r\n"
-		  << "      if ($('st-health-checks')){\r\n"
-		  << "        $('st-health-checks').innerHTML = d.health.checks.map(function(c){ return '<span class=\"pill pill-'+esc(c.status)+'\"><strong>'+esc(c.label)+':</strong> '+esc(c.detail)+'</span>'; }).join('');\r\n"
-		  << "      }\r\n"
-		  << "      if ($('st-uptime')) $('st-uptime').textContent = d.uptimeStr;\r\n"
-		  << "      if ($('st-net4') && d.net4) $('st-net4').textContent = d.net4;\r\n"
-		  << "      if ($('st-net6') && d.net6) $('st-net6').textContent = d.net6;\r\n"
-		  << "      if ($('st-in')) $('st-in').textContent = d.inKBps.toFixed(2);\r\n"
-		  << "      if ($('st-out')) $('st-out').textContent = d.outKBps.toFixed(2);\r\n"
-		  << "      if ($('st-transit')) $('st-transit').textContent = d.transitKBps.toFixed(2);\r\n"
-		  << "      if ($('st-tcsr')) $('st-tcsr').textContent = d.tcsr.toFixed(1) + '%';\r\n"
-		  << "      if ($('st-tcsr-total')) $('st-tcsr-total').textContent = d.totalTcsr + '%';\r\n"
-		  << "      if ($('st-ctun')) $('st-ctun').textContent = d.clientTunnels;\r\n"
-		  << "      if ($('st-ttun')) $('st-ttun').textContent = d.transitTunnels;\r\n"
-		  << "      if ($('st-peers')) $('st-peers').textContent = d.peers;\r\n"
-		  << "      if ($('st-routers')) $('st-routers').textContent = d.routers;\r\n"
-		  << "      if ($('st-ff')) $('st-ff').textContent = d.floodfills;\r\n"
-		  << "      if ($('st-ls')) $('st-ls').textContent = d.leasesets;\r\n"
-		  << "      if ($('st-tot-in')) $('st-tot-in').textContent = fmtBytes(d.totalIn);\r\n"
-		  << "      if ($('st-tot-out')) $('st-tot-out').textContent = fmtBytes(d.totalOut);\r\n"
-		  << "      if ($('st-tot-tr')) $('st-tot-tr').textContent = fmtBytes(d.totalTransit);\r\n"
-		  << "      if ($('st-queues')) $('st-queues').textContent = d.queue + ' / ' + d.tbmQueue + ' (congestion ' + d.congestion + '%)';\r\n"
-		  << "      if ($('st-rss') && d.rssKB > 0) $('st-rss').textContent = (d.rssKB/1024).toFixed(2) + ' MiB' + (d.openFds >= 0 ? (' \u00b7 ' + d.openFds + ' FDs') : '');\r\n"
-		  << "      if ($('st-torrents') && d.torrents && d.torrents.enabled){\r\n"
-		  << "        $('st-torrents').innerHTML = 'Total: <strong>'+d.torrents.total+'</strong> &middot; Downloading: <strong>'+d.torrents.downloading+'</strong> &middot; Seeding: <strong>'+d.torrents.seeding+'</strong> &middot; Rate: <strong>'+(d.torrents.downBps/1024).toFixed(2)+'</strong> &darr; / <strong>'+(d.torrents.upBps/1024).toFixed(2)+'</strong> &uarr; KiB/s';\r\n"
-		  << "      }\r\n"
-		  << "      if ($('bar-tcsr')){ $('bar-tcsr').style.width = Math.min(100,Math.max(0,d.tcsr))+'%'; $('bar-tcsr').className='bar-fill '+(d.tcsr>=40?'ok':d.tcsr>=15?'warn':'err'); }\r\n"
-		  << "      if ($('bar-cong')){ $('bar-cong').style.width = Math.min(100,Math.max(0,d.congestion))+'%'; $('bar-cong').className='bar-fill '+(d.congestion>85?'err':d.congestion>60?'warn':'ok'); }\r\n"
-		  << "      if ($('bar-bw') && d.bwLimit > 0){ var pct=Math.min(100,(Math.max(d.inKBps,d.outKBps)/d.bwLimit)*100); $('bar-bw').style.width=pct.toFixed(1)+'%'; }\r\n"
-		  << "      if (d.history){\r\n"
-		  << "        if ($('st-samples')) $('st-samples').textContent = d.history.length + ' samples';\r\n"
-		  << "        if ($('ch-in-val')) $('ch-in-val').textContent = d.inKBps.toFixed(2) + ' KiB/s';\r\n"
-		  << "        if ($('ch-out-val')) $('ch-out-val').textContent = d.outKBps.toFixed(2) + ' KiB/s';\r\n"
-		  << "        if ($('ch-tr-val')) $('ch-tr-val').textContent = d.transitKBps.toFixed(2) + ' KiB/s';\r\n"
-		  << "        if ($('ch-tcsr-val')) $('ch-tcsr-val').textContent = d.tcsr.toFixed(1) + '%';\r\n"
-		  << "        if ($('ch-in-svg')) $('ch-in-svg').innerHTML = spark(d.history.map(function(m){return m.in;}), '#38bdf8', 0);\r\n"
-		  << "        if ($('ch-out-svg')) $('ch-out-svg').innerHTML = spark(d.history.map(function(m){return m.out;}), '#a78bfa', 0);\r\n"
-		  << "        if ($('ch-tr-svg')) $('ch-tr-svg').innerHTML = spark(d.history.map(function(m){return m.tr;}), '#22c55e', 0);\r\n"
-		  << "        if ($('ch-tcsr-svg')) $('ch-tcsr-svg').innerHTML = spark(d.history.map(function(m){return m.tcsr;}), '#f59e0b', 100);\r\n"
-		  << "      }\r\n"
-		  << "    }).catch(function(){});\r\n"
-		  << "  }\r\n"
-		  << "  function schedule(){ if(timer) clearInterval(timer); if(!paused && intervalSec > 0) timer = setInterval(poll, intervalSec * 1000); }\r\n"
-		  << "  var bp = $('btn-pause');\r\n"
-		  << "  if (bp) bp.addEventListener('click', function(){\r\n"
-		  << "    if (intervalSec <= 0) intervalSec = 10;\r\n"
-		  << "    paused = !paused;\r\n"
-		  << "    bp.textContent = paused ? 'Resume' : 'Pause';\r\n"
-		  << "    if ($('live-indicator')) $('live-indicator').textContent = paused ? 'Paused' : ('Live \u00b7 ' + intervalSec + 's');\r\n"
-		  << "    if (!paused) poll();\r\n"
-		  << "    schedule();\r\n"
-		  << "  });\r\n"
-		  << "  schedule();\r\n"
-		  << "})();\r\n"
-		  << "</script>\r\n";
+		// 6. live updates (KPIs, health banner, charts) are done by console.js using data-api/data-refresh
 	}
 
 	void ShowLocalDestinations (std::stringstream& s)
@@ -1291,7 +1238,7 @@ namespace http {
 		auto router = i2p::data::netdb.FindRouter(identHash);
 		s << i2p::data::GetIdentHashAbbreviation(identHash);
 		if (router)
-			s << "<small style=\"color:gray\"> " << router->GetBandwidthCap() << "</small>";
+			s << "<small class=\"bwcap\"> " << router->GetBandwidthCap() << "</small>";
 	}
 
 	static void ShowLeaseSetDestination (std::stringstream& s, std::shared_ptr<const i2p::client::LeaseSetDestination> dest, uint32_t token)
@@ -1319,7 +1266,7 @@ namespace http {
 			s << "<div class='slide'><label for='slide-regaddr'><b>" << tr("Address registration line") << "</b></label>\r\n"
 			     "<input type=\"checkbox\" id=\"slide-regaddr\" />\r\n"
 			     "<div class=\"slidecontent\">\r\n"
-			     "<form method=\"get\" action=\"" << webroot << "\">\r\n"
+			     "<form method=\"post\" action=\"" << webroot << "\">\r\n"
 			     "  <input type=\"hidden\" name=\"cmd\" value=\"" << HTTP_COMMAND_GET_REG_STRING << "\">\r\n"
 			     "  <input type=\"hidden\" name=\"token\" value=\"" << token << "\">\r\n"
 			     "  <input type=\"hidden\" name=\"b32\" value=\"" << dest->GetIdentHash ().ToBase32 () << "\">\r\n"
@@ -1337,7 +1284,7 @@ namespace http {
 			  << "<div class=\"slidecontent\">\r\n"
 			  << "<table>\r\n<thead><tr>"
 			  << "<th>" << tr("Address") << "</th>"
-			  << "<th style=\"width:5px;\">&nbsp;</th>" // LeaseSet expiration button column
+			  << "<th class=\"col-btn\">&nbsp;</th>" // LeaseSet expiration button column
 			  << "<th>" << tr("Type") << "</th>"
 			  << "<th>" << tr("EncType") << "</th>"
 			  << "</tr></thead>\r\n<tbody class=\"tableitem\">";
@@ -1345,8 +1292,12 @@ namespace http {
 			{
 				s << "<tr>"
 				  << "<td>" << it->GetIdentHash ().ToBase32 () << "</td>"
-				  << "<td><a class=\"button\" href=\"" << webroot << "?cmd=" << HTTP_COMMAND_EXPIRELEASE<< "&b32=" << dest->GetIdentHash ().ToBase32 ()
-				  << "&lease=" << it->GetIdentHash ().ToBase32 () << "&token=" << token << "\" title=\"" << tr("Expire LeaseSet") << "\"> &#10008; </a></td>"
+				  << "<td><form class=\"inline-form\" method=\"post\" action=\"" << webroot << "\">"
+				  << "<input type=\"hidden\" name=\"cmd\" value=\"" << HTTP_COMMAND_EXPIRELEASE << "\">"
+				  << "<input type=\"hidden\" name=\"b32\" value=\"" << dest->GetIdentHash ().ToBase32 () << "\">"
+				  << "<input type=\"hidden\" name=\"lease\" value=\"" << it->GetIdentHash ().ToBase32 () << "\">"
+				  << "<input type=\"hidden\" name=\"token\" value=\"" << token << "\">"
+				  << "<button type=\"submit\" class=\"icon-btn\" title=\"" << tr("Expire LeaseSet") << "\" aria-label=\"" << tr("Expire LeaseSet") << "\">&#10008;</button></form></td>"
 				  << "<td>" << (int)it->GetStoreType () << "</td>";
 				if (!it->IsIncompatibleCrypto ())
 					s << "<td>" << (int)it->GetEncryptionType () <<"</td>";
@@ -1471,8 +1422,8 @@ namespace http {
 			// Print table with streams information
 			s << "<table>\r\n<caption>" << tr("Streams") << "</caption>\r\n"
 			  << "<thead><tr>"
-			  << "<th style=\"width:25px;\">StreamID</th>"
-			  << "<th style=\"width:5px;\">&nbsp;</th>" // Stream closing button column
+			  << "<th class=\"col-id\">StreamID</th>"
+			  << "<th class=\"col-btn\">&nbsp;</th>" // Stream closing button column
 			  << "<th class=\"streamdest\">Destination</th>"
 			  << "<th>Sent</th>"
 			  << "<th>Received</th>"
@@ -1494,8 +1445,12 @@ namespace http {
 				s << "<tr>";
 				s << "<td>" << it->GetRecvStreamID () << "</td>";
 				if (it->GetRecvStreamID ()) {
-					s << "<td><a class=\"button\" href=\"" << webroot << "?cmd=" << HTTP_COMMAND_KILLSTREAM << "&b32=" << safeB32 << "&streamID="
-					  << it->GetRecvStreamID () << "&token=" << token << "\" title=\"" << tr("Close stream") << "\"> &#10008; </a></td>";
+					s << "<td><form class=\"inline-form\" method=\"post\" action=\"" << webroot << "\">"
+					  << "<input type=\"hidden\" name=\"cmd\" value=\"" << HTTP_COMMAND_KILLSTREAM << "\">"
+					  << "<input type=\"hidden\" name=\"b32\" value=\"" << safeB32 << "\">"
+					  << "<input type=\"hidden\" name=\"streamID\" value=\"" << it->GetRecvStreamID () << "\">"
+					  << "<input type=\"hidden\" name=\"token\" value=\"" << token << "\">"
+					  << "<button type=\"submit\" class=\"icon-btn\" title=\"" << tr("Close stream") << "\" aria-label=\"" << tr("Close stream") << "\">&#10008;</button></form></td>";
 				}
 				else {
 					s << "<td> !! FIXME !! </td>"; // TODO: FIXME: Undefined HTML code
@@ -1678,19 +1633,19 @@ namespace http {
 		  << "    <input type=\"hidden\" name=\"token\" value=\"" << token << "\">\r\n"
 		  << "    <div class=\"form-grid\">\r\n"
 		  << "      <div class=\"field\">\r\n"
-		  << "        <label for=\"set-bw\">Bandwidth limit (KB/s)</label>\r\n"
+		  << "        <label for=\"set-bw\">Bandwidth limit (KiB/s)</label>\r\n"
 		  << "        <input id=\"set-bw\" type=\"number\" name=\"bandwidth\" min=\"12\" max=\"1000000\" value=\"" << bwLimit << "\">\r\n"
-		  << "        <div class=\"actions-row\" style=\"margin-top:4px\">\r\n"
-		  << "          <button type=\"button\" class=\"btn btn-sm\" onclick=\"document.getElementById('set-bw').value=48\">L (48)</button>\r\n"
-		  << "          <button type=\"button\" class=\"btn btn-sm\" onclick=\"document.getElementById('set-bw').value=256\">O (256)</button>\r\n"
-		  << "          <button type=\"button\" class=\"btn btn-sm\" onclick=\"document.getElementById('set-bw').value=2048\">P (2048)</button>\r\n"
-		  << "          <button type=\"button\" class=\"btn btn-sm\" onclick=\"document.getElementById('set-bw').value=1000000\">X (Unlim)</button>\r\n"
+		  << "        <div class=\"actions-row mt-4\">\r\n"
+		  << "          <button type=\"button\" class=\"btn btn-sm\" data-set-target=\"set-bw\" data-set-value=\"48\">L (48)</button>\r\n"
+		  << "          <button type=\"button\" class=\"btn btn-sm\" data-set-target=\"set-bw\" data-set-value=\"256\">O (256)</button>\r\n"
+		  << "          <button type=\"button\" class=\"btn btn-sm\" data-set-target=\"set-bw\" data-set-value=\"2048\">P (2048)</button>\r\n"
+		  << "          <button type=\"button\" class=\"btn btn-sm\" data-set-target=\"set-bw\" data-set-value=\"1000000\">X (Unlim)</button>\r\n"
 		  << "        </div>\r\n"
 		  << "      </div>\r\n"
 		  << "      <div class=\"field\">\r\n"
 		  << "        <label for=\"set-share\">Transit share ratio (0&ndash;100%)</label>\r\n"
 		  << "        <input id=\"set-share\" type=\"number\" name=\"share\" min=\"0\" max=\"100\" value=\"" << shareRatio << "\">\r\n"
-		  << "        <span class=\"field-hint\">Current transit cap: " << i2p::context.GetTransitBandwidthLimit () << " KB/s</span>\r\n"
+		  << "        <span class=\"field-hint\">Current transit cap: " << i2p::context.GetTransitBandwidthLimit () << " KiB/s</span>\r\n"
 		  << "      </div>\r\n"
 		  << "      <div class=\"field\">\r\n"
 		  << "        <label for=\"set-transit\">Transit tunnels</label>\r\n"
@@ -1749,8 +1704,8 @@ namespace http {
 		  << "        </select>\r\n"
 		  << "      </div>\r\n"
 		  << "    </div>\r\n"
-		  << "    <div class=\"actions-row\" style=\"margin-top:16px;padding-top:12px;border-top:1px solid var(--border)\">\r\n"
-		  << "      <label style=\"display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer\">\r\n"
+		  << "    <div class=\"actions-row actions-sep\">\r\n"
+		  << "      <label class=\"check-label\">\r\n"
 		  << "        <input type=\"checkbox\" name=\"persist\" value=\"1\" checked> Save across restarts (<code>" << HtmlEscape (GetWebconsoleOverridesPath ().filename ().string ()) << "</code> in datadir)\r\n"
 		  << "      </label>\r\n"
 		  << "      <button type=\"submit\" class=\"btn btn-primary\">Apply Settings</button>\r\n"
@@ -1758,7 +1713,7 @@ namespace http {
 		  << "  </form>\r\n";
 		if (hasOverrides)
 		{
-			s << "  <form method=\"post\" action=\"" << webroot << "\" style=\"margin-top:10px\" onsubmit=\"return confirm('Remove saved webconsole.conf overrides? Next restart will use i2pd.conf defaults.');\">\r\n"
+			s << "  <form method=\"post\" action=\"" << webroot << "\" class=\"mt-10\" data-confirm=\"Remove saved webconsole.conf overrides? Next restart will use i2pd.conf defaults.\">\r\n"
 			  << "    <input type=\"hidden\" name=\"cmd\" value=\"" << HTTP_COMMAND_RESET_SETTINGS << "\">\r\n"
 			  << "    <input type=\"hidden\" name=\"token\" value=\"" << token << "\">\r\n"
 			  << "    <button type=\"submit\" class=\"btn btn-sm\">Reset saved overrides</button>\r\n"
@@ -1769,7 +1724,7 @@ namespace http {
 		// 2. Router Actions card (all POST + CSRF token)
 		auto postBtn = [&](const char* cmd, std::string_view label, const char* cls, const char* confirmMsg) {
 			s << "    <form class=\"inline-form\" method=\"post\" action=\"" << webroot << "\"";
-			if (confirmMsg) s << " onsubmit=\"return confirm('" << confirmMsg << "');\"";
+			if (confirmMsg) s << " data-confirm=\"" << HtmlEscape (confirmMsg) << "\"";
 			s << ">\r\n"
 			  << "      <input type=\"hidden\" name=\"cmd\" value=\"" << cmd << "\">\r\n"
 			  << "      <input type=\"hidden\" name=\"token\" value=\"" << token << "\">\r\n"
@@ -1797,7 +1752,7 @@ namespace http {
 #endif
 		postBtn (HTTP_COMMAND_SHUTDOWN_NOW, tr("Force shutdown"), "btn-danger", "Force immediate i2pd shutdown? Active connections will drop.");
 		s << "  </div>\r\n"
-		  << "  <div class=\"field-hint\" style=\"margin-top:10px\">Saved settings are written to <code>" << HtmlEscape (GetWebconsoleOverridesPath ().string ())
+		  << "  <div class=\"field-hint mt-10\">Saved settings are written to <code>" << HtmlEscape (GetWebconsoleOverridesPath ().string ())
 		  << "</code>, keeping <code>/etc/i2pd/i2pd.conf</code> read-only for systemd hardening.</div>\r\n"
 		  << "</section>\r\n";
 	}
@@ -1814,12 +1769,12 @@ namespace http {
 		s << "<section class=\"card\">\r\n"
 		  << "  <div class=\"card-title\"><span>Recent Router Logs (" << entries.size () << ")</span>"
 		  << "<span class=\"pill pill-muted\">Current level: " << LogLevelToString (i2p::log::Logger ().GetLogLevel ()) << "</span></div>\r\n"
-		  << "  <div class=\"actions-row\" style=\"margin-bottom:12px\">\r\n"
+		  << "  <div class=\"actions-row mb-12\">\r\n"
 		  << "    <a class=\"btn btn-sm" << (filterLevel.empty () || filterLevel == "all" ? " selected" : "") << "\" href=\"" << webroot << "?page=" << HTTP_PAGE_LOGS << "\">All</a>\r\n"
 		  << "    <a class=\"btn btn-sm" << (filterLevel == "error" ? " selected" : "") << "\" href=\"" << webroot << "?page=" << HTTP_PAGE_LOGS << "&level=error\">Error+</a>\r\n"
 		  << "    <a class=\"btn btn-sm" << (filterLevel == "warn" ? " selected" : "") << "\" href=\"" << webroot << "?page=" << HTTP_PAGE_LOGS << "&level=warn\">Warn+</a>\r\n"
 		  << "    <a class=\"btn btn-sm" << (filterLevel == "info" ? " selected" : "") << "\" href=\"" << webroot << "?page=" << HTTP_PAGE_LOGS << "&level=info\">Info+</a>\r\n"
-		  << "    <input id=\"log-search\" type=\"text\" placeholder=\"Filter text...\" style=\"flex:1;min-width:160px\">\r\n"
+		  << "    <input id=\"log-search\" type=\"search\" class=\"grow-input\" placeholder=\"Filter text...\" aria-label=\"Filter log lines\">\r\n"
 		  << "    <form class=\"inline-form\" method=\"post\" action=\"" << webroot << "\">\r\n"
 		  << "      <input type=\"hidden\" name=\"cmd\" value=\"" << HTTP_COMMAND_CLEAR_LOGS << "\">\r\n"
 		  << "      <input type=\"hidden\" name=\"token\" value=\"" << token << "\">\r\n"
@@ -1829,7 +1784,7 @@ namespace http {
 		  << "  <div id=\"log-box\" class=\"log-box\">\r\n";
 		if (entries.empty ())
 		{
-			s << "    <div style=\"padding:16px;color:var(--text-muted)\">No log entries captured yet for this filter.</div>\r\n";
+			s << "    <div class=\"empty-note\">No log entries captured yet for this filter.</div>\r\n";
 		}
 		else
 		{
@@ -1850,9 +1805,6 @@ namespace http {
 			}
 		}
 		s << "  </div>\r\n"
-		  << "  <script>(function(){var inp=document.getElementById('log-search'),box=document.getElementById('log-box');"
-		  << "if(!inp||!box)return;inp.addEventListener('input',function(){var q=inp.value.toLowerCase();"
-		  << "var rows=box.querySelectorAll('.log-row');for(var i=0;i<rows.length;i++){rows[i].style.display=rows[i].textContent.toLowerCase().indexOf(q)>=0?'':'none';}});})();</script>\r\n"
 		  << "</section>\r\n";
 	}
 
@@ -2308,24 +2260,104 @@ namespace http {
 		m_Socket->close ();
 	}
 
-	bool HTTPConnection::CheckAuth (const HTTPReq & req)
+	// Basic auth brute force protection, per client address (only touched from the webconsole thread)
+	struct AuthFailureEntry
 	{
-		/* method #1: http://user:pass@127.0.0.1:7070/ */
-		if (req.uri.find('@') != std::string::npos) {
-			URL url;
-			if (url.parse(req.uri) && url.user == user && url.pass == pass)
-				return true;
-		}
-		/* method #2: 'Authorization' header sent */
+		int count = 0;
+		uint64_t lastFailure = 0;
+		uint64_t lockedUntil = 0;
+	};
+	static std::unordered_map<std::string, AuthFailureEntry> g_AuthFailures;
+	constexpr int WEBCONSOLE_AUTH_MAX_FAILURES = 10;
+	constexpr uint64_t WEBCONSOLE_AUTH_FAILURE_WINDOW = 600; // seconds
+	constexpr uint64_t WEBCONSOLE_AUTH_LOCKOUT = 300; // seconds
+	constexpr size_t WEBCONSOLE_AUTH_MAX_TRACKED = 1024;
+
+	std::string HTTPConnection::GetClientAddress () const
+	{
+		boost::system::error_code ec;
+		auto ep = m_Socket->remote_endpoint (ec);
+		return ec ? std::string ("unknown") : ep.address ().to_string ();
+	}
+
+	uint64_t HTTPConnection::GetAuthLockoutRemaining (const std::string& client) const
+	{
+		auto it = g_AuthFailures.find (client);
+		if (it == g_AuthFailures.end ()) return 0;
+		auto now = i2p::util::GetSecondsSinceEpoch ();
+		return it->second.lockedUntil > now ? it->second.lockedUntil - now : 0;
+	}
+
+	bool HTTPConnection::CheckAuth (const HTTPReq & req, const std::string& client)
+	{
+		// credentials are accepted from the Authorization header only (never from the URL)
 		auto provided = req.GetHeader ("Authorization");
-		if (provided.length () > 0)
+		if (provided.empty ())
+			return false; // first browser probe, not a failed attempt
+
+		std::string expected = i2p::http::CreateBasicAuthorizationString (user, pass);
+		if (provided.size () == expected.size () &&
+			!CRYPTO_memcmp (provided.data (), expected.data (), expected.size ()))
 		{
-			std::string expected = i2p::http::CreateBasicAuthorizationString (user, pass);
-			if (expected == provided) return true;
+			g_AuthFailures.erase (client);
+			return true;
 		}
 
-		LogPrint(eLogWarning, "HTTPServer: Auth failure from ", m_Socket->remote_endpoint().address ());
+		auto now = i2p::util::GetSecondsSinceEpoch ();
+		if (g_AuthFailures.size () >= WEBCONSOLE_AUTH_MAX_TRACKED && !g_AuthFailures.count (client))
+		{
+			for (auto it = g_AuthFailures.begin (); it != g_AuthFailures.end ();)
+				if (it->second.lockedUntil <= now && now > it->second.lastFailure + WEBCONSOLE_AUTH_FAILURE_WINDOW)
+					it = g_AuthFailures.erase (it);
+				else
+					++it;
+			if (g_AuthFailures.size () >= WEBCONSOLE_AUTH_MAX_TRACKED)
+				g_AuthFailures.erase (g_AuthFailures.begin ());
+		}
+		auto& entry = g_AuthFailures[client];
+		if (now > entry.lastFailure + WEBCONSOLE_AUTH_FAILURE_WINDOW)
+			entry.count = 0;
+		entry.count++;
+		entry.lastFailure = now;
+		if (entry.count >= WEBCONSOLE_AUTH_MAX_FAILURES)
+		{
+			entry.lockedUntil = now + WEBCONSOLE_AUTH_LOCKOUT;
+			entry.count = 0;
+			LogPrint(eLogWarning, "HTTPServer: Too many auth failures from ", client, ", locked out for ", WEBCONSOLE_AUTH_LOCKOUT, " seconds");
+		}
+		else
+			LogPrint(eLogWarning, "HTTPServer: Auth failure from ", client);
 		return false;
+	}
+
+	// Fetch Metadata resource isolation: modern browsers label every request with its initiator.
+	// Cross-site requests may only be plain top-level navigations (links, bookmarks);
+	// requests without these headers (old browsers, curl, scripts) are left to the other checks.
+	static bool IsAllowedByFetchMetadata (const HTTPReq& req)
+	{
+		auto site = req.GetHeader ("Sec-Fetch-Site");
+		if (site.empty () || site == "same-origin" || site == "none")
+			return true;
+		return req.method == "GET" && req.GetHeader ("Sec-Fetch-Mode") == "navigate" &&
+			req.GetHeader ("Sec-Fetch-Dest") == "document";
+	}
+
+	void HTTPConnection::HandleAsset (const std::string& name, const std::string& version, HTTPRes& res)
+	{
+		const std::string * content = nullptr;
+		const char * type = nullptr;
+		if (name == "console.css") { content = &GetConsoleCSS (); type = "text/css; charset=utf-8"; }
+		else if (name == "console.js") { content = &consoleJS; type = "text/javascript; charset=utf-8"; }
+		if (!content)
+		{
+			res.code = 404;
+			SendReply (std::move (res), "not found", "text/plain; charset=utf-8");
+			return;
+		}
+		res.code = 200;
+		// versioned URLs change with the content, so they may be cached for good
+		res.add_header ("Cache-Control", (version == AssetVersion (*content)) ? "private, max-age=31536000, immutable" : "no-cache");
+		SendReply (std::move (res), *content, type);
 	}
 
 	void HTTPConnection::HandleRequest (const HTTPReq & req, std::string_view body)
@@ -2333,12 +2365,32 @@ namespace http {
 		HTTPRes res;
 		LogPrint(eLogDebug, "HTTPServer: Request: ", req.method, " ", req.uri);
 
-		if (needAuth && !CheckAuth(req))
+		if (!IsAllowedByFetchMetadata (req))
 		{
-			res.code = 401;
-			res.add_header("WWW-Authenticate", "Basic realm=\"WebAdmin\"");
-			SendReply(std::move (res), "");
+			LogPrint(eLogWarning, "HTTPServer: Rejected cross-site ", req.method, " request (Sec-Fetch-Site: ", req.GetHeader ("Sec-Fetch-Site"), ")");
+			res.code = 403;
+			SendReply(std::move (res), "cross-site request rejected", "text/plain; charset=utf-8");
 			return;
+		}
+
+		if (needAuth)
+		{
+			auto client = GetClientAddress ();
+			auto lockout = GetAuthLockoutRemaining (client);
+			if (lockout > 0)
+			{
+				res.code = 429;
+				res.add_header("Retry-After", std::to_string (lockout));
+				SendReply(std::move (res), "too many failed login attempts, try again later", "text/plain; charset=utf-8");
+				return;
+			}
+			if (!CheckAuth(req, client))
+			{
+				res.code = 401;
+				res.add_header("WWW-Authenticate", "Basic realm=\"WebAdmin\", charset=\"UTF-8\"");
+				SendReply(std::move (res), "");
+				return;
+			}
 		}
 
 		bool strictheaders;
@@ -2367,6 +2419,12 @@ namespace http {
 		parsedUrl.parse_query (queryParams);
 		std::string page = queryParams.count ("page") ? queryParams["page"] : "";
 
+		if (queryParams.count ("asset"))
+		{
+			HandleAsset (queryParams["asset"], queryParams.count ("v") ? queryParams["v"] : "", res);
+			return;
+		}
+
 		if (page == HTTP_PAGE_API_STATS)
 		{
 			res.code = 200;
@@ -2380,7 +2438,14 @@ namespace http {
 		res.code = 200;
 		std::stringstream s;
 		ShowPageHead (s, activePage);
-		if (isCommand)
+		if (isCommand && req.method != "POST")
+		{
+			// state-changing commands are never accepted from links or GET forms
+			res.code = 405;
+			res.add_header ("Allow", "POST");
+			ShowError (s, tr("Commands must be submitted with POST"));
+		}
+		else if (isCommand)
 			HandleCommand (req, body, res, s);
 		else if (!page.empty ())
 			HandlePage (req, res, s);
@@ -2904,9 +2969,20 @@ namespace http {
 
 	void HTTPConnection::SendReply (HTTPRes&& reply, std::string_view content, std::string_view contentType)
 	{
-		reply.add_header("X-Frame-Options", "SAMEORIGIN");
+		// strict CSP: scripts and styles only from console.js/console.css, no inline code,
+		// no HTML string sinks (Trusted Types), no framing, no foreign form targets
+		reply.add_header("Content-Security-Policy",
+			"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+			"form-action 'self'; frame-ancestors 'none'; base-uri 'none'; "
+			"require-trusted-types-for 'script'; trusted-types 'none'");
+		reply.add_header("X-Frame-Options", "DENY");
 		reply.add_header("X-Content-Type-Options", "nosniff");
-		reply.add_header("X-XSS-Protection", "1; mode=block");
+		reply.add_header("Referrer-Policy", "no-referrer");
+		reply.add_header("Cross-Origin-Opener-Policy", "same-origin");
+		reply.add_header("Cross-Origin-Resource-Policy", "same-origin");
+		reply.add_header("Permissions-Policy", "accelerometer=(), camera=(), geolocation=(), gyroscope=(), "
+			"magnetometer=(), microphone=(), payment=(), usb=(), interest-cohort=()");
+		reply.add_header("Cache-Control", "no-store");
 		reply.add_header("Connection", "close");
 		reply.add_header("Content-Type", std::string (contentType));
 		reply.add_header("Content-Length", std::to_string (content.size ()));
@@ -2949,7 +3025,25 @@ namespace http {
 				pass[i] = alnum[random[i] % (sizeof(alnum) - 1)];
 			}
 			i2p::config::SetOption("http.pass", pass);
-			LogPrint(eLogInfo, "HTTPServer: Password set to ", pass);
+			// never put the password into the log (journald, console log page): write it to a private file
+			auto passFile = i2p::fs::DataDirPath ("webconsole.pass");
+			bool written = false;
+#ifndef _WIN32
+			int fd = open (passFile.c_str (), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+			if (fd >= 0)
+			{
+				std::string line = user + ":" + pass + "\n";
+				written = fchmod (fd, 0600) == 0 && write (fd, line.data (), line.size ()) == (ssize_t)line.size ();
+				close (fd);
+			}
+#else
+			std::ofstream f (passFile, std::ios::out | std::ios::trunc);
+			if (f) { f << user << ":" << pass << "\n"; written = (bool)f; }
+#endif
+			if (written)
+				LogPrint(eLogWarning, "HTTPServer: http.pass is empty, generated web console credentials written to ", passFile.string ());
+			else
+				LogPrint(eLogError, "HTTPServer: Could not write ", passFile.string (), ", generated web console password: ", pass);
 		}
 
 		RecordMetricsSample ();

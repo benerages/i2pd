@@ -565,13 +565,16 @@ namespace http
 			case 401: ptr = "Unauthorized"; break;
 			case 403: ptr = "Forbidden"; break;
 			case 404: ptr = "Not Found"; break;
+			case 405: ptr = "Method Not Allowed"; break;
 			case 407: ptr = "Proxy Authentication Required"; break;
 			case 408: ptr = "Request Timeout"; break;
 			case 413: ptr = "Payload Too Large"; break;
+			case 429: ptr = "Too Many Requests"; break;
 			/* server error */
 			case 500: ptr = "Internal Server Error"; break;
 			case 502: ptr = "Bad Gateway"; break;
-			case 503: ptr = "Not Implemented"; break;
+			case 501: ptr = "Not Implemented"; break;
+			case 503: ptr = "Service Unavailable"; break;
 			case 504: ptr = "Gateway Timeout"; break;
 			default:  ptr = "Unknown Status"; break;
 		}

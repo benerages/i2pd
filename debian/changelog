@@ -1,3 +1,35 @@
+i2pd (3.0.0+git20261212-1+deb13u6) trixie; urgency=medium
+
+  * Synced with upstream PurpleI2P/i2pd openssl (c483ec40, 5 commits):
+    - ClientDestination: guard null streaming destination on stop
+    - Log: return dropped messages to the pool when the logger is stopped
+    - util: zero-initialize ifreq before SIOCGIFMTU ioctl
+  * Web Console hardening:
+    - strict Content-Security-Policy and Trusted Types: scripts and styles
+      moved to same-origin console.js/console.css, no inline code or handlers
+    - Fetch Metadata check rejects cross-site requests except navigations
+    - COOP/CORP, Referrer-Policy, Permissions-Policy, X-Frame-Options DENY,
+      Cache-Control no-store; dropped obsolete X-XSS-Protection
+    - router commands only via POST (lease expiry, stream close and address
+      registration links converted to forms)
+    - Basic auth: constant-time compare, no credentials in URLs, per-client
+      lockout after 10 failures (HTTP 429)
+    - generated password written to <datadir>/webconsole.pass (0600)
+      instead of the log
+    - CSRF token lifetime raised to 30 minutes
+    - Symmetric/full-cone NAT shown as a warning with a port-forward hint
+    - bandwidth units shown as KiB/s
+  * Torrents Web UI:
+    - HttpOnly SameSite=Strict session cookie sign-in; credentials are no
+      longer kept in localStorage/sessionStorage (old entries are purged)
+    - strict CSP with Trusted Types, Fetch Metadata check, security headers,
+      per-client login lockout
+    - native <dialog> modals, theme applied before first paint, phone
+      selection bar, accessible labels, reduced-motion support
+  * HTTP: status texts for 405/429, 503 now "Service Unavailable"
+
+ -- benerages <97194040+benerages@users.noreply.github.com>  Sat, 12 Dec 2026 01:51:14 +0100
+
 i2pd (3.0.0+git20261212-1+deb13u5) trixie; urgency=high
 
   * Security fixes from CodeRabbit scan review:

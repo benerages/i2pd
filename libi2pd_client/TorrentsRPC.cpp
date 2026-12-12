@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <openssl/crypto.h>
 #include <openssl/sha.h>
+#include <openssl/rand.h>
 #include "Base.h"
 #include "Log.h"
 #include "HTTP.h"
@@ -948,6 +949,102 @@ namespace torrents
 		return !ec;
 	}
 
+	static constexpr std::string_view WEB_SESSION_COOKIE = "i2pd_trpc";
+	static constexpr uint64_t WEB_SESSION_TTL = 24*3600; // browser-session cookie
+	static constexpr uint64_t WEB_SESSION_PERSISTENT_TTL = 30*24*3600; // "keep me signed in"
+	static constexpr size_t MAX_WEB_SESSIONS = 256;
+	static constexpr int AUTH_MAX_FAILURES = 10;
+	static constexpr uint64_t AUTH_FAILURE_WINDOW = 600;
+	static constexpr uint64_t AUTH_LOCKOUT = 300;
+	static constexpr size_t AUTH_MAX_TRACKED = 1024;
+
+	// strict CSP for the web UI: only same-origin script/style files, no inline code, no HTML sinks
+	static constexpr std::string_view WEB_CSP =
+		"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+		"form-action 'self'; frame-ancestors 'none'; base-uri 'none'; "
+		"require-trusted-types-for 'script'; trusted-types 'none'";
+
+	template<typename Message>
+	static void SetSecurityHeaders (Message& msg, bool isWeb)
+	{
+		msg.set ("X-Content-Type-Options", "nosniff");
+		msg.set ("Referrer-Policy", "no-referrer");
+		msg.set ("Cross-Origin-Resource-Policy", "same-origin");
+		if (isWeb)
+		{
+			msg.set ("Content-Security-Policy", WEB_CSP);
+			msg.set ("X-Frame-Options", "DENY");
+			msg.set ("Cross-Origin-Opener-Policy", "same-origin");
+			msg.set ("Permissions-Policy", "accelerometer=(), camera=(), geolocation=(), gyroscope=(), "
+				"magnetometer=(), microphone=(), payment=(), usb=(), interest-cohort=()");
+		}
+		else
+			msg.set (boost::beast::http::field::cache_control, "no-store");
+	}
+
+	static std::string_view HeaderValue (const boost::beast::http::request<boost::beast::http::string_body>& req, std::string_view name)
+	{
+		auto it = req.find (boost::beast::string_view { name.data (), name.size () });
+		if (it == req.end ()) return {};
+		return { it->value ().data (), it->value ().size () };
+	}
+
+	// Fetch Metadata resource isolation: cross-site browser requests may only be top-level navigations.
+	// Clients without these headers (Transmission tools, curl) are handled by the other checks.
+	static bool IsAllowedByFetchMetadata (const boost::beast::http::request<boost::beast::http::string_body>& req)
+	{
+		auto site = HeaderValue (req, "Sec-Fetch-Site");
+		if (site.empty () || site == "same-origin" || site == "none")
+			return true;
+		return req.method () == boost::beast::http::verb::get &&
+			HeaderValue (req, "Sec-Fetch-Mode") == "navigate" && HeaderValue (req, "Sec-Fetch-Dest") == "document";
+	}
+
+	// false if a browser Origin header names another origin than the Host it talks to
+	static bool IsSameOriginOrNoOrigin (const boost::beast::http::request<boost::beast::http::string_body>& req)
+	{
+		auto origin = HeaderValue (req, "Origin");
+		if (origin.empty ()) return true;
+		auto host = HeaderValue (req, "Host");
+		return !host.empty () &&
+			(origin == std::string ("http://") + std::string (host) ||
+			 origin == std::string ("https://") + std::string (host));
+	}
+
+	static std::string HashSessionToken (std::string_view token)
+	{
+		uint8_t digest[32];
+		SHA256 (reinterpret_cast<const uint8_t *>(token.data ()), token.size (), digest);
+		std::string hex;
+		boost::algorithm::hex_lower (digest, digest + 32, std::back_inserter (hex));
+		return hex;
+	}
+
+	template<typename F>
+	static void ForEachSessionCookie (std::string_view cookieHeader, F&& f)
+	{
+		while (!cookieHeader.empty ())
+		{
+			auto sep = cookieHeader.find (';');
+			auto item = cookieHeader.substr (0, sep);
+			while (!item.empty () && item.front () == ' ') item.remove_prefix (1);
+			if (item.size () > WEB_SESSION_COOKIE.size () && item.starts_with (WEB_SESSION_COOKIE) && item[WEB_SESSION_COOKIE.size ()] == '=')
+			{
+				auto value = item.substr (WEB_SESSION_COOKIE.size () + 1);
+				if (value.size () == 64) f (value);
+			}
+			if (sep == std::string_view::npos) break;
+			cookieHeader.remove_prefix (sep + 1);
+		}
+	}
+
+	std::string TorrentsRPCSession::GetClientAddress () const
+	{
+		boost::system::error_code ec;
+		auto ep = m_Socket.remote_endpoint (ec);
+		return ec ? std::string ("unknown") : ep.address ().to_string ();
+	}
+
 	void TorrentsRPCSession::ReceiveRequest ()
 	{
 		boost::beast::http::async_read (m_Socket, m_ReceiveBuffer, m_RequestParser,
@@ -959,6 +1056,22 @@ namespace torrents
 		if (!ecode)
 		{
 			const auto& request = m_RequestParser.get ();
+			if (!IsAllowedByFetchMetadata (request))
+			{
+				LogPrint (eLogWarning, "TorrentsRPC: Rejected cross-site request (Sec-Fetch-Site: ", HeaderValue (request, "Sec-Fetch-Site"), ")");
+				SendResponse (boost::beast::http::status::forbidden);
+				return;
+			}
+			{
+				static constexpr std::string_view sessionSuffix = "/session";
+				std::string_view target { request.target ().data (), request.target ().size () };
+				target = target.substr (0, target.find ('?'));
+				if (target.size () > sessionSuffix.size () && target.ends_with (sessionSuffix))
+				{
+					HandleWebSession (request, target.substr (0, target.size () - sessionSuffix.size ()));
+					return;
+				}
+			}
 			switch (request.method())
 			{
 				case boost::beast::http::verb::post:
@@ -968,32 +1081,39 @@ namespace torrents
 					auto tunnel = m_Server.GetTunnel ( {path.data (), path.size ()}); // boost::beast::string_view to std::string_view
 					if (tunnel)
 					{
-						auto authHeader = request[boost::beast::http::field::authorization];
-						if (!m_Server.CheckAuth ({path.data (), path.size ()}, {authHeader.data (), authHeader.size ()}))
+						std::string_view rpcPath { path.data (), path.size () };
+						bool authRequired = m_Server.IsAuthRequired (rpcPath);
+						auto client = GetClientAddress ();
+						if (authRequired && m_Server.GetAuthLockoutRemaining (client))
 						{
-							auto xrw = request["X-Requested-With"];
-							bool suppressPrompt = (xrw == "i2pd-web");
-							SendUnauthorizedResponse (suppressPrompt);
+							SendResponse (boost::beast::http::status::too_many_requests);
+							return;
+						}
+						auto authHeader = HeaderValue (request, "Authorization");
+						bool fromWebUI = (HeaderValue (request, "X-Requested-With") == "i2pd-web");
+						bool authorized = m_Server.CheckAuth (rpcPath, authHeader);
+						// the web UI authenticates with its HttpOnly session cookie; the custom header
+						// can't be sent cross-origin without a CORS preflight, which is never granted
+						if (!authorized && fromWebUI && authHeader.empty ())
+							authorized = m_Server.CheckWebSession (tunnel, HeaderValue (request, "Cookie"));
+						if (authRequired && !authHeader.empty ())
+							m_Server.RecordAuthResult (client, authorized);
+						if (!authorized)
+						{
+							SendUnauthorizedResponse (fromWebUI);
 							return;
 						}
 
 						// Reject cross-origin browser requests (CSRF protection)
-						auto originIt = request.find (boost::beast::http::field::origin);
-						if (originIt != request.end ())
+						if (!IsSameOriginOrNoOrigin (request))
 						{
-							std::string_view origin { originIt->value ().data (), originIt->value ().size () };
-							auto hostIt = request.find (boost::beast::http::field::host);
-							std::string_view host = (hostIt != request.end ()) ?
-								std::string_view { hostIt->value ().data (), hostIt->value ().size () } : std::string_view {};
-							bool sameOrigin = !host.empty () &&
-								(origin == std::string ("http://") + std::string (host) ||
-								 origin == std::string ("https://") + std::string (host));
-							if (!sameOrigin)
-							{
-								LogPrint (eLogWarning, "TorrentsRPC: Rejected cross-origin POST from ", origin);
-								SendResponse (boost::beast::http::status::forbidden);
-								return;
-							}
+							LogPrint (eLogWarning, "TorrentsRPC: Rejected cross-origin POST from ", HeaderValue (request, "Origin"));
+							SendResponse (boost::beast::http::status::forbidden);
+							return;
+						}
+						if (!HeaderValue (request, "Origin").empty ())
+						{
+							std::string_view host = HeaderValue (request, "Host");
 							// Without auth, a same-origin browser request could still come from a rebound DNS name
 							if (!m_Server.IsAuthRequired ({path.data (), path.size ()}) && !IsRebindSafeHost (host))
 							{
@@ -1043,6 +1163,7 @@ namespace torrents
 		m_Response.version (11); // HTTP/1.1
 		m_Response.result (result);
 		m_Response.set (boost::beast::http::field::server, "i2pd torrents RPC");
+		SetSecurityHeaders (m_Response, false);
 		if (!isOptions)
 			m_Response.set(boost::beast::http::field::content_type, (result == boost::beast::http::status::ok) ? "application/json; charset=UTF-8" : "text/plain");
 		m_Response.body () = data;
@@ -1061,6 +1182,7 @@ namespace torrents
 		m_Response.version (11); // HTTP/1.1
 		m_Response.result (boost::beast::http::status::unauthorized);
 		m_Response.set (boost::beast::http::field::server, "i2pd torrents RPC");
+		SetSecurityHeaders (m_Response, false);
 		m_Response.set (boost::beast::http::field::content_type, "application/json; charset=UTF-8");
 		if (!suppressWwwAuthenticate)
 			m_Response.set (boost::beast::http::field::www_authenticate, "Basic realm=\"i2pd torrents RPC\"");
@@ -1129,6 +1251,80 @@ namespace torrents
 			}
 		}
 		return true;
+	}
+
+	// <rpc path>/session: GET = status, POST = sign in (Basic credentials -> HttpOnly cookie), DELETE = sign out
+	void TorrentsRPCSession::HandleWebSession (const boost::beast::http::request<boost::beast::http::string_body>& req, std::string_view rpcPath)
+	{
+		namespace http = boost::beast::http;
+		auto tunnel = m_Server.GetTunnel (rpcPath);
+		if (!tunnel)
+		{
+			SendResponse (http::status::not_found);
+			return;
+		}
+		bool authRequired = m_Server.IsAuthRequired (rpcPath);
+		auto cookies = HeaderValue (req, "Cookie");
+		auto method = req.method ();
+		if (method == http::verb::get)
+		{
+			bool authenticated = !authRequired || m_Server.CheckWebSession (tunnel, cookies);
+			SendResponse (http::status::ok, std::string ("{\"authRequired\":") + (authRequired ? "true" : "false") +
+				",\"authenticated\":" + (authenticated ? "true" : "false") + "}");
+			return;
+		}
+		if (method != http::verb::post && method != http::verb::delete_)
+		{
+			SendResponse (http::status::method_not_allowed);
+			return;
+		}
+		// state changes only from the web UI itself (custom header forces a CORS preflight)
+		if (HeaderValue (req, "X-Requested-With") != "i2pd-web" || !IsSameOriginOrNoOrigin (req))
+		{
+			SendResponse (http::status::forbidden);
+			return;
+		}
+
+		// cookie scope covers <base>rpc and <base>web/
+		std::string base (rpcPath);
+		while (!base.empty () && base.back () == '/') base.pop_back ();
+		if (base.ends_with ("rpc")) base.resize (base.size () - 3);
+		if (base.empty () || base.front () != '/') base.insert (0, "/");
+		bool secure = boost::iequals (std::string (HeaderValue (req, "X-Forwarded-Proto")), "https");
+		std::string attrs = "; Path=" + base + "; HttpOnly; SameSite=Strict" + (secure ? "; Secure" : "");
+
+		if (method == http::verb::delete_)
+		{
+			m_Server.DeleteWebSessions (cookies);
+			m_Response.set (http::field::set_cookie, std::string (WEB_SESSION_COOKIE) + "=" + attrs + "; Max-Age=0");
+			SendResponse (http::status::ok, "{\"result\":\"success\"}");
+			return;
+		}
+
+		if (!authRequired)
+		{
+			SendResponse (http::status::ok, "{\"result\":\"success\",\"authRequired\":false}");
+			return;
+		}
+		auto client = GetClientAddress ();
+		if (m_Server.GetAuthLockoutRemaining (client))
+		{
+			SendResponse (http::status::too_many_requests);
+			return;
+		}
+		auto authHeader = HeaderValue (req, "Authorization");
+		bool ok = !authHeader.empty () && m_Server.CheckAuth (rpcPath, authHeader);
+		m_Server.RecordAuthResult (client, ok);
+		if (!ok)
+		{
+			SendUnauthorizedResponse (true);
+			return;
+		}
+		bool persistent = req.body ().find ("\"remember\":true") != std::string::npos;
+		auto token = m_Server.CreateWebSession (tunnel, persistent);
+		m_Response.set (http::field::set_cookie, std::string (WEB_SESSION_COOKIE) + "=" + token + attrs +
+			(persistent ? "; Max-Age=" + std::to_string (WEB_SESSION_PERSISTENT_TTL) : std::string ()));
+		SendResponse (http::status::ok, "{\"result\":\"success\",\"authRequired\":true}");
 	}
 
 	void TorrentsRPCSession::HandleWeb (const boost::beast::http::request<boost::beast::http::string_body>& req)
@@ -1259,8 +1455,7 @@ namespace torrents
 		m_WebResponse->result (boost::beast::http::status::ok);
 		m_WebResponse->version(11);
 		m_WebResponse->set (boost::beast::http::field::server, "i2pd torrents web");
-		m_WebResponse->set ("X-Content-Type-Options", "nosniff");
-		m_WebResponse->set ("X-Frame-Options", "SAMEORIGIN");
+		SetSecurityHeaders (*m_WebResponse, true);
 		m_WebResponse->set (boost::beast::http::field::cache_control, "no-cache");
 		if (!contentType.empty ())
 			m_WebResponse->set (boost::beast::http::field::content_type, contentType);
@@ -1423,6 +1618,98 @@ namespace torrents
 		SHA256 (reinterpret_cast<const uint8_t *>(salted.data ()), salted.size (), digest);
 		bool passMatch = (CRYPTO_memcmp (digest, entry.passHash.data (), 32) == 0);
 		return userMatch && passMatch;
+	}
+
+	std::string TorrentsRPCServer::CreateWebSession (std::shared_ptr<TorrentsTunnel> tunnel, bool persistent)
+	{
+		uint8_t rnd[32];
+		RAND_bytes (rnd, sizeof (rnd));
+		std::string token;
+		boost::algorithm::hex_lower (rnd, rnd + sizeof (rnd), std::back_inserter (token));
+		auto now = i2p::util::GetSecondsSinceEpoch ();
+		std::lock_guard<std::mutex> l(m_SessionsMutex);
+		for (auto it = m_WebSessions.begin (); it != m_WebSessions.end ();)
+			if (it->second.expires <= now || it->second.tunnel.expired ())
+				it = m_WebSessions.erase (it);
+			else
+				++it;
+		while (m_WebSessions.size () >= MAX_WEB_SESSIONS)
+		{
+			auto oldest = m_WebSessions.begin ();
+			for (auto it = m_WebSessions.begin (); it != m_WebSessions.end (); ++it)
+				if (it->second.expires < oldest->second.expires) oldest = it;
+			m_WebSessions.erase (oldest);
+		}
+		m_WebSessions[HashSessionToken (token)] = { tunnel, now + (persistent ? WEB_SESSION_PERSISTENT_TTL : WEB_SESSION_TTL) };
+		return token;
+	}
+
+	bool TorrentsRPCServer::CheckWebSession (std::shared_ptr<TorrentsTunnel> tunnel, std::string_view cookieHeader)
+	{
+		if (!tunnel || cookieHeader.empty ()) return false;
+		auto now = i2p::util::GetSecondsSinceEpoch ();
+		bool found = false;
+		std::lock_guard<std::mutex> l(m_SessionsMutex);
+		ForEachSessionCookie (cookieHeader, [&](std::string_view token)
+		{
+			if (found) return;
+			auto it = m_WebSessions.find (HashSessionToken (token)); // hashed: lookup timing reveals nothing about the token
+			if (it == m_WebSessions.end ()) return;
+			if (it->second.expires <= now) { m_WebSessions.erase (it); return; }
+			found = it->second.tunnel.lock () == tunnel;
+		});
+		return found;
+	}
+
+	void TorrentsRPCServer::DeleteWebSessions (std::string_view cookieHeader)
+	{
+		std::lock_guard<std::mutex> l(m_SessionsMutex);
+		ForEachSessionCookie (cookieHeader, [this](std::string_view token)
+		{
+			m_WebSessions.erase (HashSessionToken (token));
+		});
+	}
+
+	uint64_t TorrentsRPCServer::GetAuthLockoutRemaining (const std::string& client)
+	{
+		std::lock_guard<std::mutex> l(m_SessionsMutex);
+		auto it = m_AuthFailures.find (client);
+		if (it == m_AuthFailures.end ()) return 0;
+		auto now = i2p::util::GetSecondsSinceEpoch ();
+		return it->second.lockedUntil > now ? it->second.lockedUntil - now : 0;
+	}
+
+	void TorrentsRPCServer::RecordAuthResult (const std::string& client, bool success)
+	{
+		std::lock_guard<std::mutex> l(m_SessionsMutex);
+		if (success)
+		{
+			m_AuthFailures.erase (client);
+			return;
+		}
+		auto now = i2p::util::GetSecondsSinceEpoch ();
+		if (m_AuthFailures.size () >= AUTH_MAX_TRACKED && !m_AuthFailures.count (client))
+		{
+			for (auto it = m_AuthFailures.begin (); it != m_AuthFailures.end ();)
+				if (it->second.lockedUntil <= now && now > it->second.lastFailure + AUTH_FAILURE_WINDOW)
+					it = m_AuthFailures.erase (it);
+				else
+					++it;
+			if (m_AuthFailures.size () >= AUTH_MAX_TRACKED)
+				m_AuthFailures.erase (m_AuthFailures.begin ());
+		}
+		auto& entry = m_AuthFailures[client];
+		if (now > entry.lastFailure + AUTH_FAILURE_WINDOW) entry.count = 0;
+		entry.count++;
+		entry.lastFailure = now;
+		if (entry.count >= AUTH_MAX_FAILURES)
+		{
+			entry.lockedUntil = now + AUTH_LOCKOUT;
+			entry.count = 0;
+			LogPrint (eLogWarning, "TorrentsRPC: Too many auth failures from ", client, ", locked out for ", AUTH_LOCKOUT, " seconds");
+		}
+		else
+			LogPrint (eLogWarning, "TorrentsRPC: Auth failure from ", client);
 	}
 
 	void TorrentsRPCServer::Accept ()
