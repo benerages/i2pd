@@ -22,6 +22,11 @@ namespace crypto
 
 	void ElGamalEncryptor::Encrypt (const uint8_t * data, uint8_t * encrypted)
 	{
+		if (!data) // static key requested (Encrypt (nullptr, pub)), not an X25519 key type
+		{
+			memset (encrypted, 0, 32);
+			return;
+		}
 		ElGamalEncrypt (m_PublicKey, data, encrypted);
 	}
 
@@ -54,6 +59,11 @@ namespace crypto
 
 	void ECIESP256Encryptor::Encrypt (const uint8_t * data, uint8_t * encrypted)
 	{
+		if (!data) // static key requested (Encrypt (nullptr, pub)), not an X25519 key type
+		{
+			memset (encrypted, 0, 32);
+			return;
+		}
 		if (m_Curve && m_PublicKey)
 			ECIESEncrypt (m_Curve, m_PublicKey, data, encrypted);
 	}
@@ -114,6 +124,11 @@ namespace crypto
 
 	void ECIESGOSTR3410Encryptor::Encrypt (const uint8_t * data, uint8_t * encrypted)
 	{
+		if (!data) // static key requested (Encrypt (nullptr, pub)), not an X25519 key type
+		{
+			memset (encrypted, 0, 32);
+			return;
+		}
 		if (m_PublicKey)
 			ECIESEncrypt (GetGOSTR3410Curve (eGOSTR3410CryptoProA)->GetGroup (), m_PublicKey, data, encrypted);
 	}

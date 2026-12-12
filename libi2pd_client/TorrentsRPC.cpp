@@ -21,6 +21,8 @@
 #include <vector>
 #include <array>
 #include <numeric>
+#include <algorithm>
+#include <atomic>
 #include <functional>
 #include <filesystem>
 #include <openssl/crypto.h>
@@ -920,6 +922,32 @@ namespace torrents
 		m_RequestParser.body_limit (i2p::data::Base64EncodingBufferSize (MAX_NUM_TORRENT_PIECES*SHA_DIGEST_LENGTH));
 	}
 
+	// DNS rebinding needs a DNS name the attacker controls; IP literals and localhost cannot be rebound.
+	static bool IsRebindSafeHost (std::string_view host)
+	{
+		if (host.empty ()) return false;
+		std::string_view name = host;
+		if (name.front () == '[') // [IPv6]:port
+		{
+			auto end = name.find (']');
+			if (end == std::string_view::npos) return false;
+			name = name.substr (1, end - 1);
+		}
+		else
+		{
+			auto colon = name.rfind (':');
+			if (colon != std::string_view::npos && name.find (':') == colon) // host:port (not bare IPv6)
+				name = name.substr (0, colon);
+		}
+		if (name.empty ()) return false;
+		std::string lower (name);
+		boost::to_lower (lower);
+		if (lower == "localhost" || lower.ends_with (".localhost")) return true;
+		boost::system::error_code ec;
+		boost::asio::ip::make_address (lower, ec);
+		return !ec;
+	}
+
 	void TorrentsRPCSession::ReceiveRequest ()
 	{
 		boost::beast::http::async_read (m_Socket, m_ReceiveBuffer, m_RequestParser,
@@ -963,6 +991,14 @@ namespace torrents
 							if (!sameOrigin)
 							{
 								LogPrint (eLogWarning, "TorrentsRPC: Rejected cross-origin POST from ", origin);
+								SendResponse (boost::beast::http::status::forbidden);
+								return;
+							}
+							// Without auth, a same-origin browser request could still come from a rebound DNS name
+							if (!m_Server.IsAuthRequired ({path.data (), path.size ()}) && !IsRebindSafeHost (host))
+							{
+								LogPrint (eLogWarning, "TorrentsRPC: Rejected browser POST for host ", host,
+									" without RPC auth (possible DNS rebinding); enable rpc auth to use a hostname");
 								SendResponse (boost::beast::http::status::forbidden);
 								return;
 							}
@@ -1054,6 +1090,47 @@ namespace torrents
 			});
 	}
 
+	static std::filesystem::path NormalizeDir (const std::filesystem::path& dir)
+	{
+		std::error_code ec;
+		auto p = std::filesystem::weakly_canonical (dir, ec);
+		if (ec) return {};
+		p = p.lexically_normal ();
+		if (!p.has_filename ()) p = p.parent_path (); // strip trailing separator
+		return p;
+	}
+
+	static bool IsSameOrSubPath (const std::filesystem::path& p, const std::filesystem::path& base)
+	{
+		auto [ip, ib] = std::mismatch (p.begin (), p.end (), base.begin (), base.end ());
+		return ib == base.end ();
+	}
+
+	// The <datadir>/torrents/web override must not overlap any torrent download tree,
+	// otherwise a downloaded torrent (e.g. one named "web") could replace the management UI.
+	static bool IsWebOverrideSafe (const std::filesystem::path& webDir, const TorrentsRPCServer& server)
+	{
+		auto web = NormalizeDir (webDir);
+		if (web.empty ()) return false;
+		for (const auto& it: server.GetTunnels ())
+		{
+			auto tunnel = it.second.lock ();
+			if (!tunnel || tunnel->GetTorrentsDir ().empty ()) continue;
+			auto dl = NormalizeDir (tunnel->GetTorrentsDir ());
+			if (dl.empty () || IsSameOrSubPath (web, dl) || IsSameOrSubPath (dl, web))
+			{
+				static std::atomic<bool> warned { false };
+				if (!warned.exchange (true))
+				{
+					LogPrint (eLogWarning, "TorrentsRPC: Ignoring web UI override ", web.string (),
+						" because it overlaps torrents dir ", dl.string (), ", serving packaged UI");
+				}
+				return false;
+			}
+		}
+		return true;
+	}
+
 	void TorrentsRPCSession::HandleWeb (const boost::beast::http::request<boost::beast::http::string_body>& req)
 	{
 		static const std::map<std::string_view, std::pair<std::string_view, bool> > contentTypes =
@@ -1135,14 +1212,18 @@ namespace torrents
 
 		std::string contentType ("");
 		std::filesystem::path relFile = fileSubUrl.empty () ? std::filesystem::path ("index.html") : fileSubUrl;
-		auto filePath = i2p::fs::GetDataDir () / "torrents" / "web" / relFile;
+		auto overrideDir = i2p::fs::GetDataDir () / "torrents" / "web";
+		std::filesystem::path systemPath = std::filesystem::path ("/usr/share/i2pd/torrents/web") / relFile;
+		std::filesystem::path filePath;
 		std::error_code fsEc;
-		if (!std::filesystem::exists (filePath, fsEc))
+		if (IsWebOverrideSafe (overrideDir, m_Server))
 		{
-			std::filesystem::path systemPath = std::filesystem::path ("/usr/share/i2pd/torrents/web") / relFile;
-			if (std::filesystem::exists (systemPath, fsEc))
+			filePath = overrideDir / relFile;
+			if (!std::filesystem::exists (filePath, fsEc) && std::filesystem::exists (systemPath, fsEc))
 				filePath = std::move (systemPath);
 		}
+		else
+			filePath = std::move (systemPath);
 		if (fileSubUrl.empty ())
 			contentType = "text/html; charset=utf-8";
 		else
@@ -1316,10 +1397,16 @@ namespace torrents
 		}
 		// Decode Basic base64 token into "user:pass"
 		std::string_view b64 = authHeader.substr (basicPrefix.size ());
-		if (b64.empty () || b64.size () > 4096)
+		// Basic credentials are padded base64: a length that is not a multiple of 4 would make
+		// beast's decoder write past decoded_size () (it sizes for full 4-char groups only)
+		if (b64.empty () || b64.size () > 4096 || (b64.size () % 4) != 0)
 			return false;
-		std::string decoded (boost::beast::detail::base64::decoded_size (b64.size ()), '\0');
+		std::string decoded (boost::beast::detail::base64::decoded_size (b64.size ()) + 3, '\0');
 		auto res = boost::beast::detail::base64::decode (decoded.data (), b64.data (), b64.size ());
+		// beast stops reading at the first '=' or invalid character: only up to two '=' may follow
+		std::string_view rest = b64.substr (res.second);
+		if (res.first > decoded.size () || rest.size () > 2 || rest.find_first_not_of ('=') != std::string_view::npos)
+			return false; // invalid characters or trailing garbage
 		decoded.resize (res.first);
 		auto colon = decoded.find (':');
 		if (colon == std::string::npos)

@@ -13,7 +13,9 @@
 #endif
 #include <charconv>
 #include <vector>
+#include <openssl/crypto.h>
 #include "Base.h"
+#include "CryptoKey.h"
 #include "Identity.h"
 #include "Log.h"
 #include "Destination.h"
@@ -1706,6 +1708,25 @@ namespace client
 			Accept ();
 	}
 
+	// A SAM client may only reuse an existing local destination if it proves possession of
+	// the same private keys; a matching public identity alone must not unlock stored keys.
+	static bool IsSamePrivateKeys (const i2p::data::PrivateKeys& a, const i2p::data::PrivateKeys& b)
+	{
+		auto cryptoType = a.GetPublic ()->GetCryptoKeyType ();
+		if (cryptoType != b.GetPublic ()->GetCryptoKeyType ()) return false;
+		size_t privLen = i2p::crypto::GetCryptoPrivateKeyLen (cryptoType);
+		if (!privLen || privLen > 256) return false;
+		if (CRYPTO_memcmp (a.GetPrivateKey (), b.GetPrivateKey (), privLen)) return false;
+		if (a.IsOfflineSignature () || b.IsOfflineSignature ())
+			// transient signing keys legitimately rotate, identity hash already matches
+			return a.IsOfflineSignature () && b.IsOfflineSignature ();
+		size_t len = a.GetFullLen ();
+		if (!len || len != b.GetFullLen ()) return false;
+		std::vector<uint8_t> bufA (len), bufB (len);
+		if (a.ToBuffer (bufA.data (), len) != len || b.ToBuffer (bufB.data (), len) != len) return false;
+		return !CRYPTO_memcmp (bufA.data (), bufB.data (), len);
+	}
+
 	std::shared_ptr<SAMSession> SAMBridge::CreateSession (std::string_view id, SAMSessionType type,
 		std::string_view destination, const i2p::util::Mapping& params)
 	{
@@ -1718,6 +1739,11 @@ namespace client
 			if (localDestination && localDestination->GetRefCounter () <= 0)
 			{
 				LogPrint (eLogError, "SAM: Orphaned destination ", keys.GetPublic ()->GetIdentHash ().ToBase32 (), ".  Try later");
+				return nullptr;
+			}
+			if (localDestination && !IsSamePrivateKeys (localDestination->GetPrivateKeys (), keys))
+			{
+				LogPrint (eLogError, "SAM: Private keys mismatch for existing destination ", keys.GetPublic ()->GetIdentHash ().ToBase32 ());
 				return nullptr;
 			}
 			if (!localDestination)
