@@ -1,9 +1,9 @@
 {
-  "updated": "2026-12-21T22:23:46Z",
-  "docker_pulls": 112,
+  "updated": "2026-12-21T22:30:35Z",
+  "docker_pulls": 117,
   "deb": {
-    "total": 45,
-    "amd64": 29,
-    "arm64": 16
+    "total": 47,
+    "amd64": 30,
+    "arm64": 17
   }
 }
