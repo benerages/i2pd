@@ -131,6 +131,7 @@ namespace tunnel
 	{
 		if( inHops >= 0 && outHops >= 0 && inQuant > 0 && outQuant > 0)
 		{
+			std::lock_guard<std::mutex> l(m_LengthMutex);
 			m_NumInboundHops = inHops > MAX_NUM_RECORDS ? MAX_NUM_RECORDS : inHops;
 			m_NumOutboundHops = outHops > MAX_NUM_RECORDS ? MAX_NUM_RECORDS : outHops;
 			m_NumInboundTunnels = inQuant;
@@ -654,26 +655,17 @@ namespace tunnel
 		// explicit peers in use
 		if (!m_ExplicitPeers.empty ()) return SelectExplicitPeers (path, isInbound);
 		// calculate num hops
-		int numHops;
-		if (isInbound)
+		int numHops, variance;
 		{
-			numHops = m_NumInboundHops;
-			if (m_InboundVariance)
-			{
-				int offset = tunnels.GetRng ()() % (std::abs (m_InboundVariance) + 1);
-				if (m_InboundVariance < 0) offset = -offset;
-				numHops += offset;
-			}
+			std::lock_guard<std::mutex> l(m_LengthMutex);
+			numHops = isInbound ? m_NumInboundHops : m_NumOutboundHops;
+			variance = isInbound ? m_InboundVariance : m_OutboundVariance;
 		}
-		else
+		if (variance)
 		{
-			numHops = m_NumOutboundHops;
-			if (m_OutboundVariance)
-			{
-				int offset = tunnels.GetRng ()() % (std::abs (m_OutboundVariance) + 1);
-				if (m_OutboundVariance < 0) offset = -offset;
-				numHops += offset;
-			}
+			int offset = tunnels.GetRng ()() % (std::abs (variance) + 1);
+			if (variance < 0) offset = -offset;
+			numHops += offset;
 		}
 		// peers is empty
 		if (numHops <= 0) return true;

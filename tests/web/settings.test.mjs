@@ -261,6 +261,35 @@ test("refresh never and page size act at once", async () => {
         const before = server.sent("torrent-get").length;
         await page.waitForTimeout(2500);
         assert.ok(server.sent("torrent-get").length > before);
+
+        await page.click("#btn-settings");
+        await goto(page, "display");
+        await page.selectOption(field("refresh-seconds"), "0");
+        await save(page);
+        await page.click("#settings-close");
+        await page.waitForSelector(".torrent-row");
+        await page.waitForTimeout(300);
+        const last = server.sent("torrent-get").length;
+        await page.waitForTimeout(2500);
+        assert.equal(server.sent("torrent-get").length, last);
+    });
+});
+
+test("what is typed while saving stays", async () => {
+    await area("tunnels", {}, async (page, server) => {
+        await page.fill(field("inbound-quantity"), "3");
+        const saving = server.holdNext("i2pd-settings-set");
+        await page.click("#settings-save");
+        await saving.arrived;
+        await page.fill(field("inbound-quantity"), "4");
+        await page.fill(field("outbound-quantity"), "6");
+        saving.release();
+        await page.waitForSelector(".toast.success");
+        assert.equal(await page.inputValue(field("inbound-quantity")), "4");
+        assert.equal(await page.inputValue(field("outbound-quantity")), "6");
+        await page.click("#settings-save");
+        await page.waitForFunction(() => document.querySelector("#settings-save").disabled);
+        assert.deepEqual(server.sent("i2pd-settings-set"), [{ "inbound-quantity": 3 }, { "inbound-quantity": 4, "outbound-quantity": 6 }]);
     });
 });
 

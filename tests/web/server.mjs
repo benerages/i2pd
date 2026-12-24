@@ -88,7 +88,7 @@ export async function startServer(options = {}) {
         }
         let body = "";
         req.on("data", d => body += d);
-        req.on("end", () => {
+        req.on("end", async () => {
             const authenticated = !o.auth || state.sessions.has(sid(req));
             if (url.pathname === "/rpc/session") {
                 if (req.method === "GET") return json(200, { authRequired: o.auth, authenticated });
@@ -105,11 +105,26 @@ export async function startServer(options = {}) {
             if (state.failing) return send(500, "broken");
             const request = JSON.parse(body);
             state.calls.push(request);
-            json(200, rpc(request));
+            const response = rpc(request); // what is true now, even if it arrives later
+            if (await state.hold?.(request.method) === "fail") return send(500, "broken");
+            json(200, response);
         });
     });
     await new Promise(r => server.listen(Number(options.port) || 0, "127.0.0.1", r));
     state.url = `http://127.0.0.1:${server.address().port}/web/`;
+    // the next answer to this method waits until release() is called
+    state.holdNext = method => {
+        const held = {};
+        held.arrived = new Promise(arrived => {
+            state.hold = m => {
+                if (m !== method) return undefined;
+                state.hold = null;
+                arrived();
+                return new Promise(r => { held.release = r; });
+            };
+        });
+        return held;
+    };
     state.sent = method => state.calls.filter(c => c.method === method).map(c => c.arguments);
     state.close = () => { server.closeAllConnections(); return new Promise(r => server.close(r)); };
     return state;

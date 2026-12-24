@@ -240,7 +240,7 @@
     }
 
     async function save() {
-        const values = {};
+        const values = {}, typed = clone(draft);
         let failed = false;
         for (const [key, raw] of Object.entries(draft)) {
             try {
@@ -250,16 +250,11 @@
                 showError(key, err.message);
             }
         }
-        if (!failed && Object.keys(values).length && await apply(values)) draftDone();
-        $("settings").querySelector("[aria-invalid]")?.focus();
+        if (!failed && Object.keys(values).length && !await apply(values, typed)) failed = true;
+        if (failed) $("settings").querySelector("[aria-invalid]")?.focus();
     }
 
-    function draftDone() {
-        draft = {};
-        render();
-    }
-
-    async function apply(values) { // true if saved
+    async function apply(values, typed = {}) { // true if saved
         $("settings").querySelectorAll("[data-error]").forEach(e => { if (e.dataset.error) showError(e.dataset.error, ""); });
         showError("", "");
         const button = $("settings-save");
@@ -267,10 +262,12 @@
         try {
             const errors = await util.settings.set(values);
             if (!errors) {
-                for (const key of Object.keys(values)) delete draft[key];
+                // it was possible to go on typing meanwhile
+                for (const key of Object.keys(draft))
+                    if ((key in values && (!(key in typed) || same(draft[key], typed[key]))) || same(draft[key], stored(key))) delete draft[key];
                 if (values.theme === null) theme.apply("system");
                 app.toast("Settings saved", "success");
-                render();
+                if (area) render();
                 return true;
             }
             const byField = {};

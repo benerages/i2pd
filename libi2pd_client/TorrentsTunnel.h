@@ -123,6 +123,7 @@ namespace torrents
 			bool AreKeysShared () const; // with another tunnel
 			std::string GetTrackerAnnounce (size_t id) const;
 			size_t GetNumTrackers () const;
+			bool IsTrackerUsed (size_t id, const Torrent& torrent) const; // common or torrent's own
 			int AddTracker (std::string_view announce, bool isCommon); // tarckerID or -1 if not inserted
 			std::shared_ptr<Torrent> FindTorrent (const Torrent::InfoHash& infoHash) const;
 			std::shared_ptr<Torrent> FindTorrentByID (int id) const;
@@ -171,6 +172,7 @@ namespace torrents
 			void StartTorrent (std::shared_ptr<Torrent> torrent);
 			int FindTracker (const i2p::http::URL& url) const; // -1 if not found, m_TrackersMutex must be locked
 			void ApplyTrackers ();
+			std::array<int, 4> GetTunnelNumbers () const; // inbound and outbound length, inbound and outbound quantity
 			bool RequestTracker (size_t trackerID, std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event);
 			void RequestTorrentTrackers (std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event);
 			void TrackerRequestSent (const boost::beast::error_code& ecode, size_t bytes_transferred,
@@ -223,6 +225,7 @@ namespace torrents
 			std::vector<TrackerInfo> m_Trackers; // index is tracker ID, never remove
 			mutable std::mutex m_TrackersMutex;
 			bool m_AreTrackersFromSettings = false;
+			std::array<int, 4> m_TunnelNumbers {}; // of settings, used by the tunnel pool
 			std::map<Torrent::InfoHash, std::shared_ptr<Torrent> > m_Torrents;
 			std::map<int, std::weak_ptr<Torrent> > m_TorrentsByID;
 			mutable std::mutex m_TorrentsMutex;

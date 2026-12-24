@@ -149,7 +149,7 @@ rpcpass = sha256:<salt>:<64-hex-sha256>
 * Values changed under **Settings** go before those in `tunnels.conf`. They are stored in `<datadir>/torrents-settings/<section>.json`; `tunnels.conf` itself is never changed. *Reset* next to a value goes back to `tunnels.conf` or the default, deleting the file resets everything.
 * A new data directory and I2CP options are used after a restart of i2pd. Existing files are not moved. The data directory can only be changed with `rpcauth = true`, and the user `i2pd` must be able to write there. With Docker the folder must also be mounted into the container.
 * Number and length of tunnels and I2CP options are read-only if another tunnel uses the same `keys`.
-* A custom UI placed in `<datadir>/torrents/web` replaces the bundled one completely, so copy all files, including `login.html`. It must work under the same strict CSP: no inline `<script>`, `style="..."` attributes or `on*=` handlers, and no `innerHTML` with strings.
+* A custom UI placed in `<datadir>/torrents/web` goes before the bundled one file by file. Copy all files, including `login.html`, `login.js` and `settings.js`, otherwise files of different versions are mixed after an update. It must work under the same strict CSP: no inline `<script>`, `style="..."` attributes or `on*=` handlers, and no `innerHTML` with strings.
 
 ---
 

@@ -94,6 +94,8 @@
         ["peers", "Peers", t => (t.peers || []).length]
     ];
 
+    const BIGGEST_FIRST = ["percentDone", "size", "rateDownload", "rateUpload", "ratio", "peers"]; // on phones, where nothing turns it around
+
     function found() {
         const q = state.search.trim().toLowerCase();
         const value = COLUMNS.find(c => c[0] === state.sort.col)[2];
@@ -306,7 +308,7 @@
             if (!url || !await attempt(() => util.rpc.torrent.addTracker([t.id], url), "Tracker added for all torrents")) return;
             state.trackerInput = "";
             util.settings.load().catch(() => {});
-            await refresh();
+            await attempt(refresh);
         } },
         h("input", { id: "tracker-input", type: "text", "data-key": "tracker-input", "data-bwignore": true, autocomplete: "off", spellcheck: false,
             "aria-label": "Announce address", placeholder: "http://tracker2.postman.i2p/announce.php", value: state.trackerInput,
@@ -338,7 +340,7 @@
             openDelete(ids, type === "delete_files");
         } else {
             const [call, done] = ACTIONS[type];
-            if (await attempt(() => call(ids), `${done} ${count(ids)}`)) await refresh();
+            if (await attempt(() => call(ids), `${done} ${count(ids)}`)) await attempt(refresh);
         }
     }
 
@@ -353,7 +355,7 @@
     $("delete-confirm").addEventListener("click", async () => {
         const ids = state.deleteIds, withFiles = $("delete-with-files").checked;
         util.panel.close();
-        if (await attempt(() => util.rpc.torrent.remove(ids, withFiles), `Removed ${count(ids)}${withFiles ? " and files" : ""}`)) await refresh();
+        if (await attempt(() => util.rpc.torrent.remove(ids, withFiles), `Removed ${count(ids)}${withFiles ? " and files" : ""}`)) await attempt(refresh);
     });
 
     function openAdd() {
@@ -376,7 +378,7 @@
         const added = items.length - failed.length;
         if (added) {
             toast(added === 1 ? "Torrent added" : `${added} torrents added`, "success");
-            await refresh();
+            await attempt(refresh);
         }
         return failed;
     }
@@ -445,7 +447,7 @@
         renderList();
     });
     $("sort-select").append(...COLUMNS.map(([key, label]) => h("option", { value: key }, `Sort by ${label.toLowerCase()}`)));
-    $("sort-select").addEventListener("change", ev => sortBy(ev.target.value, true));
+    $("sort-select").addEventListener("change", ev => sortBy(ev.target.value, !BIGGEST_FIRST.includes(ev.target.value)));
 
     $("btn-dht").addEventListener("click", () => attempt(async () => {
         const hashes = (await util.rpc.dhtHashes()).torrentHashes || [];
@@ -560,11 +562,16 @@
     });
 
     // --- Refreshing ---
+    let refreshes = 0;
     async function refresh() {
-        state.torrents = (await util.rpc.torrent.get()).torrents || [];
+        const number = ++refreshes;
+        const { torrents } = await util.rpc.torrent.get();
+        if (number !== refreshes) return; // asked again meanwhile, this answer is older
+        state.torrents = torrents || [];
         const ids = new Set(state.torrents.map(t => t.id));
         state.selected.forEach(id => { if (!ids.has(id)) state.selected.delete(id); });
         if (!ids.has(state.activeId)) state.activeId = null;
+        if (state.view !== "") return;
         renderList();
         renderDetails();
     }
@@ -598,7 +605,7 @@
             if (state.disconnected) showError();
             state.disconnected = false;
         } catch (err) {
-            if (err.status !== 401) {
+            if (err.status !== 401 && state.view === "") {
                 state.disconnected = true;
                 showError("Can't get data from i2pd. Trying again.", `${err.message}${err.details ? `\n${err.details}` : ""}`);
             }
@@ -661,6 +668,8 @@
         $("settings").hidden = view === "";
         document.body.classList.remove("has-selection");
         if (view) {
+            if (state.disconnected) showError(); // nobody tries again here
+            state.disconnected = false;
             $("btn-settings").setAttribute("aria-current", "page");
             settingsView.open(view);
         } else {

@@ -9,6 +9,7 @@
 #ifndef DESTINATION_H__
 #define DESTINATION_H__
 
+#include <atomic>
 #include <string.h>
 #include <thread>
 #include <mutex>
@@ -354,7 +355,7 @@ namespace client
 			std::map<uint16_t, std::shared_ptr<i2p::stream::StreamingDestination> > m_StreamingDestinationsByPorts;
 			std::shared_ptr<i2p::stream::StreamingDestination> m_LastStreamingDestination; uint16_t m_LastPort; // for server tunnels
 			std::shared_ptr<i2p::datagram::DatagramDestination> m_DatagramDestination;
-			int m_RefCounter; // how many clients(tunnels) use this destination
+			std::atomic<int> m_RefCounter; // how many clients(tunnels) use this destination
 			uint64_t m_LastPublishedTimestamp;
 
 			boost::asio::steady_timer m_ReadyChecker;

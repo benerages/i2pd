@@ -318,10 +318,12 @@ namespace torrents
 		auto normalized = NormalizeDir (path);
 		if (normalized.empty ()) return fail ("The folder can't be accessed.");
 		if (normalized == NormalizeDir (m_Config.dataDir)) return nullptr;
-		// a downloaded torrent must not replace web UI, settings or keys
-		auto web = NormalizeDir (m_I2PDDir / "torrents" / "web");
-		if (IsSameOrSubPath (normalized, web) || IsSameOrSubPath (web, normalized) ||
-			IsSameOrSubPath (normalized, NormalizeDir (m_I2PDDir / SETTINGS_DIR)))
+		// a downloaded torrent must not replace web UI, settings or keys. Some of them might be symlinks to somewhere else
+		auto i2pdDir = NormalizeDir (m_I2PDDir);
+		auto web = NormalizeDir (m_I2PDDir / "torrents" / "web"), settings = NormalizeDir (m_I2PDDir / SETTINGS_DIR);
+		if (IsSameOrSubPath (i2pdDir, normalized) || IsSameOrSubPath (i2pdDir / "torrents" / "web", normalized) ||
+			IsSameOrSubPath (normalized, web) || IsSameOrSubPath (web, normalized) ||
+			IsSameOrSubPath (normalized, settings) || IsSameOrSubPath (settings, normalized))
 			return fail ("This folder contains files of i2pd. Choose another one.");
 		if (isLoading) return value; // might be not mounted yet
 		std::error_code ec;

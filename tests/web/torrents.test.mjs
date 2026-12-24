@@ -20,6 +20,46 @@ test("header and list show what is going on", async () => {
     });
 });
 
+test("a late answer doesn't undo what was done meanwhile", async () => {
+    await ui({ torrents: [torrent(1, "goes"), torrent(2, "stays")], settings: { "refresh-seconds": 2 } }, async (page, server) => {
+        await page.waitForSelector(row(1));
+        const poll = server.holdNext("torrent-get");
+        await poll.arrived;
+        await page.click(`${row(1)} .cell-check input`);
+        await page.click("#btn-delete");
+        await page.click("#delete-confirm");
+        await page.waitForSelector(row(1), { state: "detached" });
+        poll.release();
+        await page.waitForTimeout(200);
+        assert.deepEqual(await names(page), ["stays"]);
+    });
+});
+
+test("a late answer doesn't touch the settings page", async () => {
+    for (const result of ["ok", "fail"])
+        await ui({ torrents: [torrent(1, "a")], settings: { "refresh-seconds": 2 } }, async (page, server) => {
+            await page.click(`${row(1)} .cell-check input`);
+            const poll = server.holdNext("torrent-get");
+            await poll.arrived;
+            await page.click("#btn-settings");
+            await page.waitForSelector("#settings:not([hidden])");
+            poll.release(result);
+            await page.waitForTimeout(200);
+            assert.equal(await page.$eval("body", b => b.classList.contains("has-selection")), false);
+            assert.doesNotMatch(await page.innerText("body"), /Can't get data/);
+        });
+});
+
+test("sorting on phones starts with the biggest number", async () => {
+    await ui({ width: 360, torrents: [torrent(1, "b", { up: 10 }), torrent(2, "c", { up: 30 }), torrent(3, "a", { up: 20 })] }, async page => {
+        await page.waitForSelector(row(1));
+        await page.selectOption("#sort-select", "rateUpload");
+        assert.deepEqual(await names(page), ["c", "a", "b"]);
+        await page.selectOption("#sort-select", "name");
+        assert.deepEqual(await names(page), ["a", "b", "c"]);
+    });
+});
+
 test("time left appears only while something is loaded", async () => {
     await ui({ width: 360, torrents: [torrent(1, "loads", { done: 0.5, down: 1e6 }), torrent(2, "waits", { done: 0.5 }), torrent(3, "done")] }, async page => {
         const eta = id => page.locator(`.torrent-row[data-id="${id}"] .cell-eta`);

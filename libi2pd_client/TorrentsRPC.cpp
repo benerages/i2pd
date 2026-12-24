@@ -697,7 +697,7 @@ namespace torrents
 		boost::json::array trackers;
 		for (size_t i = 0; i < m_Tunnel->GetNumTrackers (); i++)
 		{
-			if (torrent->GetNextTrackerRequestTime (i))
+			if (torrent->GetNextTrackerRequestTime (i) && m_Tunnel->IsTrackerUsed (i, *torrent))
 			{
 				boost::json::object tracker;
 				tracker["id"] = i;
@@ -716,7 +716,7 @@ namespace torrents
 		auto tsSinceEpoch = i2p::util::GetMillisecondsSinceEpoch ();
 		for (size_t i = 0; i < m_Tunnel->GetNumTrackers (); i++)
 		{
-			if (torrent->GetNextTrackerRequestTime (i))
+			if (torrent->GetNextTrackerRequestTime (i) && m_Tunnel->IsTrackerUsed (i, *torrent))
 			{
 				boost::json::object tracker;
 				tracker["id"] = i;
@@ -909,41 +909,42 @@ namespace torrents
 	std::string JSONRPCHandler::HandleDHTStats (boost::json::object&& jsonRequest)
 	{
 		boost::json::object response;
-		bool isDHTSupported = m_Tunnel->SupportsDHT ();
+		bool isDHTSupported = false, torrentHashesRequested = false;
+		if (jsonRequest.contains ("arguments"))
+		{
+			auto arguments = jsonRequest.at ("arguments").as_object ();
+			if (arguments.contains ("fields"))
+			{
+				auto fields = arguments.at ("fields").as_array ();
+				torrentHashesRequested = std::find (fields.begin(), fields.end(), "torrentHashes") != fields.end ();
+			}
+		}
+		size_t numNodes = 0, numBuckets = 0, numTorrents = 0, numHeardFrom = 0, numFailedPeers = 0;
+		std::list<Torrent::InfoHash> infoHashes;
+		// DHT might be switched on or off, so it's used in the tunnel's thread only
+		boost::asio::post (m_Tunnel->GetService (),
+			boost::asio::use_future ([this, &isDHTSupported, &numNodes, &numBuckets, &numTorrents,
+				&numHeardFrom, &numFailedPeers, &infoHashes, torrentHashesRequested ]()
+			{
+				const auto& dht = m_Tunnel->GetDHT ();
+				if (dht)
+				{
+					isDHTSupported = true;
+					numNodes = dht->GetNumNodes ();
+					numBuckets = dht->GetNumBuckets ();
+					numTorrents = dht->GetNumTorrents ();
+					numHeardFrom = dht->GetNumHeardFrom ();
+					numFailedPeers = dht->GetNumFailedPeers ();
+					if (torrentHashesRequested && numTorrents)
+					{
+						for (const auto& [infoHash, torrent]: dht->GetTorrents ())
+							infoHashes.push_back (infoHash);
+					}
+				}
+			})).wait ();
 		response["supported"] = isDHTSupported;
 		if (isDHTSupported)
 		{
-			bool torrentHashesRequested = false;
-			if (jsonRequest.contains ("arguments"))
-			{
-				auto arguments = jsonRequest.at ("arguments").as_object ();
-				if (arguments.contains ("fields"))
-				{
-					auto fields = arguments.at ("fields").as_array ();
-					torrentHashesRequested = std::find (fields.begin(), fields.end(), "torrentHashes") != fields.end ();
-				}
-			}
-			size_t numNodes = 0, numBuckets = 0, numTorrents = 0, numHeardFrom = 0, numFailedPeers = 0;
-			std::list<Torrent::InfoHash> infoHashes;
-			boost::asio::post (m_Tunnel->GetService (),
-				boost::asio::use_future ([this, &numNodes, &numBuckets, &numTorrents,
-					&numHeardFrom, &numFailedPeers, &infoHashes, torrentHashesRequested ]()
-				{
-					const auto& dht = m_Tunnel->GetDHT ();
-					if (dht)
-					{
-						numNodes = dht->GetNumNodes ();
-						numBuckets = dht->GetNumBuckets ();
-						numTorrents = dht->GetNumTorrents ();
-						numHeardFrom = dht->GetNumHeardFrom ();
-						numFailedPeers = dht->GetNumFailedPeers ();
-						if (torrentHashesRequested && numTorrents)
-						{
-							for (const auto& [infoHash, torrent]: dht->GetTorrents ())
-								infoHashes.push_back (infoHash);
-						}
-					}
-				})).wait ();
 			response["numNodes"] = numNodes;
 			response["numBuckets"] = numBuckets;
 			response["numTorrents"] = numTorrents;
