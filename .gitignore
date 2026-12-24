@@ -282,3 +282,6 @@ android/libs/
 
 qt/build-*.sh*
 
+
+# web tests
+node_modules/

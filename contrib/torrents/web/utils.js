@@ -75,33 +75,125 @@
             body: body !== null ? JSON.stringify(body) : undefined
         });
         if (!res.ok) {
-            const err = new Error(res.status === 429
-                ? "Too many failed sign-in attempts, try again in a few minutes."
-                : `HTTP ${res.status} ${res.statusText}`);
+            const err = new Error(`HTTP ${res.status} ${res.statusText}`);
             err.status = res.status;
             throw err;
         }
         return res.json();
     }
 
+    // where to go after sign-in: own views only
+    const VIEW = /^#\/(settings\/[a-z]+)?$/;
+    const RETURN_KEY = "i2pd_torrents_return", REASON_KEY = "i2pd_torrents_reason";
+
+    function take(key) {
+        try {
+            const value = sessionStorage.getItem(key);
+            sessionStorage.removeItem(key);
+            return value;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function put(key, value) {
+        try { sessionStorage.setItem(key, value); } catch (_) { /* storage disabled */ }
+    }
+
     window.util = {
+        store: { take, put },
+
+        // creates an element. Text always stays text
+        h(tag, props = {}, ...children) {
+            const e = document.createElement(tag);
+            for (const [key, value] of Object.entries(props)) {
+                if (value === undefined || value === null || value === false) continue;
+                if (key === "class") e.className = value;
+                else if (key === "data") for (const [k, v] of Object.entries(value)) e.dataset[k] = v;
+                else if (key.startsWith("on")) e.addEventListener(key.slice(2), value);
+                else if (key in e && key !== "list") e[key] = value;
+                else e.setAttribute(key, value === true ? "" : value);
+            }
+            e.append(...children.flat().filter(c => c !== null && c !== undefined && c !== false));
+            return e;
+        },
+
+        // replaces the content, but the focused control and its text selection stay (found by data-key)
+        replace(container, ...children) {
+            const active = container.contains(document.activeElement) ? document.activeElement : null;
+            const key = active?.dataset.key;
+            const range = key && active.matches("input[type=text], textarea") ? [active.selectionStart, active.selectionEnd] : null;
+            container.replaceChildren(...children.filter(Boolean));
+            if (!key) return;
+            const next = container.querySelector(`[data-key="${CSS.escape(key)}"]`);
+            next?.focus({ preventScroll: true });
+            if (next && range) next.setSelectionRange(...range);
+        },
+
+        // Areas which cover the page. Ordinary elements on purpose, the native ones use the browser's
+        // top layer and password managers fight for that place
+        panel: {
+            current: null,
+            open(el, { focus = null, onClose = null } = {}) {
+                if (this.current) this.close();
+                this.current = { el, onClose, back: document.activeElement };
+                document.getElementById("app").inert = true;
+                el.hidden = false;
+                (focus || el.querySelector("[data-close]")).focus();
+            },
+            close() {
+                if (!this.current) return;
+                const { el, onClose, back } = this.current;
+                this.current = null;
+                el.hidden = true;
+                document.getElementById("app").inert = false;
+                if (back?.isConnected && back.checkVisibility()) back.focus();
+                else document.getElementById("btn-add").focus();
+                onClose?.();
+            }
+        },
+
+        settings: {
+            data: null, // null if i2pd doesn't support it
+            async load() {
+                const res = await util.rpc.request("i2pd-settings-get");
+                this.data = res.result === "success" ? res.arguments : null;
+                window.dispatchEvent(new Event("i2pd-settings"));
+            },
+            async set(values) { // returns errors by field, or null
+                const res = await util.rpc.request("i2pd-settings-set", values);
+                if (res.result !== "success") {
+                    if (res.arguments?.errors) return res.arguments.errors;
+                    throw new Error(res.result);
+                }
+                this.data = res.arguments;
+                window.dispatchEvent(new Event("i2pd-settings"));
+                return null;
+            }
+        },
+
         auth: {
+            leaving: false,
+            toLogin(reason = "") {
+                if (this.leaving) return;
+                this.leaving = true;
+                if (VIEW.test(location.hash) && reason !== "signed-out") put(RETURN_KEY, location.hash);
+                if (reason) put(REASON_KEY, reason);
+                location.replace("./login.html");
+            },
+            takeReason() { return take(REASON_KEY); },
+            toView() {
+                const view = take(RETURN_KEY);
+                location.replace(`./${view && VIEW.test(view) ? view : ""}`);
+            },
             // the session lives in an HttpOnly, SameSite=Strict cookie: scripts never see credentials or token
-            signedIn: false,
-            authRequired: false,
             async status() {
-                const st = await sessionCall("GET");
-                this.authRequired = Boolean(st.authRequired);
-                this.signedIn = this.authRequired && Boolean(st.authenticated);
-                return st;
+                return sessionCall("GET");
             },
             async login(user, pass, remember = false) {
                 await sessionCall("POST", { auth: encodeBasicAuth(user, pass), body: { remember: Boolean(remember) } });
-                this.signedIn = true;
-                this.authRequired = true;
             },
             async logout() {
-                this.signedIn = false;
                 await sessionCall("DELETE");
             },
             async sha256Hex(str) {
@@ -172,10 +264,9 @@
                 return (uploaded / downloaded).toFixed(2);
             },
             eta(torrent) {
-                if (torrent.status === 0 || (torrent.percentDone || 0) >= 1) return "—";
                 const speed = torrent.rateDownload || 0;
                 const remaining = Math.max(0, (torrent.totalSize || 0) * (1 - (torrent.percentDone || 0)));
-                if (speed <= 0 || remaining <= 0) return "∞";
+                if (torrent.status === 0 || speed <= 0 || remaining <= 0) return "–";
                 const sec = remaining / speed;
                 if (sec < 60) return `${Math.ceil(sec)}s`;
                 if (sec < 3600) return `${Math.floor(sec / 60)}m ${Math.floor(sec % 60)}s`;
@@ -184,17 +275,17 @@
             },
             status(torrent) {
                 if ((torrent.metadataPercentComplete ?? 1) < 1 && torrent.status > 0) {
-                    return { label: "Metadata", cls: "badge-checking" };
+                    return { label: "Metadata", cls: "is-checking" };
                 }
                 switch (torrent.status) {
-                    case 0: return { label: "Stopped", cls: "badge-stopped" };
-                    case 1: return { label: "Verify queued", cls: "badge-checking" };
-                    case 2: return { label: "Verifying", cls: "badge-checking" };
-                    case 3: return { label: "Queued", cls: "badge-downloading" };
-                    case 4: return { label: "Downloading", cls: "badge-downloading" };
-                    case 5: return { label: "Seed queued", cls: "badge-seeding" };
-                    case 6: return { label: "Seeding", cls: "badge-seeding" };
-                    default: return { label: `Status ${torrent.status}`, cls: "badge-stopped" };
+                    case 0: return { label: "Stopped", cls: "is-stopped" };
+                    case 1: return { label: "Verify queued", cls: "is-checking" };
+                    case 2: return { label: "Verifying", cls: "is-checking" };
+                    case 3: return { label: "Queued", cls: "is-downloading" };
+                    case 4: return { label: "Downloading", cls: "is-downloading" };
+                    case 5: return { label: "Seed queued", cls: "is-seeding" };
+                    case 6: return { label: "Seeding", cls: "is-seeding" };
+                    default: return { label: `Status ${torrent.status}`, cls: "is-stopped" };
                 }
             },
             relativeTime(unixSec) {
@@ -216,7 +307,14 @@
                 return new URL(this.endpoint, window.location.href).href;
             },
 
-            async request(method, args = {}, { silentAuth = false } = {}) {
+            // the same, but everything except success is an error
+            async call(method, args) {
+                const res = await this.request(method, args);
+                if (res?.result !== "success") throw new Error(res?.result || "No answer");
+                return res.arguments || {};
+            },
+
+            async request(method, args = {}) {
                 const headers = {
                     "Content-Type": "application/json",
                     "X-Requested-With": "i2pd-web"
@@ -231,9 +329,7 @@
                 });
 
                 if (res.status === 401) {
-                    if (!silentAuth && typeof this.onUnauthorized === "function") {
-                        this.onUnauthorized();
-                    }
+                    this.onUnauthorized?.();
                     const err = new Error("Authentication required");
                     err.status = 401;
                     throw err;
@@ -250,17 +346,10 @@
                 return res.json();
             },
 
-            session: {
-                get(opts) { return util.rpc.request("session-get", {}, opts); },
-                set(args) { return util.rpc.request("session-set", args); },
-                stats() { return util.rpc.request("session-stats"); }
-            },
-
-            dht: {
-                fields: ["numNodes", "numBuckets", "numTorrents", "numHeardFrom", "numFailedPeers"],
-                stats() { return util.rpc.request("dht-stats", { fields: this.fields }); },
-                hashes() { return util.rpc.request("dht-stats", { fields: ["torrentHashes"] }); }
-            },
+            session: () => util.rpc.call("session-get"),
+            stats: () => util.rpc.call("session-stats"),
+            dhtStats: () => util.rpc.call("dht-stats", { fields: ["numNodes", "numBuckets", "numTorrents", "numHeardFrom", "numFailedPeers"] }),
+            dhtHashes: () => util.rpc.call("dht-stats", { fields: ["torrentHashes"] }),
 
             torrent: {
                 fields: [
@@ -272,21 +361,18 @@
                     "files", "fileStats", "peers", "trackers", "trackerStats",
                     "magnetLink", "hashString", "metadataPercentComplete"
                 ],
-                get() { return util.rpc.request("torrent-get", { fields: this.fields }); },
-                start(ids = []) { return util.rpc.request("torrent-start", { ids }); },
-                stop(ids = []) { return util.rpc.request("torrent-stop", { ids }); },
-                verify(ids = []) { return util.rpc.request("torrent-verify", { ids }); },
-                reannounce(ids = []) { return util.rpc.request("torrent-reannounce", { ids }); },
-                addTracker(ids = [], url) { return util.rpc.request("torrent-set", { ids, trackerAdd: [url] }); },
-                addUrl(url) { return util.rpc.request("torrent-add", { filename: url }); },
-                addFile(b64) { return util.rpc.request("torrent-add", { metainfo: b64 }); },
-                remove(ids = [], withFiles = false) {
-                    if (!ids.length) return Promise.resolve(null);
-                    return util.rpc.request("torrent-remove", {
-                        ids: ids.length === 1 ? ids[0] : ids,
-                        "delete-local-data": Boolean(withFiles)
-                    });
-                }
+                get() { return util.rpc.call("torrent-get", { fields: this.fields }); },
+                start: ids => util.rpc.call("torrent-start", { ids }),
+                stop: ids => util.rpc.call("torrent-stop", { ids }),
+                verify: ids => util.rpc.call("torrent-verify", { ids }),
+                reannounce: ids => util.rpc.call("torrent-reannounce", { ids }),
+                addTracker: (ids, url) => util.rpc.call("torrent-set", { ids, trackerAdd: [url] }),
+                addUrl: url => util.rpc.call("torrent-add", { filename: url }),
+                addFile: b64 => util.rpc.call("torrent-add", { metainfo: b64 }),
+                remove: (ids, withFiles) => util.rpc.call("torrent-remove", {
+                    ids: ids.length === 1 ? ids[0] : ids,
+                    "delete-local-data": Boolean(withFiles)
+                })
             }
         },
 
@@ -328,15 +414,53 @@
                 return { have, avail, missing };
             },
 
+            // piece map of one torrent for the list: every column shows how much of its part is there
+            strip(torrent) {
+                const WIDTH = 200;
+                const pieces = this.pieces(torrent.pieceCount, torrent.pieces, torrent.piecesAvailable);
+                const percent = Math.max(0, Math.min(1, torrent.percentDone || 0));
+                const styles = getComputedStyle(document.documentElement);
+                const color = name => styles.getPropertyValue(name).trim();
+                const canvas = util.h("canvas", { class: "strip", width: WIDTH, height: 1, role: "img", "aria-label": `${(percent * 100).toFixed(1)}% complete` });
+                const ctx = canvas.getContext("2d");
+                const have = color(torrent.status === 0 ? "--strip-stopped" : percent >= 1 ? "--strip-done" : "--strip-have");
+                if (percent >= 1 || !pieces.length) {
+                    ctx.fillStyle = have;
+                    ctx.fillRect(0, 0, Math.round(WIDTH * percent), 1);
+                    return canvas;
+                }
+                const none = color("--strip-none");
+                for (let x = 0; x < WIDTH; x++) {
+                    const start = Math.floor(x * pieces.length / WIDTH);
+                    const end = Math.max(start + 1, Math.floor((x + 1) * pieces.length / WIDTH));
+                    let done = 0, missing = 0;
+                    for (let i = start; i < end; i++) {
+                        if (pieces[i] === 2) done++;
+                        else if (pieces[i] === 0) missing++;
+                    }
+                    if (missing && torrent.status !== 0) {
+                        ctx.globalAlpha = missing / (end - start);
+                        ctx.fillStyle = none;
+                        ctx.fillRect(x, 0, 1, 1);
+                    }
+                    if (done) {
+                        ctx.globalAlpha = done / (end - start);
+                        ctx.fillStyle = have;
+                        ctx.fillRect(x, 0, 1, 1);
+                    }
+                }
+                return canvas;
+            },
+
             draw(pieces, width, gridMode) {
                 const canvas = document.createElement("canvas");
                 canvas.className = "piece-canvas";
                 const w = Math.max(240, Math.floor(width || 600));
                 const ctx = canvas.getContext("2d");
                 const styles = getComputedStyle(document.documentElement);
-                const colHave = styles.getPropertyValue("--green").trim() || "#22c55e";
-                const colAvail = styles.getPropertyValue("--blue").trim() || "#38bdf8";
-                const colMiss = styles.getPropertyValue("--border").trim() || "#334155";
+                const colHave = styles.getPropertyValue("--strip-have").trim();
+                const colAvail = styles.getPropertyValue("--strip-avail").trim();
+                const colMiss = styles.getPropertyValue("--strip-none").trim();
 
                 if (!gridMode) {
                     canvas.width = w;

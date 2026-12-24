@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Sign in to i2pd Torrents</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27%3E%3Crect width=%2724%27 height=%2724%27 rx=%275%27 fill=%27%235b3fa8%27/%3E%3Cg fill=%27%23fff%27%3E%3Cpath d=%27M5 5h4v4H5zM10 5h4v4h-4zM5 10h4v4H5zM10 10h4v4h-4zM15 10h4v4h-4zM5 15h4v4H5z%27/%3E%3Cpath opacity=%27.35%27 d=%27M15 5h4v4h-4zM10 15h4v4h-4zM15 15h4v4h-4z%27/%3E%3C/g%3E%3C/svg%3E">
+    <script src="./theme.js"></script>
+    <link rel="stylesheet" href="./style.css">
+</head>
+<body class="login">
+    <main class="login-box">
+        <h1><svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 1h6v6H1zM9 1h6v6H9zM1 9h6v6H1zM9 9h6v6H9zM17 9h6v6h-6zM1 17h6v6H1z"/><path class="mark-open" d="M17 1h6v6h-6zM9 17h6v6H9zM17 17h6v6h-6z"/></svg> i2pd Torrents</h1>
+        <p id="login-notice" class="notice" role="status" hidden></p>
+        <form id="login-form" method="post" autocomplete="on">
+            <div class="field">
+                <label for="login-username">Username</label>
+                <input id="login-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+            </div>
+            <div class="field">
+                <label for="login-password">Password</label>
+                <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+            </div>
+            <label class="check">
+                <input id="login-remember" type="checkbox">
+                <span>Keep me signed in for 30 days</span>
+            </label>
+            <p id="login-error" class="field-error" role="alert" hidden></p>
+            <button type="submit" class="primary" id="login-submit">Sign in</button>
+        </form>
+    </main>
+    <script src="./utils.js"></script>
+    <script src="./login.js"></script>
+</body>
+</html>
