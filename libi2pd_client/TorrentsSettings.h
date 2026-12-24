@@ -1,0 +1,111 @@
+/*
+* Copyright (c) 2026, The PurpleI2P Project
+*
+* This file is part of Purple i2pd project and licensed under BSD3
+*
+* See full license text in LICENSE file at top of project tree
+*/
+
+#ifndef TORRENTS_SETTINGS_H__
+#define TORRENTS_SETTINGS_H__
+
+#ifndef NO_TORRENTS
+
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+#include <boost/version.hpp>
+#if (BOOST_VERSION >= 108100) // same as for RPC
+#include <boost/json.hpp>
+#define TORRENTS_SETTINGS_SUPPORTED
+#endif
+
+namespace i2p
+{
+namespace torrents
+{
+	struct TorrentsTracker
+	{
+		std::string name, website, announce;
+		bool open; // use for every torrent, not only for the ones with this tracker
+	};
+
+	struct TorrentsTunnelConfig // from tunnels.conf
+	{
+		std::string dataDir;
+		std::optional<bool> dht;
+		std::string trackers; // comma separated
+		std::map<std::string, int> tunnels; // I2CP name -> value, explicitly set only
+	};
+
+	// is p the same as base or inside of it. Both must be normalized
+	bool IsSameOrSubPath (const std::filesystem::path& p, const std::filesystem::path& base);
+	std::filesystem::path NormalizeDir (const std::filesystem::path& dir);
+
+	// Settings changed at runtime. Stored in <i2pd dir>/torrents-settings and go before tunnels.conf,
+	// which is never written
+	class TorrentsSettings
+	{
+		public:
+
+			TorrentsSettings (const std::filesystem::path& i2pdDir, std::string_view tunnelName, const TorrentsTunnelConfig& config);
+
+			static std::string GetFileName (std::string_view tunnelName);
+
+			std::string GetDataDir () const;
+			bool IsDataDirChanged () const; // not the one from tunnels.conf
+			bool IsDHTEnabled () const;
+			bool UseOpenTrackers () const;
+			bool AreTrackersChanged () const; // the list or use of open trackers
+			std::vector<TorrentsTracker> GetTrackers () const;
+			int GetTunnelOption (std::string_view name) const; // I2CP name
+			std::map<std::string, std::string> GetI2CPOptions () const;
+
+			void SetActive (); // running tunnel uses current values, later changes might need restart
+			void AddProblem (std::string_view problem); // to show in web UI
+
+#ifdef TORRENTS_SETTINGS_SUPPORTED
+			using Errors = std::map<std::string, std::string>; // field -> message
+
+			// all or nothing, null resets. False without errors means it can't be saved
+			bool Set (const boost::json::object& values, Errors& errors);
+			bool AddOpenTracker (std::string_view announce); // false if invalid or can't be saved
+			boost::json::object Get () const;
+#endif
+
+		private:
+
+			std::vector<TorrentsTracker> GetDefaultTrackers () const;
+
+#ifdef TORRENTS_SETTINGS_SUPPORTED
+			void Load ();
+			bool Save (const boost::json::object& values);
+			const boost::json::value * Find (std::string_view key) const; // nullptr if not changed
+			// returns normalized value to store, null if it's the same as reset
+			boost::json::value Check (std::string_view key, const boost::json::value& value, bool isLoading, Errors& errors) const;
+			boost::json::value CheckDataDir (std::string_view key, const boost::json::value& value, bool isLoading, Errors& errors) const;
+			boost::json::object GetValues () const;
+#endif
+
+		private:
+
+			const std::filesystem::path m_I2PDDir, m_FilePath;
+			const TorrentsTunnelConfig m_Config;
+			mutable std::recursive_mutex m_Mutex; // for everything below
+			std::vector<std::string> m_Problems;
+#ifdef TORRENTS_SETTINGS_SUPPORTED
+			boost::json::object m_Values; // changed only
+			bool m_IsFileBroken = false;
+			boost::json::object m_ActiveValues;
+#endif
+	};
+}
+}
+
+#endif
+
+#endif
