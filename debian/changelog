@@ -1,3 +1,19 @@
+i2pd (3.0.0+git20261225-1+deb13u15) trixie; urgency=medium
+
+  * Torrents web: settings for bandwidth: limits for upload, download and
+    number of peers to upload to at the same time. For all torrents together
+  * Torrents: a torrent paused by hand stays paused after a restart
+  * Torrents web: automatic start can be switched off or delayed
+  * Torrents: private torrents get peers only from their own tracker. DHT,
+    exchange between peers and open trackers are not used for them. A tracker
+    can be set to private for all its torrents
+  * Torrents web: downloaded files can be made readable by all users
+  * Torrents: "paused" of torrent-add, the speed limits and
+    start-added-torrents of Transmission clients work
+  * Torrents web: reset can't be clicked in vain while settings are saved
+
+ -- benerages <97194040+benerages@users.noreply.github.com>  Fri, 25 Dec 2026 01:45:00 +0000
+
 i2pd (3.0.0+git20261224-1+deb13u14) trixie; urgency=medium
 
   * Torrents web: new design with a piece map in every row, cards on phones
