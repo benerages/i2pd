@@ -171,7 +171,8 @@ static void Limits ()
 	const std::vector<std::tuple<std::string, int, int> > limits
 	{
 		{ "inbound-quantity", 1, 10 }, { "outbound-quantity", 1, 10 },
-		{ "inbound-length", 0, 4 }, { "outbound-length", 0, 4 }, { "page-size", 10, 1000 }
+		{ "inbound-length", 0, 4 }, { "outbound-length", 0, 4 }, { "page-size", 10, 1000 },
+		{ "startup-delay", 0, 60 }, { "uploader-limit", 0, 999 }
 	};
 	for (const auto& [key, min, max]: limits)
 	{
@@ -179,6 +180,18 @@ static void Limits ()
 		CHECK (Set (s, value (min)) && Set (s, value (max)));
 		CHECK (SetError (s, value (min - 1)) == key && SetError (s, value (max + 1)) == key);
 		CHECK (SetError (s, "{\"" + key + "\":\"5\"}") == key && SetError (s, "{\"" + key + "\":5.5}") == key);
+	}
+	for (const auto& [key, min]: { std::pair { "up-limit", 5 }, { "down-limit", 10 } }) // KB/s
+	{
+		auto value = [key](int v) { return "{\"" + std::string (key) + "\":" + std::to_string (v) + "}"; };
+		CHECK (Set (s, value (min)) && s.GetNumber (key) == min && Set (s, value (1000000)) && Set (s, value (0)));
+		CHECK (SetError (s, value (min - 1)) == key && SetError (s, value (-1)) == key && SetError (s, value (1000001)) == key);
+	}
+	for (std::string key: { "auto-start", "start-added", "files-readable" })
+	{
+		CHECK (s.GetFlag (key) == (key != "files-readable"));
+		CHECK (Set (s, "{\"" + key + "\":" + (s.GetFlag (key) ? "false" : "true") + "}") && s.GetFlag (key) == (key == "files-readable"));
+		CHECK (SetError (s, "{\"" + key + "\":1}") == key);
 	}
 	CHECK (SetError (s, R"({"refresh-seconds":3})") == "refresh-seconds");
 	CHECK (Set (s, R"({"refresh-seconds":1800})"));
@@ -306,7 +319,7 @@ static void BrokenFile ()
 static void BadValuesAreSkipped ()
 {
 	auto dir = NewDir ();
-	Write (dir, R"({"version":7,"values":{"dht-enabled":"no","page-size":99999,"inbound-quantity":3,"up-limit":25,
+	Write (dir, R"({"version":7,"values":{"dht-enabled":"no","page-size":99999,"inbound-quantity":3,"from-the-future":25,
 		"i2cp-options":{"i2cp.leaseSetPrivKey":"secret"}},"extra":1})");
 	auto s = Make (dir);
 	CHECK (s.IsDHTEnabled () && s.GetTunnelOption ("inbound.quantity") == 3);
@@ -315,8 +328,8 @@ static void BadValuesAreSkipped ()
 	// a newer version wrote more than we know, keep it
 	CHECK (Set (s, R"({"inbound-quantity":4})"));
 	auto stored = Obj (Read (File (dir)));
-	CHECK (stored.at ("values").at ("up-limit") == 25 && stored.at ("values").at ("inbound-quantity") == 4);
-	CHECK (!s.Get ().at ("values").as_object ().contains ("up-limit"));
+	CHECK (stored.at ("values").at ("from-the-future") == 25 && stored.at ("values").at ("inbound-quantity") == 4);
+	CHECK (!s.Get ().at ("values").as_object ().contains ("from-the-future"));
 }
 
 static void FileNames ()
@@ -699,6 +712,178 @@ static void StopWhileDHTIsSwitched (int count)
 	rpc.dest->Stop ();
 }
 
+// i2pd with a torrents tunnel from start to stop
+struct Running: public RPC
+{
+	Running (const fs::path& dir): RPC (dir, true)
+	{
+		InService ([this]() { tunnel->Start (); });
+		Sync ();
+	}
+	~Running ()
+	{
+		InService ([this]() { tunnel->Stop (); });
+		dest->Stop ();
+	}
+	void InService (std::function<void ()> f) { boost::asio::post (service, boost::asio::use_future (std::move (f))).get (); }
+	void Sync ()
+	{
+		for (int i = 0; i < 3; i++) // one posts to the other
+		{
+			InService ([]() {});
+			boost::asio::post (tunnel->GetDiskIOService (), boost::asio::use_future ([]() {})).get ();
+		}
+	}
+	int Add (const std::string& name, std::string_view more = "")
+	{
+		std::string content = "d4:infod6:lengthi16384e4:name" + std::to_string (name.size ()) + ":" + name +
+			"12:piece lengthi16384e6:pieces20:" + std::string (20, name[0]) + "ee", base64 (4*content.size (), 0);
+		base64.resize (boost::beast::detail::base64::encode (base64.data (), content.data (), content.size ()));
+		auto response = Call ("torrent-add", "{\"metainfo\":\"" + base64 + "\"" + std::string (more) + "}");
+		CHECK (response.at ("result") == "success");
+		Sync ();
+		return response.at ("arguments").at ("torrent-added").at ("id").as_int64 ();
+	}
+	void Do (std::string_view method, const std::string& name)
+	{
+		for (const auto& it: tunnel->GetTorrents ())
+			if (it->GetName () == name)
+				CHECK (Ok (method, "{\"ids\":[" + std::to_string (tunnel->FindTorrentID (it)) + "]}"));
+		Sync ();
+	}
+	std::string Active () // names of torrents which run
+	{
+		std::set<std::string> names;
+		for (const auto& it: tunnel->GetTorrents ())
+			if (!it->IsStopped ()) names.emplace (it->GetName ());
+		std::string all;
+		for (const auto& it: names) all += it;
+		return all;
+	}
+};
+
+static void StoppedByHand ()
+{
+	auto dir = NewDir ();
+	auto state = dir / "torrents-settings" / "torrents.state";
+	{
+		Running r (dir);
+		r.Add ("a"); r.Add ("b"); r.Add ("c", ",\"paused\":true");
+		CHECK (r.Ok ("torrent-add", R"({"filename":"0123456789012345678901234567890123456789"})")); // magnet
+		CHECK (r.Active ().find ("ab") != std::string::npos);
+		r.Do ("torrent-stop", "a");
+		r.Do ("torrent-stop", "0123456789012345678901234567890123456789");
+		CHECK (r.Active () == "b");
+	}
+#ifndef _WIN32
+	CHECK (fs::status (state).permissions () == (fs::perms::owner_read | fs::perms::owner_write));
+#endif
+	{
+		Running r (dir);
+		CHECK (r.tunnel->GetTorrents ().size () == 4 && r.Active () == "b");
+		r.Do ("torrent-start", "a");
+		r.Do ("torrent-stop", "b");
+		r.Do ("torrent-remove", "c");
+		CHECK (r.Active () == "a");
+		// stopped for other reasons
+		r.InService ([&r]()
+			{
+				for (const auto& it: r.tunnel->GetTorrents ())
+					if (it->GetName () == "a") r.tunnel->StopTorrent (it);
+			});
+	}
+	{
+		Running r (dir);
+		CHECK (r.Active () == "a");
+		r.Add ("c"); // was forgotten
+		CHECK (r.Active () == "ac");
+		CHECK (r.Ok ("torrent-stop"));
+		r.Sync ();
+		CHECK (r.Active ().empty ());
+	}
+	{
+		Running r (dir);
+		CHECK (r.Active ().empty ());
+		CHECK (r.Ok ("torrent-start"));
+		r.Sync ();
+	}
+	{
+		Running r (dir);
+		CHECK (r.Active () == "0123456789012345678901234567890123456789abc");
+	}
+	std::ofstream (state) << "no hash\n\n" << std::string (39, 'a');
+	Running r (dir);
+	CHECK (r.Active ().size () == 43);
+}
+
+static void AutoStartOff ()
+{
+	auto dir = NewDir ();
+	{
+		Running r (dir);
+		r.Add ("a"); r.Add ("b");
+		r.Do ("torrent-stop", "b");
+		CHECK (r.Ok ("i2pd-settings-set", R"({"auto-start":false,"start-added":false})"));
+		CHECK (r.Active () == "a"); // only from now on
+		r.Add ("c");
+		r.Add ("d", ",\"paused\":false");
+		CHECK (r.Active () == "ad");
+	}
+	{
+		Running r (dir);
+		CHECK (r.Active ().empty ());
+		r.Do ("torrent-start", "c");
+		CHECK (r.Active () == "c");
+		CHECK (r.Ok ("i2pd-settings-set", R"({"auto-start":null,"start-added":null})"));
+	}
+	Running r (dir);
+	CHECK (r.Active () == "acd"); // only b was stopped by hand
+}
+
+static void StartAddedOnly ()
+{
+	auto dir = NewDir ();
+	{
+		Running r (dir);
+		r.web = false; // Transmission client
+		auto get = [&r]() { return r.Call ("session-get").at ("arguments").at ("start-added-torrents").as_bool (); };
+		CHECK (get ());
+		CHECK (r.Ok ("session-set", R"({"start-added-torrents":false})"));
+		CHECK (!get ());
+		r.Add ("a"); r.Add ("b", ",\"paused\":false"); r.Add ("c", ",\"paused\":0");
+		CHECK (r.Active () == "bc");
+		CHECK (Make (dir).GetFlag ("auto-start") && !Make (dir).GetFlag ("start-added"));
+	}
+	Running r (dir);
+	CHECK (r.Active () == "bc");
+}
+
+static void StartupDelay ()
+{
+	auto dir = NewDir ();
+	{
+		Running r (dir);
+		r.Add ("a"); r.Add ("b"); r.Add ("c"); r.Add ("d");
+		r.Do ("torrent-stop", "d");
+		CHECK (r.Ok ("i2pd-settings-set", R"({"startup-delay":2})"));
+		CHECK (r.Active () == "abc" && !r.tunnel->GetSecondsToStart ());
+	}
+	{
+		Running r (dir);
+		CHECK (r.Active ().empty ());
+		auto seconds = r.Call ("session-get").at ("arguments").at ("i2pd-seconds-to-start").as_int64 ();
+		CHECK (seconds > 110 && seconds <= 120);
+		r.Do ("torrent-start", "a");
+		r.Do ("torrent-stop", "b");
+		r.Add ("e");
+		CHECK (r.Active () == "ae");
+	} // stopped while waiting
+	Running r (dir);
+	CHECK (r.Active ().empty ());
+	r.InService ([&r]() { r.tunnel->HandleStartupTimer ({}); });
+	CHECK (r.Active () == "ace" && !r.tunnel->GetSecondsToStart ());
+}
+
 // something to find for -fsanitize=thread
 static void ManyThreads ()
 {
@@ -749,6 +934,10 @@ int main ()
 	RPCSettings ();
 	RPCTransmission ();
 	MissingDataDirectory ();
+	StoppedByHand ();
+	AutoStartOff ();
+	StartAddedOnly ();
+	StartupDelay ();
 	ManyThreads ();
 	StopWhileDHTIsSwitched (11);
 	StopWhileDHTIsSwitched (12);

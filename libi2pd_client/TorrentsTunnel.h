@@ -20,6 +20,8 @@
 #include <vector>
 #include <list>
 #include <map>
+#include <optional>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
@@ -34,6 +36,7 @@
 #include "Torrents.h"
 #include "TorrentsDHT.h"
 #include "TorrentsSettings.h"
+#include "TorrentsState.h"
 
 namespace i2p
 {
@@ -132,9 +135,10 @@ namespace torrents
 			std::shared_ptr<Torrent> FindTorrentByID (int id) const;
 			std::vector<int> GetTorrentIDs () const;
 			std::list<std::shared_ptr<Torrent> > GetTorrents () const;
-			std::pair<std::shared_ptr<Torrent>, int> AddTorrent (std::string_view torrentFileContent); // retrun (torrent, id)
-			std::pair<std::shared_ptr<Torrent>, int> AddMagnet (std::string_view magnet); // return (torrent, id)
-			std::pair<std::shared_ptr<Torrent>, int> AddInfoHash (const Torrent::InfoHash& infoHash);
+			std::pair<std::shared_ptr<Torrent>, int> AddTorrent (std::string_view torrentFileContent,
+				std::optional<bool> paused = {}); // retrun (torrent, id). Without paused settings decide
+			std::pair<std::shared_ptr<Torrent>, int> AddMagnet (std::string_view magnet, std::optional<bool> paused = {}); // return (torrent, id)
+			std::pair<std::shared_ptr<Torrent>, int> AddInfoHash (const Torrent::InfoHash& infoHash, std::optional<bool> paused = {});
 			void UpdateTorrentInfo (std::shared_ptr<Torrent> torrent); // magnet
 			bool RemoveTorrent (int id, bool deleteFiles);
 			void RemoveAllTorrents (bool deleteFiles);
@@ -142,6 +146,7 @@ namespace torrents
 			void StopAllTorrents ();
 			bool StartTorrent (int id);
 			void StartAllTorrents ();
+			int GetSecondsToStart () const; // of torrents waiting after start of i2pd, 0 if they don't wait
 			bool VerifyTorrent (int id);
 			bool ReannounceTorrent (int id);
 			void ReannounceAllTorrents ();
@@ -165,7 +170,7 @@ namespace torrents
 			void InitTorrentFiles (std::shared_ptr<Torrent> torrent);
 			void SaveMagnetFile (std::shared_ptr<Torrent> torrent);
 			void ReadMagnetFile (const std::filesystem::path& magnetFilePath);
-			std::pair<std::shared_ptr<Torrent>, int> AddMagnet (const Torrent::InfoHash& infoHash, std::string_view name, std::string_view announce);
+			std::pair<std::shared_ptr<Torrent>, int> AddMagnet (const Torrent::InfoHash& infoHash, std::string_view name, std::string_view announce, bool stopped);
 			std::pair<int, bool> InsertTorrent (std::shared_ptr<Torrent> torrent); // returns id > 0 if success and 0 if failed, true if innserted
 			void RemoveTorrent (std::shared_ptr<Torrent> torrent, bool deleteFiles);
 			int FindTorrentID (std::shared_ptr<Torrent> torrent) const; // 0 if not found
@@ -173,6 +178,12 @@ namespace torrents
 			void VerifyAndCompleteTorrent (std::shared_ptr<Torrent> torrent);
 			void StopTorrent (std::shared_ptr<Torrent> torrent);
 			void StartTorrent (std::shared_ptr<Torrent> torrent);
+			void SetStoppedByHand (const std::list<std::shared_ptr<Torrent> >& torrents, bool isStopped);
+			bool IsStoppedAtStart (const Torrent::InfoHash& infoHash);
+			bool IsStoppedWhenAdded (std::optional<bool> paused) const;
+			void TorrentAdded (std::shared_ptr<Torrent> torrent, bool isPaused); // by somebody, not at start
+			bool IsFlagSet (std::string_view key, bool defaultValue) const { return m_Settings ? m_Settings->GetFlag (key) : defaultValue; }
+			void HandleStartupTimer (const boost::system::error_code& ecode);
 			int FindTracker (const i2p::http::URL& url) const; // -1 if not found, m_TrackersMutex must be locked
 			void ApplyTrackers ();
 			std::array<int, 4> GetTunnelNumbers () const; // inbound and outbound length, inbound and outbound quantity
@@ -224,6 +235,9 @@ namespace torrents
 			std::string m_Name, m_DHTFileName, m_PeerID; // 20 characters
 			std::filesystem::path m_TorrentsDir;
 			std::shared_ptr<TorrentsSettings> m_Settings;
+			TorrentsState m_State;
+			std::set<Torrent::InfoHash> m_WaitingTorrents; // for the startup timer
+			std::atomic<uint64_t> m_StartupTime { 0 }; // when they start, monotonic seconds
 			bool m_CanAddTorrents = true;
 			std::vector<TrackerInfo> m_Trackers; // index is tracker ID, never remove
 			mutable std::mutex m_TrackersMutex;
@@ -233,7 +247,7 @@ namespace torrents
 			std::map<int, std::weak_ptr<Torrent> > m_TorrentsByID;
 			mutable std::mutex m_TorrentsMutex;
 			boost::asio::steady_timer m_TrackerRequestsCheckTimer, m_KeepAliveCheckTimer,
-				m_ReconnectCheckTimer, m_TorrentsStatusUpdateTimer;
+				m_ReconnectCheckTimer, m_TorrentsStatusUpdateTimer, m_StartupTimer;
 			DiskIOService m_DiskIOService;
 			std::unordered_map<uint32_t, std::tuple<size_t, uint16_t, std::weak_ptr<Torrent>, uint64_t > > m_DatragramTrackerTransactions;
 			// transactionID->(trackerID, from_port, torrent, timestamp monotonic milliseconds)

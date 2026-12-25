@@ -31,9 +31,10 @@ namespace torrents
 		std::string_view torrentsDir, std::string_view trackers, bool dht, std::string_view dhtFileName, bool web,
 		std::shared_ptr<TorrentsSettings> settings):
 		i2p::client::I2PService (localDestination), m_Name (name), m_DHTFileName (dhtFileName), m_PeerID ("-I2PD-"),
-		m_TorrentsDir (torrentsDir), m_Settings (settings), m_TrackerRequestsCheckTimer (GetService ()),
+		m_TorrentsDir (torrentsDir), m_Settings (settings), m_State (settings ? settings->GetStatePath () : std::filesystem::path ()),
+		m_TrackerRequestsCheckTimer (GetService ()),
 		m_KeepAliveCheckTimer (GetService ()), m_ReconnectCheckTimer (GetService ()),
-		m_TorrentsStatusUpdateTimer (GetService ()), m_Web (web)
+		m_TorrentsStatusUpdateTimer (GetService ()), m_StartupTimer (GetService ()), m_Web (web)
 	{
 		if (localDestination)
 			m_PeerID += localDestination->GetIdentHash ().ToBase64 ();
@@ -108,6 +109,8 @@ namespace torrents
 		}
 		else
 		{
+			int delay = m_Settings && m_Settings->GetFlag (KEY_AUTO_START) ? 60*m_Settings->GetNumber (KEY_STARTUP_DELAY) : 0;
+			if (delay) m_StartupTime = i2p::util::GetMonotonicSeconds () + delay;
 			// .torrent files first
 			for (const auto& it: std::filesystem::directory_iterator (m_TorrentsDir))
 				if (std::filesystem::is_regular_file (it.status()) && it.path ().extension () == ".torrent")
@@ -116,6 +119,15 @@ namespace torrents
 			for (const auto& it: std::filesystem::directory_iterator (m_TorrentsDir))
 				if (std::filesystem::is_regular_file (it.status()) && it.path ().extension () == ".magnet")
 					ReadMagnetFile (it.path ());
+			if (delay)
+			{
+				m_StartupTimer.expires_after (std::chrono::seconds (delay));
+				m_StartupTimer.async_wait ([tunnel = weak_from_this ()](const boost::system::error_code& ecode)
+					{
+						auto s = std::static_pointer_cast<TorrentsTunnel>(tunnel.lock ());
+						if (s) s->HandleStartupTimer (ecode);
+					});
+			}
         }
 
 		ScheduleTrackerRequestsCheck ();
@@ -164,6 +176,7 @@ namespace torrents
 		m_KeepAliveCheckTimer.cancel ();
 		m_ReconnectCheckTimer.cancel ();
 		m_TorrentsStatusUpdateTimer.cancel ();
+		m_StartupTimer.cancel ();
 		StopVerification ();
 		for (auto it: m_Torrents)
 			StopTorrent (it.second);
@@ -203,6 +216,7 @@ namespace torrents
 		if (torrent)
 		{
 			torrent->SetFullPath (m_TorrentsDir/std::filesystem::path (torrent->GetName ()));
+			if (IsStoppedAtStart (torrent->GetInfoHash ())) torrent->SetStopped (true);
 			InsertTorrent (torrent);
 			InitTorrentFiles (torrent);
 		}
@@ -319,7 +333,7 @@ namespace torrents
 			LogPrint (eLogInfo, "TorrentsTunnel: Can't load magnet file ", magnetFilePath.string (), " : ", ex.what ());
 			// continue
 		}
-		AddMagnet (infoHash, name, announce);
+		AddMagnet (infoHash, name, announce, IsStoppedAtStart (infoHash));
 	}
 
 	void TorrentsTunnel::CompleteTorrent (std::shared_ptr<Torrent> torrent)
@@ -367,7 +381,7 @@ namespace torrents
 				boost::asio::post (GetService (), [this, torrent]()
 					{
 						// inform trackers that we are done
-						RequestTorrentTrackers (torrent, eTrackerAnnounceEventCompleted);
+						if (!torrent->IsStopped ()) RequestTorrentTrackers (torrent, eTrackerAnnounceEventCompleted);
 						// close connections with seeds and reset stats for remaining
 						auto conns = torrent->GetConnections ();
 						for (auto it: conns)
@@ -419,7 +433,7 @@ namespace torrents
 		return torrents;
 	}
 
-	std::pair<std::shared_ptr<Torrent>, int> TorrentsTunnel::AddTorrent (std::string_view torrentFileContent)
+	std::pair<std::shared_ptr<Torrent>, int> TorrentsTunnel::AddTorrent (std::string_view torrentFileContent, std::optional<bool> paused)
 	{
 		auto torrent = std::make_shared<Torrent> (torrentFileContent);
 		if (!torrent->IsValid () || torrent->GetError () != eTorrentErrorNoError || torrent->GetName ().empty ())
@@ -434,23 +448,22 @@ namespace torrents
 				return { it->second, FindTorrentID (it->second) };
 		}
 		torrent->SetFullPath (m_TorrentsDir/std::filesystem::path (torrent->GetName ()));
+		bool stopped = IsStoppedWhenAdded (paused);
+		if (stopped) torrent->SetStopped (true);
 		auto [id, inserted] = InsertTorrent (torrent);
 		if (inserted)
+		{
 			boost::asio::post (GetDiskIOService (), [this, torrent]()
 				{
 					SaveTorrentFile (torrent);
 					InitTorrentFiles (torrent);
 				});
-		if (!torrent->GetError ())
-			boost::asio::post (GetService (), [this, torrent]
-			{
-				RequestTorrentTrackers (torrent, eTrackerAnnounceEventNone);
-				if (m_DHT) m_DHT->GetPeersAndAnnounce (torrent);
-			});
+			TorrentAdded (torrent, stopped && paused);
+		}
 		return { torrent, id };
 	}
 
-	std::pair<std::shared_ptr<Torrent>, int> TorrentsTunnel::AddMagnet (std::string_view magnet)
+	std::pair<std::shared_ptr<Torrent>, int> TorrentsTunnel::AddMagnet (std::string_view magnet, std::optional<bool> paused)
 	{
 		// magnet:?xt=urn:btih:<hash>&dn=<name>&tr=<tracker>
 		static constexpr std::string_view magnetPrefix { "magnet:?" };
@@ -520,7 +533,9 @@ namespace torrents
 					if (it != m_Torrents.end ())
 						return { it->second, FindTorrentID (it->second) };
 				}
-				auto [torrent, id] = AddMagnet (infoHash, name.empty () ? hexStr : name, announce);
+				bool stopped = IsStoppedWhenAdded (paused);
+				auto [torrent, id] = AddMagnet (infoHash, name.empty () ? hexStr : name, announce, stopped);
+				TorrentAdded (torrent, stopped && paused);
 				boost::asio::post (GetDiskIOService (), [this, torrent]()
 				{
 					SaveMagnetFile (torrent);
@@ -532,22 +547,17 @@ namespace torrents
 	}
 
 	std::pair<std::shared_ptr<Torrent>, int> TorrentsTunnel::AddMagnet (
-		const Torrent::InfoHash& infoHash, std::string_view name, std::string_view announce)
+		const Torrent::InfoHash& infoHash, std::string_view name, std::string_view announce, bool stopped)
 	{
 		auto torrent = std::make_shared<Torrent> (infoHash);
 		if (!announce.empty ()) torrent->SetAnnounce (announce);
 		if (!name.empty ()) torrent->SetName (name);
+		if (stopped) torrent->SetStopped (true);
 		auto [id, inserted] = InsertTorrent (torrent);
-		if (inserted)
-			boost::asio::post (GetService (), [this, torrent]
-			{
-				RequestTorrentTrackers (torrent, eTrackerAnnounceEventNone);
-				if (m_DHT) m_DHT->GetPeersAndAnnounce (torrent);
-			});
 		return { torrent, id };
 	}
 
-	std::pair<std::shared_ptr<Torrent>, int> TorrentsTunnel::AddInfoHash (const Torrent::InfoHash& infoHash)
+	std::pair<std::shared_ptr<Torrent>, int> TorrentsTunnel::AddInfoHash (const Torrent::InfoHash& infoHash, std::optional<bool> paused)
 	{
 		{
 			std::lock_guard<std::mutex> l(m_TorrentsMutex);
@@ -555,7 +565,9 @@ namespace torrents
 			if (it != m_Torrents.end ())
 				return { it->second, FindTorrentID (it->second) };
 		}
-		auto [torrent, id] = AddMagnet (infoHash, infoHash.ToHexString (), "");
+		bool stopped = IsStoppedWhenAdded (paused);
+		auto [torrent, id] = AddMagnet (infoHash, infoHash.ToHexString (), "", stopped);
+		TorrentAdded (torrent, stopped && paused);
 		boost::asio::post (GetDiskIOService (), [this, torrent]()
 		{
 			SaveMagnetFile (torrent);
@@ -622,6 +634,7 @@ namespace torrents
 	{
 		if (!torrent) return;
 		CancelVerification (torrent);
+		SetStoppedByHand ({ torrent }, false); // forget it
 		StopTorrent (torrent);
 		boost::asio::post (GetDiskIOService (), [this, torrent, deleteFiles]()
 			{
@@ -702,6 +715,7 @@ namespace torrents
 			{
 				CancelVerification (torrent);
 				StopTorrent (torrent);
+				SetStoppedByHand ({ torrent }, true);
 			});
 		return true;
 	}
@@ -709,10 +723,11 @@ namespace torrents
 	void TorrentsTunnel::StopTorrent (std::shared_ptr<Torrent> torrent)
 	{
 		if (!torrent) return;
+		bool wasStopped = torrent->IsStopped ();
 		torrent->SetStopped (true);
 		torrent->UpdateStatus (i2p::util::GetMonotonicSeconds ());
 		// inform trackers that we stopped
-		RequestTorrentTrackers (torrent, eTrackerAnnounceEventStopped);
+		if (!wasStopped) RequestTorrentTrackers (torrent, eTrackerAnnounceEventStopped);
 		// close connections
 		auto connections = torrent->GetConnections ();
 		for (auto it: connections)
@@ -741,6 +756,7 @@ namespace torrents
 				CancelVerification (it);
 				StopTorrent (it);
 			}
+			SetStoppedByHand (torrentsToStop, true);
 		});
 	}
 
@@ -756,9 +772,75 @@ namespace torrents
 		}
 		boost::asio::post (GetService (), [this, torrent]()
 			{
+				SetStoppedByHand ({ torrent }, false);
 				StartTorrent (torrent);
 			});
 		return true;
+	}
+
+	void TorrentsTunnel::SetStoppedByHand (const std::list<std::shared_ptr<Torrent> >& torrents, bool isStopped)
+	{
+		bool isChanged = false;
+		for (const auto& it: torrents)
+		{
+			m_WaitingTorrents.erase (it->GetInfoHash ());
+			if (m_State.SetStopped (it->GetInfoHash (), isStopped)) isChanged = true;
+		}
+		if (isChanged)
+			boost::asio::post (GetDiskIOService (), [this]() { m_State.Save (); });
+	}
+
+	bool TorrentsTunnel::IsStoppedAtStart (const Torrent::InfoHash& infoHash)
+	{
+		if (!IsFlagSet (KEY_AUTO_START, true) || m_State.IsStopped (infoHash)) return true;
+		if (!m_StartupTime) return false;
+		m_WaitingTorrents.insert (infoHash);
+		return true;
+	}
+
+	bool TorrentsTunnel::IsStoppedWhenAdded (std::optional<bool> paused) const
+	{
+		return paused.value_or (!IsFlagSet (KEY_START_ADDED, true));
+	}
+
+	void TorrentsTunnel::TorrentAdded (std::shared_ptr<Torrent> torrent, bool isPaused)
+	{
+		boost::asio::post (GetService (), [this, torrent, isPaused]
+			{
+				// not started because of settings only is the same as at start of i2pd
+				SetStoppedByHand ({ torrent }, isPaused || (torrent->IsStopped () && IsFlagSet (KEY_AUTO_START, true)));
+				if (torrent->IsStopped ()) return;
+				RequestTorrentTrackers (torrent, eTrackerAnnounceEventNone);
+				if (m_DHT) m_DHT->GetPeersAndAnnounce (torrent);
+			});
+	}
+
+	int TorrentsTunnel::GetSecondsToStart () const
+	{
+		uint64_t startupTime = m_StartupTime, ts = i2p::util::GetMonotonicSeconds ();
+		return startupTime > ts ? startupTime - ts : 0;
+	}
+
+	void TorrentsTunnel::HandleStartupTimer (const boost::system::error_code& ecode)
+	{
+		if (ecode == boost::asio::error::operation_aborted) return;
+		m_StartupTime = 0;
+		auto waiting = std::move (m_WaitingTorrents);
+		m_WaitingTorrents.clear ();
+		for (const auto& it: waiting)
+		{
+			auto torrent = FindTorrent (it);
+			if (!torrent || !torrent->IsStopped () || torrent->GetError () != eTorrentErrorNoError) continue;
+			bool isVerifying;
+			{
+				std::lock_guard<std::mutex> l(m_VerificationMutex);
+				isVerifying = (bool)FindVerification (torrent);
+			}
+			if (isVerifying)
+				StartTorrent (torrent); // after verification
+			else
+				torrent->SetStopped (false); // announced by the next checks at different times
+		}
 	}
 
 	void TorrentsTunnel::StartTorrent (std::shared_ptr<Torrent> torrent)
@@ -794,6 +876,7 @@ namespace torrents
 		}
 		boost::asio::post (GetService (), [this, torrentsToStart = std::move (torrentsToStart)]()
 		{
+			SetStoppedByHand (torrentsToStart, false);
 			for (auto it: torrentsToStart) // TODO: announce with random intervals
 				StartTorrent (it);
 		});
@@ -852,6 +935,7 @@ namespace torrents
 		{
 			for (auto it: torrentsToReannounce) // TODO: announce with random intervals
 			{
+				if (it->IsStopped ()) continue;
 				RequestTorrentTrackers (it, eTrackerAnnounceEventNone);
 				if (m_DHT) m_DHT->GetPeersAndAnnounce (it);
 			}
