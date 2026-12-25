@@ -13,6 +13,7 @@
 #include <set>
 #include <vector>
 #include <utility>
+#include <atomic>
 #include <mutex>
 #include <memory>
 #include <random>
@@ -141,8 +142,9 @@ namespace tunnel
 		private:
 
 			std::shared_ptr<i2p::garlic::GarlicDestination> m_LocalDestination;
-			int m_NumInboundHops, m_NumOutboundHops, m_NumInboundTunnels, m_NumOutboundTunnels,
-				m_InboundVariance, m_OutboundVariance;
+			std::atomic<int> m_NumInboundHops, m_NumOutboundHops, m_NumInboundTunnels, m_NumOutboundTunnels; // Reconfigure is called from other threads
+			int m_InboundVariance, m_OutboundVariance;
+			std::mutex m_LengthMutex; // hops and variance belong together
 			std::vector<i2p::data::IdentHash> m_ExplicitPeers, m_TrustedRouters;
 			mutable std::mutex m_InboundTunnelsMutex;
 			std::set<std::shared_ptr<InboundTunnel>, TunnelCreationTimeCmp> m_InboundTunnels; // recent tunnel appears first

@@ -1,3 +1,26 @@
+i2pd (3.0.0+git20261224-1+deb13u14) trixie; urgency=medium
+
+  * Torrents web: new design with a piece map in every row, cards on phones
+    and a separate sign-in page
+  * Torrents web: no dialogs and popovers of the browser anymore. Bitwarden
+    reported the page because of them
+  * Torrents web: settings like in I2PSnark: data directory, DHT, trackers,
+    tunnels, I2CP options, theme, refresh interval, torrents per page, smart
+    sorting and collapsible panels. They are stored in
+    /var/lib/i2pd/torrents-settings and go before tunnels.conf, which is not
+    changed
+  * Torrents: open trackers are used for every torrent, standard trackers
+    only for torrents which name them
+  * Torrents: DHT switched on or off through RPC and trackers added through
+    RPC are still there after a restart
+  * Torrents: i2pd starts even if the data directory can't be read, the web
+    UI shows the reason
+  * Torrents: i2pd could crash after DHT was switched off
+  * Tunnels: i2pd could crash if the length of tunnels was changed from 0
+    while they were created
+
+ -- benerages <97194040+benerages@users.noreply.github.com>  Thu, 24 Dec 2026 23:30:00 +0000
+
 i2pd (3.0.0+git20261224-1+deb13u13) trixie; urgency=medium
 
   * Merge upstream af5ec421

@@ -16,6 +16,7 @@
 #include <memory>
 #include <filesystem>
 #include <array>
+#include <atomic>
 #include <vector>
 #include <list>
 #include <map>
@@ -32,6 +33,7 @@
 #include "BoostStream.h"
 #include "Torrents.h"
 #include "TorrentsDHT.h"
+#include "TorrentsSettings.h"
 
 namespace i2p
 {
@@ -77,6 +79,8 @@ namespace torrents
 		"", "completed", "started", "stopped"
 	};
 
+	constexpr int STOP_DHT_TIMEOUT = 5; // in seconds
+
 	class TorrentsTunnel final: public i2p::client::I2PService
 	{
 		private:
@@ -108,7 +112,7 @@ namespace torrents
 
 			TorrentsTunnel (std::string_view name, std::shared_ptr<i2p::client::ClientDestination> localDestination,
 				std::string_view torrentsDir, std::string_view trackers = "", bool dht = true, std::string_view dhtFileName = "",
-				bool web = true);
+				bool web = true, std::shared_ptr<TorrentsSettings> settings = nullptr);
 
 			void Start () override;
 			void Stop () override;
@@ -116,8 +120,13 @@ namespace torrents
 
 			const std::string& GetPeerID () const { return m_PeerID; }
 			const std::filesystem::path& GetTorrentsDir () const { return m_TorrentsDir; }
-			std::string GetTrackerAnnounce (size_t id) const { return (id < m_Trackers.size ()) ? std::get<0>(m_Trackers[id]).to_string () : ""; }
-			size_t GetNumTrackers () const { return m_Trackers.size (); }
+			bool CanAddTorrents () const { return m_CanAddTorrents; }
+			const std::shared_ptr<TorrentsSettings>& GetSettings () const { return m_Settings; }
+			void ApplySettings (); // everything that doesn't need restart
+			bool AreKeysShared () const; // with another tunnel
+			std::string GetTrackerAnnounce (size_t id) const;
+			size_t GetNumTrackers () const;
+			bool IsTrackerUsed (size_t id, const Torrent& torrent) const; // common or torrent's own
 			int AddTracker (std::string_view announce, bool isCommon); // tarckerID or -1 if not inserted
 			std::shared_ptr<Torrent> FindTorrent (const Torrent::InfoHash& infoHash) const;
 			std::shared_ptr<Torrent> FindTorrentByID (int id) const;
@@ -140,7 +149,7 @@ namespace torrents
 			void SendDHTPingQuery (const i2p::data::IdentHash& toIdent, uint16_t toPort);
 			std::pair<uint16_t, uint16_t> GetDHTPorts () const { return { m_DHT ? m_DHT->GetPort () : 0, m_DHT ? m_DHT->GetRPort () : 0 }; }
 			bool SupportsDHT () const { return (bool)m_DHT; }
-			const std::unique_ptr<TorrentsDHT>& GetDHT () const { return m_DHT; }
+			const std::shared_ptr<TorrentsDHT>& GetDHT () const { return m_DHT; }
 			void StartDHT ();
 			void StopDHT ();
 			bool SupportsWeb () const { return m_Web; }
@@ -164,6 +173,9 @@ namespace torrents
 			void VerifyAndCompleteTorrent (std::shared_ptr<Torrent> torrent);
 			void StopTorrent (std::shared_ptr<Torrent> torrent);
 			void StartTorrent (std::shared_ptr<Torrent> torrent);
+			int FindTracker (const i2p::http::URL& url) const; // -1 if not found, m_TrackersMutex must be locked
+			void ApplyTrackers ();
+			std::array<int, 4> GetTunnelNumbers () const; // inbound and outbound length, inbound and outbound quantity
 			bool RequestTracker (size_t trackerID, std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event);
 			void RequestTorrentTrackers (std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event);
 			void TrackerRequestSent (const boost::beast::error_code& ecode, size_t bytes_transferred,
@@ -211,7 +223,12 @@ namespace torrents
 
 			std::string m_Name, m_DHTFileName, m_PeerID; // 20 characters
 			std::filesystem::path m_TorrentsDir;
-			std::vector<TrackerInfo> m_Trackers;
+			std::shared_ptr<TorrentsSettings> m_Settings;
+			bool m_CanAddTorrents = true;
+			std::vector<TrackerInfo> m_Trackers; // index is tracker ID, never remove
+			mutable std::mutex m_TrackersMutex;
+			bool m_AreTrackersFromSettings = false;
+			std::array<int, 4> m_TunnelNumbers {}; // of settings, used by the tunnel pool
 			std::map<Torrent::InfoHash, std::shared_ptr<Torrent> > m_Torrents;
 			std::map<int, std::weak_ptr<Torrent> > m_TorrentsByID;
 			mutable std::mutex m_TorrentsMutex;
@@ -220,7 +237,8 @@ namespace torrents
 			DiskIOService m_DiskIOService;
 			std::unordered_map<uint32_t, std::tuple<size_t, uint16_t, std::weak_ptr<Torrent>, uint64_t > > m_DatragramTrackerTransactions;
 			// transactionID->(trackerID, from_port, torrent, timestamp monotonic milliseconds)
-			std::unique_ptr<TorrentsDHT> m_DHT;
+			std::shared_ptr<TorrentsDHT> m_DHT; // switched in the service thread
+			std::atomic<bool> m_IsStopped { false }; // DHT must not be started anymore
 			bool m_Web;
 			// verifying
 			mutable std::mutex m_VerificationMutex; // for everything below

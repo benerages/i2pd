@@ -1097,7 +1097,10 @@ namespace torrents
 	{
 		m_DHTUpdateCheckTimer.cancel ();
 		m_DHTUpdateCheckTimer.expires_after (std::chrono::seconds (DHT_UPDATE_CHECK_INTERVAL));
-		m_DHTUpdateCheckTimer.async_wait (std::bind_front(&TorrentsDHT::HandleDHTUpdateCheckTimer, this));
+		m_DHTUpdateCheckTimer.async_wait ([dht = weak_from_this ()](const boost::system::error_code& ecode)
+			{
+				if (auto s = dht.lock ()) s->HandleDHTUpdateCheckTimer (ecode); // DHT might be switched off already
+			});
 	}
 
 	void TorrentsDHT::HandleDHTUpdateCheckTimer (const boost::system::error_code& ecode)
@@ -1118,7 +1121,10 @@ namespace torrents
 	{
 		m_DHTExpirationCheckTimer.cancel ();
 		m_DHTExpirationCheckTimer.expires_after (std::chrono::seconds (DHT_EXPIRATION_CHECK_INTERVAL));
-		m_DHTExpirationCheckTimer.async_wait (std::bind_front(&TorrentsDHT::HandleDHTExpirationCheckTimer, this));
+		m_DHTExpirationCheckTimer.async_wait ([dht = weak_from_this ()](const boost::system::error_code& ecode)
+			{
+				if (auto s = dht.lock ()) s->HandleDHTExpirationCheckTimer (ecode); // DHT might be switched off already
+			});
 	}
 
 	void TorrentsDHT::HandleDHTExpirationCheckTimer (const boost::system::error_code& ecode)
@@ -1179,7 +1185,10 @@ namespace torrents
 	{
 		m_DHTSendPingCheckTimer.cancel ();
 		m_DHTSendPingCheckTimer.expires_after (std::chrono::seconds (DHT_SEND_PING_CHECK_INTERVAL));
-		m_DHTSendPingCheckTimer.async_wait (std::bind_front(&TorrentsDHT::HandleDHTSendPingCheckTimer, this));
+		m_DHTSendPingCheckTimer.async_wait ([dht = weak_from_this ()](const boost::system::error_code& ecode)
+			{
+				if (auto s = dht.lock ()) s->HandleDHTSendPingCheckTimer (ecode); // DHT might be switched off already
+			});
 	}
 
 	void TorrentsDHT::HandleDHTSendPingCheckTimer (const boost::system::error_code& ecode)
@@ -1201,7 +1210,10 @@ namespace torrents
 	{
 		m_DHTQueryExpirationCheckTimer.cancel ();
 		m_DHTQueryExpirationCheckTimer.expires_after (std::chrono::seconds (DHT_QUERY_EXPIRATION_CHECK_INTERVAL));
-		m_DHTQueryExpirationCheckTimer.async_wait (std::bind_front(&TorrentsDHT::DHTQueryExpirationCheckTimer, this));
+		m_DHTQueryExpirationCheckTimer.async_wait ([dht = weak_from_this ()](const boost::system::error_code& ecode)
+			{
+				if (auto s = dht.lock ()) s->DHTQueryExpirationCheckTimer (ecode); // DHT might be switched off already
+			});
 	}
 
 	void TorrentsDHT::DHTQueryExpirationCheckTimer (const boost::system::error_code& ecode)

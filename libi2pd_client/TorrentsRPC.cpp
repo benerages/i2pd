@@ -43,11 +43,14 @@ namespace torrents
 {
 #ifdef JSON_SUPPORTED
 
+	static constexpr std::string_view SETTINGS_NOT_SAVED = "settings can't be saved, see the log of i2pd";
+
 	class JSONRPCHandler
 	{
 		public:
 
-			JSONRPCHandler (std::shared_ptr<TorrentsTunnel> tunnel): m_Tunnel (tunnel) {};
+			JSONRPCHandler (std::shared_ptr<TorrentsTunnel> tunnel, bool isAuthRequired, bool isFromWebUI):
+				m_Tunnel (tunnel), m_IsAuthRequired (isAuthRequired), m_IsFromWebUI (isFromWebUI) {};
 
 			std::string HandleRequest (std::string_view request);
 
@@ -79,10 +82,14 @@ namespace torrents
 			std::string HandleTorrentSet (boost::json::object&& jsonRequest);
 			std::string HandleTorrentReannounce (boost::json::object&& jsonRequest);
 			std::string HandleDHTStats (boost::json::object&& jsonRequest);
+			std::string HandleSettingsGet (boost::json::object&& jsonRequest);
+			std::string HandleSettingsSet (boost::json::object&& jsonRequest);
+			boost::json::object GetReadOnlySettings () const; // name -> reason
 
 		private:
 
 			std::shared_ptr<TorrentsTunnel> m_Tunnel;
+			bool m_IsAuthRequired, m_IsFromWebUI;
 	};
 
 	std::string JSONRPCHandler::SuccessResponse (int64_t tag, boost::json::object&& arguments)
@@ -140,7 +147,9 @@ namespace torrents
 			{ "session-stats", &JSONRPCHandler::HandleSessionStats },
 			{ "torrent-set", &JSONRPCHandler::HandleTorrentSet },
 			{ "torrent-reannounce", &JSONRPCHandler::HandleTorrentReannounce },
-			{ "dht-stats", &JSONRPCHandler::HandleDHTStats }
+			{ "dht-stats", &JSONRPCHandler::HandleDHTStats },
+			{ "i2pd-settings-get", &JSONRPCHandler::HandleSettingsGet },
+			{ "i2pd-settings-set", &JSONRPCHandler::HandleSettingsSet }
 		};
 
 		try
@@ -190,7 +199,8 @@ namespace torrents
 		response["config-dir"] = i2p::fs::GetUTF8DataDir(); // TODO:
 		response["default-trackers"] = "";
 
-		response["dht-enabled"] = m_Tunnel->SupportsDHT ();
+		// StartDHT and StopDHT are asynchronous
+		response["dht-enabled"] = m_Tunnel->GetSettings () ? m_Tunnel->GetSettings ()->IsDHTEnabled () : m_Tunnel->SupportsDHT ();
 		response["download-dir"] = m_Tunnel->GetTorrentsDir ().string ();
 		std::error_code spaceEc;
 		auto spaceInfo = std::filesystem::space (m_Tunnel->GetTorrentsDir (), spaceEc);
@@ -245,6 +255,12 @@ namespace torrents
 		if (arguments.contains ("dht-enabled"))
 		{
 			auto dhtEnabled = arguments.at ("dht-enabled").as_bool ();
+			if (auto settings = m_Tunnel->GetSettings ())
+			{
+				TorrentsSettings::Errors errors;
+				if (dhtEnabled != settings->IsDHTEnabled () && !settings->Set ({{ "dht-enabled", dhtEnabled }}, errors))
+					return ErrorResponse (GetTag (jsonRequest), SETTINGS_NOT_SAVED);
+			}
 			if (dhtEnabled)
 				m_Tunnel->StartDHT ();
 			else
@@ -253,8 +269,55 @@ namespace torrents
 		return SuccessResponse (GetTag (jsonRequest), std::move (response));
 	}
 
+	boost::json::object JSONRPCHandler::GetReadOnlySettings () const
+	{
+		boost::json::object readOnly;
+		if (!m_IsAuthRequired)
+			readOnly["data-directory"] = "Set rpcauth = true in tunnels.conf to change this in the browser.";
+		if (m_Tunnel->AreKeysShared ())
+			for (std::string_view name: { "inbound-quantity", "outbound-quantity", "inbound-length", "outbound-length", "i2cp-options" })
+				readOnly[name] = "Another tunnel uses the same keys. Change this in tunnels.conf.";
+		return readOnly;
+	}
+
+	std::string JSONRPCHandler::HandleSettingsGet (boost::json::object&& jsonRequest)
+	{
+		auto settings = m_Tunnel->GetSettings ();
+		if (!settings) return ErrorResponse (GetTag (jsonRequest), "settings are not available");
+		auto response = settings->Get ();
+		response["read-only"] = GetReadOnlySettings ();
+		return SuccessResponse (GetTag (jsonRequest), std::move (response));
+	}
+
+	std::string JSONRPCHandler::HandleSettingsSet (boost::json::object&& jsonRequest)
+	{
+		auto settings = m_Tunnel->GetSettings ();
+		if (!settings) return ErrorResponse (GetTag (jsonRequest), "settings are not available");
+		if (!m_IsAuthRequired && !m_IsFromWebUI)
+			return ErrorResponse (GetTag (jsonRequest), "settings can only be changed with rpcauth or in web UI");
+		auto arguments = jsonRequest.at ("arguments").as_object ();
+		TorrentsSettings::Errors errors;
+		for (const auto& it: GetReadOnlySettings ())
+			if (arguments.contains (it.key ()))
+				errors.emplace (it.key (), it.value ().as_string ());
+		if (errors.empty () && settings->Set (arguments, errors))
+		{
+			m_Tunnel->ApplySettings ();
+			return HandleSettingsGet (std::move (jsonRequest));
+		}
+		if (errors.empty ()) return ErrorResponse (GetTag (jsonRequest), SETTINGS_NOT_SAVED);
+		boost::json::object fields;
+		for (const auto& it: errors)
+			fields[it.first] = it.second;
+		boost::json::object response {{ "result", "invalid settings" }, { "arguments", {{ "errors", std::move (fields) }} }};
+		if (auto tag = GetTag (jsonRequest)) response["tag"] = tag;
+		return boost::json::serialize (response);
+	}
+
 	std::string JSONRPCHandler::HandleTorrentAdd (boost::json::object&& jsonRequest)
 	{
+		if (!m_Tunnel->CanAddTorrents ())
+			return ErrorResponse (GetTag (jsonRequest), "data directory is not available");
 		auto arguments = jsonRequest.at ("arguments").as_object ();
 		std::shared_ptr<Torrent> torrent; int id = 0;
 		if (arguments.contains ("metainfo"))
@@ -634,7 +697,7 @@ namespace torrents
 		boost::json::array trackers;
 		for (size_t i = 0; i < m_Tunnel->GetNumTrackers (); i++)
 		{
-			if (torrent->GetNextTrackerRequestTime (i))
+			if (torrent->GetNextTrackerRequestTime (i) && m_Tunnel->IsTrackerUsed (i, *torrent))
 			{
 				boost::json::object tracker;
 				tracker["id"] = i;
@@ -653,7 +716,7 @@ namespace torrents
 		auto tsSinceEpoch = i2p::util::GetMillisecondsSinceEpoch ();
 		for (size_t i = 0; i < m_Tunnel->GetNumTrackers (); i++)
 		{
-			if (torrent->GetNextTrackerRequestTime (i))
+			if (torrent->GetNextTrackerRequestTime (i) && m_Tunnel->IsTrackerUsed (i, *torrent))
 			{
 				boost::json::object tracker;
 				tracker["id"] = i;
@@ -846,41 +909,42 @@ namespace torrents
 	std::string JSONRPCHandler::HandleDHTStats (boost::json::object&& jsonRequest)
 	{
 		boost::json::object response;
-		bool isDHTSupported = m_Tunnel->SupportsDHT ();
+		bool isDHTSupported = false, torrentHashesRequested = false;
+		if (jsonRequest.contains ("arguments"))
+		{
+			auto arguments = jsonRequest.at ("arguments").as_object ();
+			if (arguments.contains ("fields"))
+			{
+				auto fields = arguments.at ("fields").as_array ();
+				torrentHashesRequested = std::find (fields.begin(), fields.end(), "torrentHashes") != fields.end ();
+			}
+		}
+		size_t numNodes = 0, numBuckets = 0, numTorrents = 0, numHeardFrom = 0, numFailedPeers = 0;
+		std::list<Torrent::InfoHash> infoHashes;
+		// DHT might be switched on or off, so it's used in the tunnel's thread only
+		boost::asio::post (m_Tunnel->GetService (),
+			boost::asio::use_future ([this, &isDHTSupported, &numNodes, &numBuckets, &numTorrents,
+				&numHeardFrom, &numFailedPeers, &infoHashes, torrentHashesRequested ]()
+			{
+				const auto& dht = m_Tunnel->GetDHT ();
+				if (dht)
+				{
+					isDHTSupported = true;
+					numNodes = dht->GetNumNodes ();
+					numBuckets = dht->GetNumBuckets ();
+					numTorrents = dht->GetNumTorrents ();
+					numHeardFrom = dht->GetNumHeardFrom ();
+					numFailedPeers = dht->GetNumFailedPeers ();
+					if (torrentHashesRequested && numTorrents)
+					{
+						for (const auto& [infoHash, torrent]: dht->GetTorrents ())
+							infoHashes.push_back (infoHash);
+					}
+				}
+			})).wait ();
 		response["supported"] = isDHTSupported;
 		if (isDHTSupported)
 		{
-			bool torrentHashesRequested = false;
-			if (jsonRequest.contains ("arguments"))
-			{
-				auto arguments = jsonRequest.at ("arguments").as_object ();
-				if (arguments.contains ("fields"))
-				{
-					auto fields = arguments.at ("fields").as_array ();
-					torrentHashesRequested = std::find (fields.begin(), fields.end(), "torrentHashes") != fields.end ();
-				}
-			}
-			size_t numNodes = 0, numBuckets = 0, numTorrents = 0, numHeardFrom = 0, numFailedPeers = 0;
-			std::list<Torrent::InfoHash> infoHashes;
-			boost::asio::post (m_Tunnel->GetService (),
-				boost::asio::use_future ([this, &numNodes, &numBuckets, &numTorrents,
-					&numHeardFrom, &numFailedPeers, &infoHashes, torrentHashesRequested ]()
-				{
-					const auto& dht = m_Tunnel->GetDHT ();
-					if (dht)
-					{
-						numNodes = dht->GetNumNodes ();
-						numBuckets = dht->GetNumBuckets ();
-						numTorrents = dht->GetNumTorrents ();
-						numHeardFrom = dht->GetNumHeardFrom ();
-						numFailedPeers = dht->GetNumFailedPeers ();
-						if (torrentHashesRequested && numTorrents)
-						{
-							for (const auto& [infoHash, torrent]: dht->GetTorrents ())
-								infoHashes.push_back (infoHash);
-						}
-					}
-				})).wait ();
 			response["numNodes"] = numNodes;
 			response["numBuckets"] = numBuckets;
 			response["numTorrents"] = numTorrents;
@@ -903,13 +967,18 @@ namespace torrents
 		if (arguments.contains ("trackerAdd"))
 		{
 			auto trackers = arguments.at ("trackerAdd").as_array ();
-			for (auto it: trackers)
+			auto settings = m_Tunnel->GetSettings ();
+			for (const auto& it: trackers)
 			{
-				boost::asio::post (m_Tunnel->GetService (),
-					boost::asio::use_future ([this, announce = it.as_string ()]()
-					{
-						m_Tunnel->AddTracker (announce, true);
-					})).wait ();
+				std::string announce (it.as_string ());
+				if (settings)
+				{
+					if (!settings->AddOpenTracker (announce))
+						return ErrorResponse (GetTag (jsonRequest), "tracker can't be added");
+					m_Tunnel->ApplySettings ();
+				}
+				else
+					m_Tunnel->AddTracker (announce, true);
 			}
 		}
 		boost::json::object response; // always empty
@@ -1145,7 +1214,7 @@ namespace torrents
 							HeaderValue (request, "Origin").empty () && HeaderValue (request, "Sec-Fetch-Site").empty ()))
 						{
 
-							JSONRPCHandler jsonHandler (tunnel);
+							JSONRPCHandler jsonHandler (tunnel, authRequired, fromWebUI);
 							auto response = jsonHandler.HandleRequest (request.body ());
 							if (!response.empty ())
 								SendResponse (boost::beast::http::status::ok, response);
@@ -1227,22 +1296,6 @@ namespace torrents
 				if (ecode)
 					LogPrint (eLogWarning, "TorrentsRPC: Failed to send redirect: ", ecode.message ());
 			});
-	}
-
-	static std::filesystem::path NormalizeDir (const std::filesystem::path& dir)
-	{
-		std::error_code ec;
-		auto p = std::filesystem::weakly_canonical (dir, ec);
-		if (ec) return {};
-		p = p.lexically_normal ();
-		if (!p.has_filename ()) p = p.parent_path (); // strip trailing separator
-		return p;
-	}
-
-	static bool IsSameOrSubPath (const std::filesystem::path& p, const std::filesystem::path& base)
-	{
-		auto [ip, ib] = std::mismatch (p.begin (), p.end (), base.begin (), base.end ());
-		return ib == base.end ();
 	}
 
 	// The <datadir>/torrents/web override must not overlap any torrent download tree,

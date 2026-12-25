@@ -33,9 +33,10 @@ Synced with upstream `PurpleI2P/i2pd` (`openssl` branch) plus:
   * **Address Book (`/?page=addressbook`):** all hosts in alphabetical order with an A–Z index, search by name or b32 address, a *Newest* view of hosts added by subscription updates, jump links or lookups, and subscription management like the Java console: add or remove `http://….i2p` hosts.txt URLs (stored in `<datadir>/addressbook/console-subscriptions.txt`) and fetch one now.
   * **Live Log Viewer (`/?page=logs`)** with severity and text filtering, **POST + single-use CSRF token** router commands (including NetDB reseed & confirmation dialogs), and reverse-proxy-safe `Connection: close` / `Content-Length` headers and Torrents Web UI links.
 * **Modern Offline Torrents Web UI & Password Utility**
-  * Zero-dependency dark/light Web UI (system theme without a flash, native `<dialog>` modals, phone-friendly selection bar) bundled directly into `/usr/share/i2pd/torrents/web/` (overridable via `<datadir>/torrents/web`, which is ignored when it overlaps a torrents download directory), with no external CDNs or network leaks.
-  * Drag-and-drop `.torrent` uploads, multi-line Magnet/InfoHash modal, search & status filters, bulk actions (*Start / Pause / Verify / Reannounce / Copy Magnet / Delete*), tabbed details drawer (interactive Bar/Grid piece map, Files, Peers, Trackers + Add Tracker), and real disk free-space reporting.
-  * **Password-manager & BitTorrent-client compatible auth:** standards-compliant `<form>` Sign-In modal (`autocomplete="username"` / `autocomplete="current-password"` for Bitwarden, KeePassXC, 1Password, and browser managers) that exchanges the password once for an HttpOnly session cookie, constant-time HTTP Basic Auth (`CRYPTO_memcmp`), optional salted `sha256:<salt>:<hash>` passwords in `tunnels.conf`, built-in offline **RPC / Pass** generator modal, and cross-origin CSRF protection.
+  * Zero-dependency dark/light Web UI (system theme without a flash, a piece map in every row, cards on phones) bundled directly into `/usr/share/i2pd/torrents/web/` (overridable via `<datadir>/torrents/web`, which is ignored when it overlaps a torrents download directory), with no external CDNs or network leaks.
+  * Drag-and-drop `.torrent` uploads, adding several magnet links or info hashes at once, search & status filters, bulk actions (*Start / Pause / Verify / Reannounce / Copy Magnet / Delete*), tabbed details drawer (interactive Bar/Grid piece map, Files, Peers, Trackers + Add Tracker), and real disk free-space reporting.
+  * **Password-manager & BitTorrent-client compatible auth:** separate sign-in page with an ordinary `<form>` (`autocomplete="username"` / `autocomplete="current-password"` for Bitwarden, KeePassXC, 1Password, and browser managers) that exchanges the password once for an HttpOnly session cookie, constant-time HTTP Basic Auth (`CRYPTO_memcmp`), optional salted `sha256:<salt>:<hash>` passwords in `tunnels.conf`, an offline password generator in the settings, and cross-origin CSRF protection. The page uses neither `<dialog>` nor popovers, Bitwarden reports pages which cover its menu with them.
+  * **Settings like in I2PSnark:** data directory, DHT, tracker list with standard and open trackers, number and length of tunnels, I2CP options, theme, refresh interval, torrents per page, smart sorting and collapsible panels. Most of them act at once, without a restart.
 * **Torrents Memory Usage Fix**
   * Releases buffers of abandoned incomplete torrent pieces and prioritizes partially downloaded pieces to prevent unbounded memory growth.
 
@@ -136,7 +137,7 @@ rpcpass = sha256:<salt>:<64-hex-sha256>
 ```
 
 * Open `http://127.0.0.1:9091/web/` in your browser (visiting `/web` redirects automatically to `/web/`).
-* `rpcpass` accepts either a plaintext password or a salted SHA-256 hash (`sha256:<salt>:<hex>` where `hash = SHA256(salt + password)`). You can generate a ready-to-paste `tunnels.conf` snippet offline using the **RPC / Pass** button inside the Web UI, or from the shell:
+* `rpcpass` accepts either a plaintext password or a salted SHA-256 hash (`sha256:<salt>:<hex>` where `hash = SHA256(salt + password)`). You can generate a ready-to-paste `tunnels.conf` snippet offline in the Web UI under **Settings > Access**, or from the shell:
   ```bash
   SALT=$(openssl rand -hex 8)
   PASS="your-strong-password"
@@ -145,7 +146,10 @@ rpcpass = sha256:<salt>:<64-hex-sha256>
 * External Transmission-compatible clients (`transmission-remote`, `transgui`, `tremc`, Sonarr/Radarr) connect to `http://127.0.0.1:9091/rpc` using standard HTTP Basic Auth with your username and plaintext password.
 * Behind a reverse proxy set `trustedproxies` in the `[http]` section of `i2pd.conf` to the proxy's address or network (e.g. `trustedproxies = 127.0.0.1`) and let the proxy send `X-Forwarded-For`. Otherwise all users share one login lockout, in the Web Console as well as in the torrents RPC: 10 wrong passwords from anyone lock everybody out for 5 minutes.
 * The Web UI signs in through `<rpc path>/session` and then uses an HttpOnly session cookie; sign-in sessions are kept in memory, so restarting i2pd signs browsers out.
-* A custom UI placed in `<datadir>/torrents/web` must work under the same strict CSP: no inline `<script>`, `style="..."` attributes or `on*=` handlers, and no `innerHTML` with strings.
+* Values changed under **Settings** go before those in `tunnels.conf`. They are stored in `<datadir>/torrents-settings/<section>.json`; `tunnels.conf` itself is never changed. *Reset* next to a value goes back to `tunnels.conf` or the default, deleting the file resets everything.
+* A new data directory and I2CP options are used after a restart of i2pd. Existing files are not moved. The data directory can only be changed with `rpcauth = true`, and the user `i2pd` must be able to write there. With Docker the folder must also be mounted into the container.
+* Number and length of tunnels and I2CP options are read-only if another tunnel uses the same `keys`.
+* A custom UI placed in `<datadir>/torrents/web` goes before the bundled one file by file. Copy all files, including `login.html`, `login.js` and `settings.js`, otherwise files of different versions are mixed after an update. It must work under the same strict CSP: no inline `<script>`, `style="..."` attributes or `on*=` handlers, and no `innerHTML` with strings.
 
 ---
 

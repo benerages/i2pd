@@ -28,16 +28,20 @@ namespace i2p
 namespace torrents
 {
 	TorrentsTunnel::TorrentsTunnel (std::string_view name, std::shared_ptr<i2p::client::ClientDestination> localDestination,
-		std::string_view torrentsDir, std::string_view trackers, bool dht, std::string_view dhtFileName, bool web):
+		std::string_view torrentsDir, std::string_view trackers, bool dht, std::string_view dhtFileName, bool web,
+		std::shared_ptr<TorrentsSettings> settings):
 		i2p::client::I2PService (localDestination), m_Name (name), m_DHTFileName (dhtFileName), m_PeerID ("-I2PD-"),
-		m_TorrentsDir (torrentsDir), m_TrackerRequestsCheckTimer (GetService ()),
+		m_TorrentsDir (torrentsDir), m_Settings (settings), m_TrackerRequestsCheckTimer (GetService ()),
 		m_KeepAliveCheckTimer (GetService ()), m_ReconnectCheckTimer (GetService ()),
 		m_TorrentsStatusUpdateTimer (GetService ()), m_Web (web)
 	{
 		if (localDestination)
 			m_PeerID += localDestination->GetIdentHash ().ToBase64 ();
 		m_PeerID.resize (20, '0');
-		if (!trackers.empty ())
+		if (m_Settings) m_TunnelNumbers = GetTunnelNumbers ();
+		if (m_Settings && m_Settings->AreTrackersChanged ())
+			ApplyTrackers ();
+		else if (!trackers.empty ())
 		{
 			// parse param
 			std::vector<std::string> trackersList;
@@ -64,12 +68,13 @@ namespace torrents
 				m_Trackers.emplace_back (TrackerInfo{ it.second, true, 0, 0, 0 });
 		}
 		if (dht)
-			m_DHT = std::make_unique<TorrentsDHT>(*this, TORRENT_PORT + (localDestination ? localDestination->GetRng()() % (65535 - TORRENT_PORT - 1) : 1), m_DHTFileName);
+			m_DHT = std::make_shared<TorrentsDHT>(*this, TORRENT_PORT + (localDestination ? localDestination->GetRng()() % (65535 - TORRENT_PORT - 1) : 1), m_DHTFileName);
 	}
 
 	void TorrentsTunnel::Start ()
 	{
 		i2p::client::I2PService::Start ();
+		m_IsStopped = false;
 		{
 			std::lock_guard<std::mutex> l(m_VerificationMutex);
 			m_IsVerificationStopped = false;
@@ -88,8 +93,20 @@ namespace torrents
 
 		Accept ();
 
-		if (!m_TorrentsDir.empty() && std::filesystem::exists (m_TorrentsDir) &&
-			std::filesystem::is_directory (m_TorrentsDir))
+		std::error_code dirEc;
+		std::filesystem::directory_iterator (m_TorrentsDir, dirEc);
+		if (dirEc)
+		{
+			LogPrint (eLogError, "TorrentsTunnel: Can't read torrents dir ", m_TorrentsDir, ": ", dirEc.message ());
+			if (m_Settings)
+			{
+				m_Settings->AddProblem ("The data directory " + m_TorrentsDir.string () + " was not available when i2pd started, "
+					"so no torrents are loaded. Make it available and restart i2pd.");
+				// e.g. disk is not mounted. Don't write to the directory below
+				if (m_Settings->IsDataDirChanged ()) m_CanAddTorrents = false;
+			}
+		}
+		else
 		{
 			// .torrent files first
 			for (const auto& it: std::filesystem::directory_iterator (m_TorrentsDir))
@@ -109,7 +126,32 @@ namespace torrents
 
 	void TorrentsTunnel::Stop ()
 	{
-		if (m_DHT) m_DHT->Stop ();
+		m_IsStopped = true;
+		auto& service = GetService ();
+		if (!service.stopped () && !service.get_executor ().running_in_this_thread ())
+		{
+			// DHT might be used or switched there right now. See ClientDestination::Stop.
+			// Deleted there as well, an expired timer might still wait for the thread when the tunnel is deleted
+			auto done = std::make_shared<std::promise<void> >();
+			auto future = done->get_future ();
+			boost::asio::post (service, [this, tunnel = weak_from_this (), done]()
+				{
+					auto s = tunnel.lock ();
+					if (s && m_DHT)
+					{
+						m_DHT->Stop ();
+						m_DHT = nullptr;
+					}
+					done->set_value ();
+				});
+			if (future.wait_for (std::chrono::seconds (STOP_DHT_TIMEOUT)) != std::future_status::ready)
+				LogPrint (eLogError, "TorrentsTunnel: DHT didn't stop in ", STOP_DHT_TIMEOUT, " seconds");
+		}
+		else if (m_DHT)
+		{
+			m_DHT->Stop ();
+			m_DHT = nullptr;
+		}
 		auto localDestination = GetLocalDestination ();
 		if (localDestination)
 		{
@@ -859,16 +901,19 @@ namespace torrents
 
 	void TorrentsTunnel::RequestTorrentTrackers (std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event)
 	{
-		for (size_t i = 0; i < m_Trackers.size (); i++)
+		for (size_t i = 0; i < GetNumTrackers (); i++)
 			RequestTracker (i, torrent, event);
 	}
 
 	bool TorrentsTunnel::RequestTracker (size_t trackerID, std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event)
 	{
-		if (!torrent || trackerID >= m_Trackers.size() ||
-			(!std::get<1>(m_Trackers[trackerID]) && std::get<0>(m_Trackers[trackerID]).host != i2p::http::URL (torrent->GetAnnounce ()).host)) // not common tracker or with torrent's announce
-			return false;
-		i2p::http::URL reqURL = std::get<0>(m_Trackers[trackerID]);
+		if (!torrent) return false;
+		if (!IsTrackerUsed (trackerID, *torrent)) return false;
+		i2p::http::URL reqURL;
+		{
+			std::lock_guard<std::mutex> l(m_TrackersMutex);
+			reqURL = std::get<0>(m_Trackers[trackerID]);
+		}
 		if (!reqURL.host.ends_with (".i2p"))
 		{
 			LogPrint (eLogWarning, "TorrentsTunnel: Non-I2P address ", reqURL.host, " for torrent ", torrent->GetName ());
@@ -877,18 +922,27 @@ namespace torrents
 		if (reqURL.schema == "udp")
 		{
 			auto ts = i2p::util::GetMonotonicMilliseconds ();
-			auto& [announce, common, connectionID, expiration, fromPort] = m_Trackers[trackerID];
-			if (connectionID && ts <= expiration)
-				SendAnnounceToDatagramTracker (trackerID, connectionID, torrent, reqURL.host, reqURL.port, fromPort, event);
-			else
+			uint64_t currentConnectionID = 0; uint16_t currentFromPort = 0;
+			bool connect = false;
 			{
-				if (!expiration || ts >= expiration) // don't connect if pending connection
+				std::lock_guard<std::mutex> l(m_TrackersMutex);
+				auto& [announce, common, connectionID, expiration, fromPort] = m_Trackers[trackerID];
+				if (connectionID && ts <= expiration)
+				{
+					currentConnectionID = connectionID;
+					currentFromPort = fromPort;
+				}
+				else if (!expiration || ts >= expiration) // don't connect if pending connection
 				{
 					connectionID = 0;
 					expiration = ts + DATAGRAM_TRACKER_TRANSACTION_TIMEOUT;
-					ConnectToDatagramTracker (trackerID, reqURL.host, reqURL.port);
+					connect = true;
 				}
 			}
+			if (currentConnectionID)
+				SendAnnounceToDatagramTracker (trackerID, currentConnectionID, torrent, reqURL.host, reqURL.port, currentFromPort, event);
+			else if (connect)
+				ConnectToDatagramTracker (trackerID, reqURL.host, reqURL.port);
 			return true;
 		}
 		std::map<std::string, std::string> params;
@@ -1046,15 +1100,16 @@ namespace torrents
 						it++;
 				}
 			}
+			auto numTrackers = GetNumTrackers ();
 			auto torrents = GetTorrents ();
 			for (const auto& torrent: torrents)
 			{
 				if (!torrent->IsStopped ())
 				{
-					for (size_t i = 0; i < m_Trackers.size (); i++)
+					for (size_t i = 0; i < numTrackers; i++)
 					{
-						if (!torrent->GetNextTrackerRequestTime (i) &&  // first time
-							(std::get<1>(m_Trackers[i]) || torrent->GetAnnounceTrackerID () == (int)i))
+						if (!IsTrackerUsed (i, *torrent)) continue;
+						if (!torrent->GetNextTrackerRequestTime (i)) // first time
 						{
 							auto initialInterval = GetLocalDestination ()->GetRng()() %
 								(TRACKER_INITIAL_REQUEST_INTERVAL_VARIANCE*(torrents.size ()/TRACKER_INITIAL_REQUEST_BATCH_SIZE + 1));
@@ -1311,6 +1366,7 @@ namespace torrents
 			LogPrint (eLogDebug, "TorrentsTunnel: Datagram tracker connection lifetime set to ", lifetime/1000, " seconds");
 		}
 		auto [trackerID, fromPort, torrent, ts] = it->second;
+		std::lock_guard<std::mutex> l(m_TrackersMutex);
 		if (trackerID < m_Trackers.size ())
 		{
 			auto& [announce, common, connID, connExpiration, connFromPort] = m_Trackers[trackerID];
@@ -1404,22 +1460,9 @@ namespace torrents
 			LogPrint (eLogInfo, "TorrentsTunnel: Non-I2P address ", reqURL.host, " in tracker announce");
 			return -1;
 		}
-		auto reqAddr = i2p::client::context.GetAddressBook ().GetAddress (reqURL.host);
-		if (reqAddr)
-		{
-			auto it = std::find_if (m_Trackers.begin (), m_Trackers.end (),
-				[host = std::string_view (reqURL.host), reqAddr](const TrackerInfo& tracker)
-				{
-					const auto& url = std::get<0>(tracker);
-					if (url.host == host) return true;
-					auto addr = i2p::client::context.GetAddressBook ().GetAddress (url.host);
-					if (!addr) return false;
-					return *addr == *reqAddr;
-				});
-			if (it != m_Trackers.end ()) // existing
-				return it - m_Trackers.begin();
-		}
-
+		std::lock_guard<std::mutex> l(m_TrackersMutex);
+		int id = FindTracker (reqURL);
+		if (id >= 0) return id; // existing
 		m_Trackers.emplace_back (TrackerInfo{ announce, isCommon, 0, 0, 0 });
 		return m_Trackers.size () - 1;
 	}
@@ -1432,13 +1475,115 @@ namespace torrents
 			});
 	}
 
+	int TorrentsTunnel::FindTracker (const i2p::http::URL& url) const
+	{
+		auto address = i2p::client::context.GetAddressBook ().GetAddress (url.host);
+		auto it = std::find_if (m_Trackers.begin (), m_Trackers.end (),
+			[&url, address](const TrackerInfo& tracker)
+			{
+				const auto& host = std::get<0>(tracker).host;
+				if (host == url.host) return true;
+				if (!address) return false;
+				auto addr = i2p::client::context.GetAddressBook ().GetAddress (host);
+				return addr && *addr == *address;
+			});
+		return it != m_Trackers.end () ? it - m_Trackers.begin () : -1;
+	}
+
+	std::string TorrentsTunnel::GetTrackerAnnounce (size_t id) const
+	{
+		std::lock_guard<std::mutex> l(m_TrackersMutex);
+		return (id < m_Trackers.size ()) ? std::get<0>(m_Trackers[id]).to_string () : "";
+	}
+
+	size_t TorrentsTunnel::GetNumTrackers () const
+	{
+		std::lock_guard<std::mutex> l(m_TrackersMutex);
+		return m_Trackers.size ();
+	}
+
+	bool TorrentsTunnel::IsTrackerUsed (size_t id, const Torrent& torrent) const
+	{
+		std::lock_guard<std::mutex> l(m_TrackersMutex);
+		if (id >= m_Trackers.size ()) return false;
+		return std::get<1>(m_Trackers[id]) || torrent.GetAnnounceTrackerID () == (int)id ||
+			std::get<0>(m_Trackers[id]).host == i2p::http::URL (torrent.GetAnnounce ()).host;
+	}
+
+	void TorrentsTunnel::ApplyTrackers ()
+	{
+		std::vector<i2p::http::URL> urls;
+		if (m_Settings->UseOpenTrackers ())
+			for (const auto& it: m_Settings->GetTrackers ())
+				if (it.open)
+				{
+					i2p::http::URL url (it.announce);
+					if (url.schema == "udp" && !url.port)
+						url.port = DATAGRAM_TRACKER_DEFAULT_PORT;
+					urls.push_back (std::move (url));
+				}
+		// udp goes last and replaces http of the same host
+		std::stable_partition (urls.begin (), urls.end (), [](const auto& it) { return it.schema != "udp"; });
+		std::lock_guard<std::mutex> l(m_TrackersMutex);
+		for (auto& it: m_Trackers)
+			std::get<1>(it) = false; // torrents with this tracker still use it
+		for (auto& it: urls)
+		{
+			int id = FindTracker (it);
+			if (id < 0)
+				m_Trackers.emplace_back (TrackerInfo{ std::move (it), true, 0, 0, 0 });
+			else if (std::get<0>(m_Trackers[id]).to_string () != it.to_string ())
+				m_Trackers[id] = TrackerInfo{ std::move (it), true, 0, 0, 0 };
+			else
+				std::get<1>(m_Trackers[id]) = true;
+		}
+		m_AreTrackersFromSettings = true;
+	}
+
+	bool TorrentsTunnel::AreKeysShared () const
+	{
+		auto localDestination = GetLocalDestination ();
+		return localDestination && localDestination->GetRefCounter () > 1;
+	}
+
+	void TorrentsTunnel::ApplySettings ()
+	{
+		if (!m_Settings) return;
+		if (m_Settings->IsDHTEnabled ())
+			StartDHT ();
+		else
+			StopDHT ();
+		if (m_Settings->AreTrackersChanged () || m_AreTrackersFromSettings)
+			ApplyTrackers ();
+		auto localDestination = GetLocalDestination ();
+		auto numbers = GetTunnelNumbers ();
+		// only if they were changed, the pool might use others because of explicit peers
+		if (numbers != m_TunnelNumbers && localDestination && !AreKeysShared ()) // don't change numbers of another tunnel
+		{
+			localDestination->GetTunnelPool ()->Reconfigure (numbers[0], numbers[1], numbers[2], numbers[3]);
+			m_TunnelNumbers = numbers;
+		}
+	}
+
+	std::array<int, 4> TorrentsTunnel::GetTunnelNumbers () const
+	{
+		return
+		{
+			m_Settings->GetTunnelOption (i2p::client::I2CP_PARAM_INBOUND_TUNNEL_LENGTH),
+			m_Settings->GetTunnelOption (i2p::client::I2CP_PARAM_OUTBOUND_TUNNEL_LENGTH),
+			m_Settings->GetTunnelOption (i2p::client::I2CP_PARAM_INBOUND_TUNNELS_QUANTITY),
+			m_Settings->GetTunnelOption (i2p::client::I2CP_PARAM_OUTBOUND_TUNNELS_QUANTITY)
+		};
+	}
+
 	void TorrentsTunnel::StartDHT ()
 	{
-		boost::asio::post (GetService (), [this]()
+		boost::asio::post (GetService (), [this, tunnel = weak_from_this ()]()
 		{
-			if (!m_DHT)
+			auto s = tunnel.lock ();
+			if (s && !m_DHT && !m_IsStopped)
 			{
-				m_DHT = std::make_unique<TorrentsDHT>(*this, TORRENT_PORT + (GetLocalDestination () ?
+				m_DHT = std::make_shared<TorrentsDHT>(*this, TORRENT_PORT + (GetLocalDestination () ?
 					GetLocalDestination ()->GetRng()() % (65535 - TORRENT_PORT - 1) : 1), m_DHTFileName);
 				m_DHT->Start ();
 			}
@@ -1447,9 +1592,10 @@ namespace torrents
 
 	void TorrentsTunnel::StopDHT ()
 	{
-		boost::asio::post (GetService (), [this]()
+		boost::asio::post (GetService (), [this, tunnel = weak_from_this ()]()
 		{
-			if (m_DHT)
+			auto s = tunnel.lock ();
+			if (s && m_DHT)
 			{
 				m_DHT->Stop ();
 				m_DHT = nullptr;

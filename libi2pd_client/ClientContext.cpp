@@ -6,6 +6,8 @@
 * See full license text in LICENSE file at top of project tree
 */
 
+#include <algorithm>
+#include <array>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -1083,7 +1085,6 @@ namespace client
 					std::string trackers = section.second.get<std::string> (TORRENTS_TUNNEL_TRACKERS, "");
 					i2p::data::SigningKeyType sigType = section.second.get (TORRENTS_TUNNEL_SIGNATURE_TYPE, i2p::data::SIGNING_KEY_TYPE_EDDSA_SHA512_ED25519);
 					if (sigType > i2p::data::SIGNING_KEY_TYPE_REDDSA_SHA512_ED25519) sigType = i2p::data::SIGNING_KEY_TYPE_EDDSA_SHA512_ED25519;
-					bool dht = section.second.get<bool> (TORRENTS_TUNNEL_DHT, true);
 					std::string dhtFileName = section.second.get<std::string> (TORRENTS_TUNNEL_DHT_FILE, "");
 					bool web = section.second.get<bool> (TORRENTS_TUNNEL_WEB, true);
 					if (dhtFileName.empty () && keys.starts_with ("transient"))
@@ -1092,8 +1093,30 @@ namespace client
 						dhtFileName.resize (1); dhtFileName[0] = '\x00';
 					}
 
+					// settings changed in web UI
+					i2p::torrents::TorrentsTunnelConfig config;
+					config.dataDir = torrentsDir;
+					config.trackers = trackers;
+					if (auto dht = section.second.get_optional<bool> (TORRENTS_TUNNEL_DHT)) config.dht = *dht;
+					constexpr std::array tunnelOptions { I2CP_PARAM_INBOUND_TUNNEL_LENGTH, I2CP_PARAM_OUTBOUND_TUNNEL_LENGTH,
+						I2CP_PARAM_INBOUND_TUNNELS_QUANTITY, I2CP_PARAM_OUTBOUND_TUNNELS_QUANTITY };
+					for (const char * option: tunnelOptions)
+						if (auto value = section.second.get_optional<int> (boost::property_tree::ptree::path_type (option, '/')))
+							config.tunnels.emplace (option, *value);
+					auto settings = std::make_shared<i2p::torrents::TorrentsSettings> (i2p::fs::GetDataDir (), name, config);
+
 					// I2CP
 					i2p::util::Mapping options;
+					bool areKeysShared = keys != "transient" && std::count_if (pt.begin (), pt.end (),
+						[&keys](const auto& it) { return it.second.template get<std::string> (TORRENTS_TUNNEL_KEYS, "") == keys; }) > 1;
+					if (!areKeysShared) // don't change options of another tunnel
+					{
+						// first inserted value wins
+						for (const char * option: tunnelOptions)
+							options.Insert (option, std::to_string (settings->GetTunnelOption (option)));
+						for (const auto& it: settings->GetI2CPOptions ())
+							options.Insert (it.first, it.second);
+					}
 					ReadI2CPOptions (section, true, options);
 
 					// Set I2CP name if not set
@@ -1126,7 +1149,8 @@ namespace client
 							localDestination->SetPublic (true);
 					}
 					auto torrentsTunnel = std::make_shared<i2p::torrents::TorrentsTunnel> (name,
-						localDestination, torrentsDir, trackers, dht, dhtFileName, web);
+						localDestination, settings->GetDataDir (), trackers, settings->IsDHTEnabled (), dhtFileName, web, settings);
+					settings->SetActive ();
 					bool inserted = false;
 					{
 						std::lock_guard<std::mutex> lock(m_TunnelsMutex);

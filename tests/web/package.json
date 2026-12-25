@@ -1,0 +1,7 @@
+{
+  "name": "i2pd-torrents-web-tests",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test --test-concurrency=1" },
+  "devDependencies": { "playwright": "^1.66.1" }
+}
