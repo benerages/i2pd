@@ -23,6 +23,7 @@
 #include "Log.h"
 #include "I2PEndian.h"
 #include "Timestamp.h"
+#include "TorrentsLimits.h"
 #include "TorrentsTunnel.h"
 #include "Torrents.h"
 
@@ -378,6 +379,7 @@ namespace torrents
 				return false;
 			}
 		}
+		if (!m_ReadableRootDir.empty ()) SetReadable (m_ReadableRootDir, true);
 		return true;
 	}
 
@@ -395,7 +397,50 @@ namespace torrents
 			LogPrint (eLogError, "Torrents: Can't create empty file ", m_FullFilePath);
 			return false;
 		}
+		if (!m_ReadableRootDir.empty ()) SetReadable (m_ReadableRootDir, true);
 		return true;
+	}
+
+	static void SetReadableByOthers (const std::filesystem::path& path, bool isDir, bool isReadable)
+	{
+		using std::filesystem::perms;
+		std::error_code ec;
+		auto current = std::filesystem::status (path, ec).permissions ();
+		if (ec) return;
+		auto updated = current & ~perms::others_all;
+		if (isReadable)
+		{
+			updated = current | perms::owner_read | perms::group_read | perms::others_read;
+			if (isDir) updated |= perms::owner_exec | perms::group_exec | perms::others_exec;
+		}
+		if (updated == current) return;
+		std::filesystem::permissions (path, updated, ec);
+		if (ec)
+			LogPrint (eLogWarning, "Torrents: Can't change permissions of ", path, " : ", ec.message ());
+	}
+
+	void TorrentFile::SetReadable (const std::filesystem::path& rootDir, bool isReadable)
+	{
+		m_ReadableRootDir = isReadable ? rootDir : std::filesystem::path ();
+		if (m_IsPadding) return;
+		auto rel = m_FullFilePath.lexically_relative (rootDir);
+		if (rel.empty () || *rel.begin () == ".." || *rel.begin () == ".") return; // not there
+		// others might use the root dir for something else, never take it away from them
+		if (isReadable) SetReadableByOthers (rootDir, true, true);
+		auto path = rootDir;
+		std::error_code ec;
+		for (const auto& it: rel.parent_path ())
+		{
+			path /= it;
+			if (std::filesystem::symlink_status (path, ec).type () != std::filesystem::file_type::directory) return; // no links to other places
+			SetReadableByOthers (path, true, isReadable);
+		}
+		for (auto suffix: { "", ".part" })
+		{
+			auto filePath = m_FullFilePath; filePath += suffix;
+			if (std::filesystem::symlink_status (filePath, ec).type () == std::filesystem::file_type::regular)
+				SetReadableByOthers (filePath, false, isReadable);
+		}
 	}
 
 	void TorrentFile::UpdateFullPath (const std::filesystem::path& rootDir)
@@ -704,7 +749,7 @@ namespace torrents
 	}
 
 	Torrent::Torrent ():
-		m_AnnounceTrackerID (-1), m_Length (0), m_PieceLength (0), m_IsComplete (false),
+		m_AnnounceTrackerID (-1), m_Length (0), m_PieceLength (0), m_IsComplete (false), m_IsPrivate (false),
 		m_IsStopped (false), m_IsSingleFile (true), m_HasPaddings (false), m_IsVerifying (false),
 		m_IsQueuedToVerify (false), m_IsVerificationCancelled (false),
 		m_Uploaded (0), m_Downloaded (0), m_NextUpdateStatusTime (0), m_NextUpdateResumeFileTime (),
@@ -827,6 +872,13 @@ namespace torrents
 				}
 				else if (key == "files")
 					return ParseFiles (buf);
+				else if (key == "private") // BEP27
+				{
+					if (buf.empty () || buf.front () != 'i') return 0; // skipped
+					auto [value, l] = ExtractInteger (buf);
+					if (l) m_IsPrivate = value == 1;
+					return l;
+				}
 				else if (key == "meta version")
 				{
 					auto [value, l] = ExtractInteger (buf);
@@ -1807,10 +1859,11 @@ namespace torrents
 		m_NextMsgLength (0), m_MaxNumRequests (MIN_NUM_REQUESTS), m_IsHandshakeSent (false),
 		m_IsEstablished (false), m_IsChoked (true), m_IsRemoteChoked (true),
 		m_IsInterested (false), m_IsRemoteInterested (false), m_LastReceiveTime (0),
-		m_LastSendTime (0), m_NumRequests (0), m_NumPieces (0), m_LastRequestedPieceIndex (-1),
+		m_LastSendTime (0), m_LastRequestTime (0), m_NumRequests (0), m_NumPieces (0), m_LastRequestedPieceIndex (-1),
 		m_RemoteMsgIDUtMetadata (0), m_RemoteMsgIDI2PPEX (0), m_RemoteMsgIDI2PDHT (0),
 		m_IsFast (false), m_SuggestedPieceIndex (-1), m_Downloaded (0), m_Uploaded (0)
 	{
+		m_Limits = GetTorrentsTunnel ()->GetLimits ();
 		ResetStats ();
 	}
 
@@ -1829,6 +1882,8 @@ namespace torrents
 	void PeerConnection::Terminate ()
 	{
 		if (Kill()) return;
+		ForgetRequests ();
+		GetLimits ().Remove (shared_from_this ());
 		if (m_Torrent)
 		{
 			if (m_LastRequestedPieceIndex >= 0) // pending requests by us
@@ -1918,7 +1973,7 @@ namespace torrents
 
 	void PeerConnection::Connect ()
 	{
-		if (m_Torrent && m_Torrent->AddConnection (shared_from_this ()))
+		if (m_Torrent && GetTorrentsTunnel ()->CanConnectToPeer (*m_Torrent, m_Origin) && m_Torrent->AddConnection (shared_from_this ()))
 		{
 			SendHandshakeMsg ();
 			ScheduleHandshakeReceiveTimer ();
@@ -1927,7 +1982,7 @@ namespace torrents
 		else
 		{
 			LogPrint (eLogWarning, "Torrents: Connection with peer ",
-				i2p::data::GetIdentHashAbbreviation (m_Stream->GetRemoteIdentity ()->GetIdentHash ()), " already exists");
+				i2p::data::GetIdentHashAbbreviation (m_Stream->GetRemoteIdentity ()->GetIdentHash ()), " already exists or is not allowed");
 			Terminate ();
 			return;
 		}
@@ -1958,9 +2013,12 @@ namespace torrents
 				LogPrint (eLogInfo, "Torrent: Peer timeout expired");
 				Close (); // Terminate shouldn't be called from IterateHandler directly
 			}
+			else if (!m_IsRemoteChoked && !m_NumPieces && m_IncomingRequestsQueue.empty () &&
+				ts > m_LastRequestTime + UPLOAD_SLOT_IDLE_TIMEOUT && GetLimits ().IsUploadSlotNeeded ())
+				GetLimits ().MakeRoom (shared_from_this ());
 			else if (ts > m_LastSendTime + PEER_KEEP_SEND_INTERVAL)
 			{
-				m_NumRequests = 0; // if we need to send keep-alive, all pending requests are invalid now
+				ForgetRequests (); // if we need to send keep-alive, all pending requests are invalid now
 				bool requested = false;
 				if (!m_Torrent->IsComplete () && m_Torrent->HasIncompletePieces (m_RemoteBitfield))
 				{
@@ -1991,6 +2049,7 @@ namespace torrents
 		else
 		{
 			ResetStats ();
+			ForgetRequests (); // nothing is needed anymore
 			if (m_IsInterested)
 			{
 				m_IsInterested = false;
@@ -2134,11 +2193,8 @@ namespace torrents
 				break;
 				case eMessageTypeInterested:
 					m_IsRemoteInterested = true;
-					if (m_IsRemoteChoked)
-					{
-						m_IsRemoteChoked = false;
-						SendUnchokeMsg ();
-					}
+					if (m_IsRemoteChoked && GetLimits ().RequestUploadSlot (shared_from_this ()))
+						Unchoke ();
 				break;
 				case eMessageTypeNotInterested:
 					HandleNotinterestedMsg ();
@@ -2404,12 +2460,23 @@ namespace torrents
 		WriteToStream (buf, HAVE_NONE_MSG_LENGTH);
 	}
 
+	void PeerConnection::ForgetRequests ()
+	{
+		m_NumRequests = 0;
+		auto numBlocks = m_PaidBlocks.size ();
+		m_PaidBlocks.clear ();
+		GetLimits ().GiveBackDownload (numBlocks*REQUEST_BLOCK_SIZE); // paid when they come anyway
+	}
+
 	void PeerConnection::HandlePieceMsg (const uint8_t * buf, size_t len)
 	{
-		if (len < 8 || !m_IsInterested) return;
+		if (len < 8) return;
 		uint32_t index = bufbe32toh (buf);
 		uint32_t offset = bufbe32toh (buf + 4);
 		len -= 8;
+		if (!m_PaidBlocks.erase ({ index, offset }))
+			GetLimits ().ChargeDownload (len);
+		if (!m_IsInterested) return;
 		if (len && index < m_Torrent->GetNumPieces () && !m_Torrent->IsStopped ())
 		{
 			Piece& piece = m_Torrent->GetPiece (index);
@@ -2499,19 +2566,9 @@ namespace torrents
 				if (s->m_NumPieces > 0) s->m_NumPieces--;
 				if (!ecode && s->m_Stream)
 				{
-					while (!s->m_IncomingRequestsQueue.empty () && s->m_NumPieces < MAX_NUM_PIECES)
-					{
-						const auto& requestedBlock = s->m_IncomingRequestsQueue.front ();
-						if (!s->SendRequestedBlock (requestedBlock) && s->m_IsFast)
-							std::apply (std::bind_front(&PeerConnection::SendRejectRequestMsg, s), requestedBlock); // send reject if failed to send
-						s->m_IncomingRequestsQueue.pop_front ();
-					}
-					if (s->m_IsRemoteChoked && s->m_IncomingRequestsQueue.size () < 2*MAX_NUM_PIECES)
-					{
-						LogPrint (eLogDebug, "Torrents: Unchoke");
-						s->m_IsRemoteChoked = false;
-						s->SendUnchokeMsg ();
-					}
+					s->m_LastRequestTime = i2p::util::GetMonotonicSeconds (); // the next request might be on its way
+					s->ContinueUpload ();
+					s->UnchokeIfPossible ();
 					// update stats
 					auto ts = i2p::util::GetMonotonicMilliseconds ();
 					if (s->m_LastBlockUploadTimestamp)
@@ -2545,7 +2602,11 @@ namespace torrents
 		uint32_t index = bufbe32toh (buf);
 		uint32_t offset = bufbe32toh (buf + 4);
 		LogPrint (eLogDebug, "Torrents: Reject request msg received index ", index, " offset ", offset);
-		if (m_NumRequests > 0) m_NumRequests--;
+		if (m_PaidBlocks.erase ({ index, offset })) // otherwise given back already
+		{
+			if (m_NumRequests > 0) m_NumRequests--;
+			GetLimits ().GiveBackDownload (REQUEST_BLOCK_SIZE);
+		}
 		if (index < m_Torrent->GetNumPieces ())
 		{
 			Piece& piece = m_Torrent->GetPiece (index);
@@ -2592,13 +2653,15 @@ namespace torrents
 				SendRejectRequestMsg (index, offset, length);
 			return;
 		}
+		m_LastRequestTime = i2p::util::GetMonotonicSeconds ();
 		if (index < m_Torrent->GetNumPieces ())
 		{
 			LogPrint (eLogDebug, "Torrents: Received request index ", index, " offset ", offset, " length ", length);
 			Piece& piece = m_Torrent->GetPiece (index);
 			if (piece.IsComplete () && offset + length <= piece.GetSize ())
 			{
-				if (m_NumPieces >= MAX_NUM_PIECES)
+				if (!m_IncomingRequestsQueue.empty () || m_NumPieces >= MAX_NUM_PIECES ||
+					!GetLimits ().TakeUpload (shared_from_this (), length))
 				{
 					if (m_IncomingRequestsQueue.size () + m_NumPieces < MAX_INCOMING_REQUESTS_QUEUE_SIZE)
 						m_IncomingRequestsQueue.emplace_back (index, offset, length);
@@ -2614,58 +2677,8 @@ namespace torrents
 						}
 					}
 				}
-				else if (!SendRequestedBlock ({index, offset, length})) // block was not sent
-				{
-					// try to load from file
-					boost::asio::post (GetTorrentsTunnel ()->GetDiskIOService (),
-					[requestBlock = RequestedBlock{index, offset, length}, torrent = m_Torrent, s = shared_from_this ()]() mutable
-					{
-						bool loaded = true;
-						auto [index, offset, len] = requestBlock;
-						Piece& piece = torrent->GetPiece (index);
-						piece.SetIsSending (true);
-						if (!piece.GetData ()) // don't try to load if already loaded
-						{
-							auto fragments = torrent->GetPieceFileFragments (index);
-							for (auto& it: fragments)
-							{
-								if (!piece.Load (std::move (it)))
-								{
-									torrent->SetError (eTorrentErrorFilesystemError);
-									loaded = false;
-									break;
-								}
-							}
-							if (loaded && !piece.VerifyHash ())
-							{
-								LogPrint (eLogError, "Torrents: Corrupted piece ", index);
-								loaded = false;
-							}
-						}
-						piece.SetIsSending (false);
-						if (loaded)
-							boost::asio::post (s->GetTorrentsTunnel ()->GetService (),
-								[requestedBlock = std::move (requestBlock), s]()
-								{
-									if (!s->SendRequestedBlock (requestedBlock))
-									{
-										LogPrint (eLogError, "Torrents: Couldn't send block from loaded piece");
-										std::apply (std::bind_front(&PeerConnection::SendRejectRequestMsg, s), requestedBlock);
-									}
-								});
-						else
-						{
-							LogPrint (eLogError, "Torrents: Failed to load piece ", index);
-							piece.Reset ();
-							if (s->m_IsFast)
-								boost::asio::post (s->GetTorrentsTunnel ()->GetService (),
-								[requestedBlock = std::move (requestBlock), s]()
-								{
-									std::apply (std::bind_front(&PeerConnection::SendRejectRequestMsg, s), requestedBlock);
-								});
-						}
-					});
-				}
+				else
+					SendOrLoadBlock ({index, offset, length});
 			}
 			else
 			{
@@ -2684,6 +2697,7 @@ namespace torrents
 
 	bool PeerConnection::SendRequestedBlock (const RequestedBlock& requestedBlock)
 	{
+		if (!m_Stream) return false;
 		bool ret = true;
 		auto [index, offset, len] = requestedBlock;
 		Piece& piece = m_Torrent->GetPiece (index);
@@ -2695,6 +2709,112 @@ namespace torrents
 			ret = false;
 		piece.SetIsSending (false);
 		return ret;
+	}
+
+	void PeerConnection::SendOrLoadBlock (const RequestedBlock& requestedBlock)
+	{
+		if (SendRequestedBlock (requestedBlock)) return;
+		// try to load from file
+		boost::asio::post (GetTorrentsTunnel ()->GetDiskIOService (),
+		[requestBlock = requestedBlock, torrent = m_Torrent, s = shared_from_this ()]() mutable
+		{
+			bool loaded = true;
+			auto [index, offset, len] = requestBlock;
+			Piece& piece = torrent->GetPiece (index);
+			piece.SetIsSending (true);
+			if (!piece.GetData ()) // don't try to load if already loaded
+			{
+				auto fragments = torrent->GetPieceFileFragments (index);
+				for (auto& it: fragments)
+				{
+					if (!piece.Load (std::move (it)))
+					{
+						torrent->SetError (eTorrentErrorFilesystemError);
+						loaded = false;
+						break;
+					}
+				}
+				if (loaded && !piece.VerifyHash ())
+				{
+					LogPrint (eLogError, "Torrents: Corrupted piece ", index);
+					loaded = false;
+				}
+			}
+			piece.SetIsSending (false);
+			if (loaded)
+				boost::asio::post (s->GetTorrentsTunnel ()->GetService (),
+					[requestedBlock = std::move (requestBlock), s]()
+					{
+						if (!s->SendRequestedBlock (requestedBlock))
+						{
+							if (s->m_Stream) LogPrint (eLogError, "Torrents: Couldn't send block from loaded piece");
+							s->GetLimits ().GiveBackUpload (std::get<2>(requestedBlock));
+							s->RejectRequest (requestedBlock);
+						}
+					});
+			else
+			{
+				LogPrint (eLogError, "Torrents: Failed to load piece ", index);
+				piece.Reset ();
+				boost::asio::post (s->GetTorrentsTunnel ()->GetService (),
+					[requestedBlock = std::move (requestBlock), s]()
+					{
+						s->GetLimits ().GiveBackUpload (std::get<2>(requestedBlock));
+						s->RejectRequest (requestedBlock);
+					});
+			}
+		});
+	}
+
+	void PeerConnection::RejectRequest (const RequestedBlock& requestedBlock)
+	{
+		if (m_IsFast)
+			std::apply (std::bind_front(&PeerConnection::SendRejectRequestMsg, this), requestedBlock);
+	}
+
+	void PeerConnection::ContinueUpload ()
+	{
+		while (m_Stream && !m_IncomingRequestsQueue.empty () && m_NumPieces < MAX_NUM_PIECES)
+		{
+			auto requestedBlock = m_IncomingRequestsQueue.front ();
+			if (!GetLimits ().TakeUpload (shared_from_this (), std::get<2>(requestedBlock))) break;
+			m_IncomingRequestsQueue.pop_front ();
+			SendOrLoadBlock (requestedBlock);
+		}
+	}
+
+	void PeerConnection::UnchokeIfPossible () // after there were too many requests
+	{
+		if (m_IsRemoteChoked && m_IncomingRequestsQueue.size () < 2*MAX_NUM_PIECES &&
+			GetLimits ().HasUploadSlot (shared_from_this ()))
+			Unchoke ();
+	}
+
+	void PeerConnection::ContinueDownload ()
+	{
+		if (m_Stream) RequestNextBlocks ();
+	}
+
+	void PeerConnection::Unchoke ()
+	{
+		if (!m_Stream || !m_IsRemoteChoked) return;
+		LogPrint (eLogDebug, "Torrents: Unchoke");
+		m_IsRemoteChoked = false;
+		m_LastRequestTime = i2p::util::GetMonotonicSeconds ();
+		SendUnchokeMsg ();
+	}
+
+	void PeerConnection::ChokeForOthers ()
+	{
+		if (!m_Stream) return;
+		if (!m_IsRemoteChoked)
+		{
+			m_IsRemoteChoked = true;
+			SendChokeMsg ();
+		}
+		for (const auto& it: m_IncomingRequestsQueue)
+			RejectRequest (it);
+		m_IncomingRequestsQueue.clear ();
 	}
 
 	void PeerConnection::SendRequestMsg (uint32_t index, uint32_t offset, uint32_t len)
@@ -2734,6 +2854,7 @@ namespace torrents
 	{
 		m_IsRemoteInterested = false;
 		ResetUploadStats ();
+		GetLimits ().NotInterested (shared_from_this ());
 	}
 
 	void PeerConnection::SendChokeMsg ()
@@ -2755,7 +2876,7 @@ namespace torrents
 	void PeerConnection::HandleChokeMsg ()
 	{
 		m_IsChoked = true;
-		m_NumRequests = 0;
+		ForgetRequests ();
 		ResetDownloadStats ();
 		if (m_Torrent && m_LastRequestedPieceIndex >= 0)
 			m_Torrent->GetPiece (m_LastRequestedPieceIndex).ClearAllRequests ();
@@ -2791,8 +2912,9 @@ namespace torrents
 		auto it = std::find (m_IncomingRequestsQueue.begin (), m_IncomingRequestsQueue.end (), RequestedBlock{ index, offset, length });
 		if (it != m_IncomingRequestsQueue.end ())
 		{
-			SendRejectRequestMsg (index, offset, length);
 			m_IncomingRequestsQueue.erase (it);
+			RejectRequest ({ index, offset, length });
+			UnchokeIfPossible ();
 		}
 	}
 
@@ -2860,10 +2982,11 @@ namespace torrents
 				}
 			}
 			// BEP11
-			if (m_RemoteMsgIDI2PPEX)
+			bool isPrivate = GetTorrentsTunnel ()->IsPrivate (*m_Torrent);
+			if (m_RemoteMsgIDI2PPEX && !isPrivate)
 				NotifyPEXPeers ();
 			// BEP5
-			if (m_RemoteMsgIDI2PDHT && GetTorrentsTunnel ()->SupportsDHT ())
+			if (m_RemoteMsgIDI2PDHT && !isPrivate && GetTorrentsTunnel ()->SupportsDHT ())
 				SendDHTPortAdvertisement ();
 		}
 		else
@@ -2901,7 +3024,9 @@ namespace torrents
 		if (!extendedMsgID) // handshake
 		{
 			str = CreateDictionary ({
-				{ "m", GetTorrentsTunnel ()->SupportsDHT () ?
+				{ "m", GetTorrentsTunnel ()->IsPrivate (*m_Torrent) ?
+					CreateDictionary ({{ EXTENSION_NAME_UT_METADATA, CreateInteger (EXTENSION_MSGID_UT_METADATA) }}) :
+					GetTorrentsTunnel ()->SupportsDHT () ?
 					CreateDictionary ({
 						{ EXTENSION_NAME_I2P_DHT, CreateInteger (EXTENSION_MSGID_I2P_DHT) },
 						{ EXTENSION_NAME_I2P_PEX, CreateInteger (EXTENSION_MSGID_I2P_PEX) },
@@ -3039,6 +3164,7 @@ namespace torrents
 
 	void PeerConnection::HandleI2PDHTExtension (const uint8_t * buf, size_t len)
 	{
+		if (GetTorrentsTunnel ()->IsPrivate (*m_Torrent)) return;
 		uint16_t port = 0; // rport is always port + 1
 		ParseDictionary (std::string_view ((const char *)buf, len),
 			[&port](std::string_view key, std::string_view buf)->size_t
@@ -3120,13 +3246,20 @@ namespace torrents
 		size_t bufOffset = 0;
 		while (m_NumRequests < m_MaxNumRequests)
 		{
+			if (!GetLimits ().TakeDownload (shared_from_this (), REQUEST_BLOCK_SIZE)) break; // we get back here
 			auto nextBlock = GetNextBlockToRequest ();
-			if (!nextBlock) break;
+			if (!nextBlock)
+			{
+				GetLimits ().GiveBackDownload (REQUEST_BLOCK_SIZE);
+				break;
+			}
 			auto [index, offset, len] = *nextBlock;
 			FillRequestMsg (buf + bufOffset, index, offset, len);
 			bufOffset += REQUEST_MSG_LENGTH;
 			m_LastRequestedPieceIndex = index;
 			m_NumRequests++;
+			if (!m_PaidBlocks.emplace (index, offset).second)
+				GetLimits ().GiveBackDownload (REQUEST_BLOCK_SIZE); // requested again
 		}
 		if (bufOffset > 0)
 			WriteToStream (buf, bufOffset);
@@ -3151,7 +3284,7 @@ namespace torrents
 			m_IsInterested = false;
 			SendNotinterestedMsg ();
 			ResetDownloadStats ();
-			m_NumRequests = 0;
+			ForgetRequests ();
 		}
 		if (m_IsRemoteInterested && !m_NumPieces)
 		{

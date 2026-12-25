@@ -28,10 +28,19 @@ namespace i2p
 {
 namespace torrents
 {
+	constexpr std::string_view KEY_AUTO_START = "auto-start"; // torrents when i2pd starts
+	constexpr std::string_view KEY_START_ADDED = "start-added"; // new torrents
+	constexpr std::string_view KEY_STARTUP_DELAY = "startup-delay";
+	constexpr std::string_view KEY_FILES_READABLE = "files-readable";
+	constexpr std::string_view KEY_UPLOADER_LIMIT = "uploader-limit";
+	constexpr std::string_view KEY_UP_LIMIT = "up-limit";
+	constexpr std::string_view KEY_DOWN_LIMIT = "down-limit";
+
 	struct TorrentsTracker
 	{
 		std::string name, website, announce;
 		bool open; // use for every torrent, not only for the ones with this tracker
+		bool isPrivate = false; // no other source of peers for torrents with this tracker
 	};
 
 	struct TorrentsTunnelConfig // from tunnels.conf
@@ -45,6 +54,8 @@ namespace torrents
 	// is p the same as base or inside of it. Both must be normalized
 	bool IsSameOrSubPath (const std::filesystem::path& p, const std::filesystem::path& base);
 	std::filesystem::path NormalizeDir (const std::filesystem::path& dir);
+	// replaces the file at once, only its owner can read it. Creates the directory
+	bool SaveFile (const std::filesystem::path& filePath, std::string_view content);
 
 	// Settings changed at runtime. Stored in <i2pd dir>/torrents-settings and go before tunnels.conf,
 	// which is never written
@@ -64,6 +75,9 @@ namespace torrents
 			std::vector<TorrentsTracker> GetTrackers () const;
 			int GetTunnelOption (std::string_view name) const; // I2CP name
 			std::map<std::string, std::string> GetI2CPOptions () const;
+			bool GetFlag (std::string_view key) const;
+			int GetNumber (std::string_view key) const;
+			std::filesystem::path GetStatePath () const; // for TorrentsState
 
 			void SetActive (); // running tunnel uses current values, later changes might need restart
 			void AddProblem (std::string_view problem); // to show in web UI

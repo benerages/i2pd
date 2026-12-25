@@ -17,11 +17,11 @@ const bits = (count, have) => {
     return b.toString("base64");
 };
 
-export function torrent(id, name, { done = 1, status = done < 1 ? 4 : 6, down = 0, up = 0, peers = 0, error = "" } = {}) {
+export function torrent(id, name, { done = 1, status = done < 1 ? 4 : 6, down = 0, up = 0, peers = 0, error = "", isPrivate = false } = {}) {
     const size = 1.5e9 + id * 1e7, count = 400;
     const hash = id.toString(16).padStart(40, "a");
     return {
-        id, name, status, error: error ? 3 : 0, errorString: error, pieceCount: count, pieceSize: 4194304,
+        id, name, status, isPrivate, error: error ? 3 : 0, errorString: error, pieceCount: count, pieceSize: 4194304,
         pieces: bits(count, i => i / count < done && (done === 1 || i % 7)), piecesAvailable: bits(count, i => i % 11),
         rateDownload: down, rateUpload: up, downloadedEver: size * done, uploadedEver: size / 3, totalSize: size, haveValid: size * done,
         percentDone: done, metadataPercentComplete: 1, hashString: hash, magnetLink: `magnet:?xt=urn:btih:${hash}`,
@@ -39,6 +39,7 @@ export const defaultSettings = () => ({
         { name: "DgTrack", website: "http://opentracker.dg2.i2p/", announce: "http://w7tpbzncbcocrqtwwm3nezhnnsw4ozadvi2hmvzdhrqzfxfum7wa.b32.i2p/a", type: "standard" }
     ],
     "inbound-quantity": 5, "outbound-quantity": 5, "inbound-length": 3, "outbound-length": 3, "i2cp-options": {},
+    "files-readable": false, "auto-start": true, "start-added": true, "startup-delay": 0, "uploader-limit": 0, "up-limit": 0, "down-limit": 0,
     theme: "system", "refresh-seconds": 5, "page-size": 50, "smart-sorting": false, "collapsible-panels": true
 });
 
@@ -55,7 +56,7 @@ export async function startServer(options = {}) {
     });
     const methods = {
         "torrent-get": () => ({ torrents: state.torrents }),
-        "session-get": () => ({ "dht-enabled": settings().values["dht-enabled"], "download-dir": "/var/lib/i2pd/downloads", "download-dir-free-space": 5e11 }),
+        "session-get": () => ({ "dht-enabled": settings().values["dht-enabled"], "download-dir": "/var/lib/i2pd/downloads", "download-dir-free-space": 5e11, "i2pd-seconds-to-start": o.secondsToStart || 0 }),
         "session-stats": () => ({ "current-stats": { downloadSpeed: state.downloadSpeed, uploadSpeed: 40960, downloadedBytes: 5e9, uploadedBytes: 1e9 } }),
         "dht-stats": a => a.fields?.includes("torrentHashes") ? { torrentHashes: ["ab".repeat(20)] } : { supported: settings().values["dht-enabled"], numNodes: 143, numTorrents: 1 },
         "torrent-remove": a => { const ids = [a.ids].flat(); state.torrents = state.torrents.filter(t => !ids.includes(t.id)); return {}; },

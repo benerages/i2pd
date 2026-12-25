@@ -155,6 +155,7 @@ namespace torrents
 
 			std::string GetBEncodedPeers () const;
 			bool AddPeer (const i2p::data::IdentHash& peer);
+			void RemovePeer (const i2p::data::IdentHash& peer) { m_Peers.erase (peer); }
 			bool CleanUp (uint64_t ts); // return true if empty
 			bool HasPeers () const  { return !m_Peers.empty (); };
 			std::unordered_set<i2p::data::IdentHash> GetPeers () const;
@@ -233,6 +234,7 @@ namespace torrents
 
 			void SendPingQuery (const i2p::data::IdentHash& toIdent, uint16_t toPort);
 			void GetPeersAndAnnounce (std::shared_ptr<Torrent> torrent);
+			void RemoveTorrent (const Torrent::InfoHash& infoHash); // we are not a peer anymore
 
 			size_t GetNumBuckets () const { return m_RoutingTable ? m_RoutingTable->GetNumBuckets () : 0; }
 			size_t GetNumNodes () const { return m_RoutingTable ? m_RoutingTable->GetNumNodes () : 0; }
@@ -277,6 +279,7 @@ namespace torrents
 				uint64_t token, const i2p::data::IdentHash& toIdent, uint16_t toPort);
 			void SendFindNodeResponse (std::string_view transactionID, std::string_view nodes,
 				const i2p::data::IdentHash& toIdent, uint16_t toPort);
+			bool IsAllowed (const std::shared_ptr<Torrent>& torrent) const; // to look for and announce
 			void SendAnnouncePeerQuery (std::shared_ptr<RequestInfo> info,
 				uint64_t token, const i2p::data::IdentHash& toIdent, uint16_t toPort);
 

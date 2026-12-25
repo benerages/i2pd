@@ -935,9 +935,23 @@ namespace torrents
 			toIdent, toPort, false, info);
 	}
 
+	bool TorrentsDHT::IsAllowed (const std::shared_ptr<Torrent>& torrent) const
+	{
+		return torrent && !torrent->IsStopped () && !m_Tunnel.IsPrivate (*torrent);
+	}
+
+	void TorrentsDHT::RemoveTorrent (const Torrent::InfoHash& infoHash)
+	{
+		auto it = m_Torrents.find (infoHash);
+		auto dest = m_Tunnel.GetLocalDestination ();
+		if (it == m_Torrents.end () || !dest) return;
+		it->second->RemovePeer (dest->GetIdentHash ());
+		if (!it->second->HasPeers ()) m_Torrents.erase (it);
+	}
+
 	void TorrentsDHT::SendNextGetPeersQuery (std::shared_ptr<RequestInfo> info)
 	{
-		if (!info) return;
+		if (!info || !IsAllowed (info->torrent)) return; // might be changed since the first query
 		bool sent = false;
 		if (!info->IsDone () && m_RoutingTable)
 		{
@@ -1032,7 +1046,7 @@ namespace torrents
 	void TorrentsDHT::SendAnnouncePeerQuery (std::shared_ptr<RequestInfo> info,
 		uint64_t token, const i2p::data::IdentHash& toIdent, uint16_t toPort)
 	{
-		if (!info || !info->torrent) return;
+		if (!info || !IsAllowed (info->torrent)) return;
 		auto infoHash = info->torrent->GetInfoHash ();
 		SendQueryMsg (eKRPCQueryAnnouncePeer, CreateDictionary ({
 			{ "id", CreateByteString (std::string_view ((const char *)m_NodeID.data (), m_NodeID.size ())) },

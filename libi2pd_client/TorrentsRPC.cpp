@@ -172,6 +172,11 @@ namespace torrents
 		return "";
 	}
 
+	static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> SPEED_LIMITS // Transmission, settings
+	{{
+		{ "speed-limit-up", KEY_UP_LIMIT }, { "speed-limit-down", KEY_DOWN_LIMIT }
+	}};
+
 	std::string JSONRPCHandler::HandleSessionGet (boost::json::object&& jsonRequest)
 	{
 		boost::json::object units;
@@ -183,6 +188,7 @@ namespace torrents
 		units["speed-units"] = boost::json::array{ "kB/s", "MB/s", "GB/s", "TB/s" };
 
 		boost::json::object response;
+		auto settings = m_Tunnel->GetSettings ();
 		response["alt-speed-down"] = 50;
 		response["alt-speed-enabled"] = false;
 		response["alt-speed-time-begin"] = 540;
@@ -235,11 +241,14 @@ namespace torrents
 		response["seed-queue-size"] = 10; // TODO:
 		response["seedRatioLimit"] = 2;
 		response["seedRatioLimited"] = false;
-		response["speed-limit-down"] = 100;
-		response["speed-limit-down-enabled"] = false;
-		response["speed-limit-up"] = 100;
-		response["speed-limit-up-enabled"] = false;
-		response["start-added-torrents"] = true;
+		for (const auto& [name, key]: SPEED_LIMITS)
+		{
+			int limit = settings ? settings->GetNumber (key) : 0;
+			response[name] = limit ? limit : m_Tunnel->GetLastSpeedLimit (key == KEY_UP_LIMIT).load ();
+			response[std::string (name) + "-enabled"] = limit > 0;
+		}
+		response["start-added-torrents"] = settings ? settings->GetFlag (KEY_START_ADDED) : true;
+		response["i2pd-seconds-to-start"] = m_Tunnel->GetSecondsToStart (); // not in Transmission
 		response["tcp-enabled"] = true;
 		response["trash-original-torrent-files"] = false;
 		response["units"] = units;
@@ -252,16 +261,35 @@ namespace torrents
 	{
 		boost::json::object response; // always empty
 		auto arguments = jsonRequest.at ("arguments").as_object ();
+		auto settings = m_Tunnel->GetSettings ();
+		if (settings)
+		{
+			boost::json::object values; // changed only
+			if (auto value = arguments.if_contains ("dht-enabled"); value && value->as_bool () != settings->IsDHTEnabled ())
+				values["dht-enabled"] = *value;
+			if (auto value = arguments.if_contains ("start-added-torrents"); value && value->as_bool () != settings->GetFlag (KEY_START_ADDED))
+				values[KEY_START_ADDED] = *value;
+			for (const auto& [name, key]: SPEED_LIMITS)
+			{
+				int limit = settings->GetNumber (key);
+				auto& last = m_Tunnel->GetLastSpeedLimit (key == KEY_UP_LIMIT);
+				if (limit) last = limit;
+				if (auto value = arguments.if_contains (name))
+					last = std::clamp<int64_t> (value->as_int64 (), key == KEY_UP_LIMIT ? 5 : 10, 1000000); // as in settings
+				auto isEnabled = arguments.if_contains (std::string (name) + "-enabled");
+				int newLimit = (isEnabled ? isEnabled->as_bool () : limit > 0) ? last.load () : 0;
+				if (newLimit != limit) values[key] = newLimit;
+			}
+			TorrentsSettings::Errors errors;
+			if (!values.empty ())
+			{
+				if (!settings->Set (values, errors)) return ErrorResponse (GetTag (jsonRequest), SETTINGS_NOT_SAVED);
+				m_Tunnel->ApplySettings ();
+			}
+		}
 		if (arguments.contains ("dht-enabled"))
 		{
-			auto dhtEnabled = arguments.at ("dht-enabled").as_bool ();
-			if (auto settings = m_Tunnel->GetSettings ())
-			{
-				TorrentsSettings::Errors errors;
-				if (dhtEnabled != settings->IsDHTEnabled () && !settings->Set ({{ "dht-enabled", dhtEnabled }}, errors))
-					return ErrorResponse (GetTag (jsonRequest), SETTINGS_NOT_SAVED);
-			}
-			if (dhtEnabled)
+			if (arguments.at ("dht-enabled").as_bool ())
 				m_Tunnel->StartDHT ();
 			else
 				m_Tunnel->StopDHT ();
@@ -320,6 +348,14 @@ namespace torrents
 			return ErrorResponse (GetTag (jsonRequest), "data directory is not available");
 		auto arguments = jsonRequest.at ("arguments").as_object ();
 		std::shared_ptr<Torrent> torrent; int id = 0;
+		std::optional<bool> paused;
+		if (auto value = arguments.if_contains ("paused"))
+		{
+			if (value->is_bool ())
+				paused = value->get_bool ();
+			else if (value->is_int64 ()) // some clients send 0 or 1
+				paused = value->get_int64 ();
+		}
 		if (arguments.contains ("metainfo"))
 		{
 			auto b64torrent = arguments.at ("metainfo").as_string ();
@@ -329,7 +365,7 @@ namespace torrents
 			torrentFileContent.resize (boost::beast::detail::base64::decoded_size (b64torrent.size ()));
 			auto decoded = boost::beast::detail::base64::decode (torrentFileContent.data (), b64torrent.data (), b64torrent.size ());
 			torrentFileContent.resize (decoded.first);
-			std::tie (torrent, id) = m_Tunnel->AddTorrent (torrentFileContent);
+			std::tie (torrent, id) = m_Tunnel->AddTorrent (torrentFileContent, paused);
 		}
 		else if (arguments.contains ("filename"))
 		{
@@ -350,9 +386,9 @@ namespace torrents
 				}
 			}
 			if (isInfoHash)
-				std::tie (torrent, id) = m_Tunnel->AddInfoHash (infoHash);
+				std::tie (torrent, id) = m_Tunnel->AddInfoHash (infoHash, paused);
 			else
-				std::tie (torrent, id) = m_Tunnel->AddMagnet (filename);
+				std::tie (torrent, id) = m_Tunnel->AddMagnet (filename, paused);
 		}
 		if (torrent)
 		{
@@ -631,6 +667,8 @@ namespace torrents
 				return GetTrackerStats (torrent);
 			if (field == "files")
 				return GetFiles (torrent);
+			if (field == "isPrivate")
+				return m_Tunnel->IsPrivate (*torrent);
 			auto it = fields.find (field);
 			if (it != fields.end ())
 				return it->second (torrent);

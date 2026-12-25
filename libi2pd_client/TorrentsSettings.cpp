@@ -39,14 +39,27 @@ namespace torrents
 	{
 		std::string_view key, i2cpName;
 		int defaultValue, min, max;
+		bool isZeroAllowed = false; // besides min to max
 	};
-	static constexpr std::array<NumberSetting, 5> NUMBERS
+	static constexpr std::array<NumberSetting, 9> NUMBERS
 	{{
 		{ "inbound-quantity", i2p::client::I2CP_PARAM_INBOUND_TUNNELS_QUANTITY, i2p::client::DEFAULT_INBOUND_TUNNELS_QUANTITY, 1, 10 },
 		{ "outbound-quantity", i2p::client::I2CP_PARAM_OUTBOUND_TUNNELS_QUANTITY, i2p::client::DEFAULT_OUTBOUND_TUNNELS_QUANTITY, 1, 10 },
 		{ "inbound-length", i2p::client::I2CP_PARAM_INBOUND_TUNNEL_LENGTH, i2p::client::DEFAULT_INBOUND_TUNNEL_LENGTH, 0, 4 },
 		{ "outbound-length", i2p::client::I2CP_PARAM_OUTBOUND_TUNNEL_LENGTH, i2p::client::DEFAULT_OUTBOUND_TUNNEL_LENGTH, 0, 4 },
-		{ "page-size", "", 50, 10, 1000 }
+		{ "page-size", "", 50, 10, 1000 },
+		{ KEY_STARTUP_DELAY, "", 0, 0, 60 }, // minutes
+		{ KEY_UPLOADER_LIMIT, "", 0, 0, 999 }, // 0 is unlimited, also below
+		{ KEY_UP_LIMIT, "", 0, 5, 1000000, true }, // KB/s
+		{ KEY_DOWN_LIMIT, "", 0, 10, 1000000, true }
+	}};
+	static constexpr std::array<std::pair<std::string_view, bool>, 5> FLAGS // key, default
+	{{
+		{ KEY_AUTO_START, true },
+		{ KEY_START_ADDED, true },
+		{ KEY_FILES_READABLE, false },
+		{ "smart-sorting", false },
+		{ "collapsible-panels", true }
 	}};
 	// options with own settings, keys and access control are missing on purpose
 	enum I2CPOptionType { eI2CPOptionNumber, eI2CPOptionBool, eI2CPOptionString };
@@ -96,6 +109,36 @@ namespace torrents
 	static constexpr size_t MAX_NUM_TRACKERS = 200;
 	static constexpr size_t MAX_NAME_LENGTH = 100;
 	static constexpr size_t MAX_STRING_LENGTH = 2000;
+
+	bool SaveFile (const std::filesystem::path& filePath, std::string_view content)
+	{
+		std::error_code ec;
+		auto dir = filePath.parent_path ();
+		if (std::filesystem::create_directories (dir, ec) && !ec)
+			std::filesystem::permissions (dir, std::filesystem::perms::owner_all, ec);
+		auto tmpPath = filePath; tmpPath += ".tmp";
+		{
+			std::ofstream f (tmpPath, std::ofstream::binary | std::ofstream::trunc);
+			if (f)
+				std::filesystem::permissions (tmpPath, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ec);
+			f << content;
+			f.close ();
+			if (!f)
+			{
+				LogPrint (eLogError, "TorrentsSettings: Can't write ", tmpPath.string ());
+				std::filesystem::remove (tmpPath, ec);
+				return false;
+			}
+		}
+		std::filesystem::rename (tmpPath, filePath, ec);
+		if (ec)
+		{
+			LogPrint (eLogError, "TorrentsSettings: Can't write ", filePath.string (), ": ", ec.message ());
+			std::filesystem::remove (tmpPath, ec);
+			return false;
+		}
+		return true;
+	}
 
 	std::filesystem::path NormalizeDir (const std::filesystem::path& dir)
 	{
@@ -183,10 +226,28 @@ namespace torrents
 		return trackers;
 	}
 
+	std::filesystem::path TorrentsSettings::GetStatePath () const
+	{
+		auto path = m_FilePath;
+		return path.replace_extension (".state");
+	}
+
 	void TorrentsSettings::AddProblem (std::string_view problem)
 	{
 		std::lock_guard<std::recursive_mutex> l(m_Mutex);
 		m_Problems.emplace_back (problem);
+	}
+
+	static bool GetDefaultFlag (std::string_view key)
+	{
+		auto it = std::find_if (FLAGS.begin (), FLAGS.end (), [key](const auto& flag) { return flag.first == key; });
+		return it != FLAGS.end () && it->second;
+	}
+
+	static int GetDefaultNumber (std::string_view key)
+	{
+		auto it = std::find_if (NUMBERS.begin (), NUMBERS.end (), [key](const auto& number) { return number.key == key; });
+		return it != NUMBERS.end () ? it->defaultValue : 0;
 	}
 
 #ifdef TORRENTS_SETTINGS_SUPPORTED
@@ -237,7 +298,7 @@ namespace torrents
 		std::vector<TorrentsTracker> trackers;
 		for (const auto& it: value->as_array ())
 			trackers.push_back ({ std::string (it.at ("name").as_string ()), std::string (it.at ("website").as_string ()),
-				std::string (it.at ("announce").as_string ()), it.at ("type") == "open" });
+				std::string (it.at ("announce").as_string ()), it.at ("type") == "open", it.at ("type") == "private" });
 		return trackers;
 	}
 
@@ -259,6 +320,20 @@ namespace torrents
 			for (const auto& it: value->as_object ())
 				options.emplace (it.key (), it.value ().as_string ());
 		return options;
+	}
+
+	bool TorrentsSettings::GetFlag (std::string_view key) const
+	{
+		std::lock_guard<std::recursive_mutex> l(m_Mutex);
+		if (auto value = Find (key)) return value->as_bool ();
+		return GetDefaultFlag (key);
+	}
+
+	int TorrentsSettings::GetNumber (std::string_view key) const
+	{
+		std::lock_guard<std::recursive_mutex> l(m_Mutex);
+		if (auto value = Find (key)) return value->as_int64 ();
+		return GetDefaultNumber (key);
 	}
 
 	void TorrentsSettings::SetActive ()
@@ -344,7 +419,8 @@ namespace torrents
 		auto fail = [&errors](std::string_view field, std::string_view message) { errors.emplace (field, message); return nullptr; };
 		if (key == KEY_DATA_DIR)
 			return CheckDataDir (key, value, isLoading, errors);
-		if (key == KEY_DHT || key == KEY_USE_OPEN_TRACKERS || key == "smart-sorting" || key == "collapsible-panels")
+		if (key == KEY_DHT || key == KEY_USE_OPEN_TRACKERS ||
+			std::any_of (FLAGS.begin (), FLAGS.end (), [key](const auto& it) { return it.first == key; }))
 		{
 			if (!value.is_bool ()) return fail (key, "Must be on or off.");
 			return value;
@@ -352,8 +428,9 @@ namespace torrents
 		auto number = std::find_if (NUMBERS.begin (), NUMBERS.end (), [key](const auto& it) { return it.key == key; });
 		if (number != NUMBERS.end ())
 		{
+			if (value.is_int64 () && !value.get_int64 () && number->isZeroAllowed) return value;
 			if (!value.is_int64 () || value.get_int64 () < number->min || value.get_int64 () > number->max)
-				return fail (key, "Must be a number from " + std::to_string (number->min) + " to " + std::to_string (number->max) + ".");
+				return fail (key, std::string (number->isZeroAllowed ? "Must be 0 or a number from " : "Must be a number from ") + std::to_string (number->min) + " to " + std::to_string (number->max) + ".");
 			return value;
 		}
 		if (key == KEY_THEME)
@@ -405,8 +482,8 @@ namespace torrents
 					fail (prefix + "announce", "Must be an http:// or udp:// address of an .i2p host.");
 				else if (std::any_of (trackers.begin (), trackers.end (), [&announce](const auto& it) { return it.at ("announce").as_string () == announce; }))
 					fail (prefix + "announce", "This tracker is already in the list.");
-				if (tracker["type"] != "standard" && tracker["type"] != "open")
-					fail (prefix + "type", "Must be standard or open.");
+				if (tracker["type"] != "standard" && tracker["type"] != "open" && tracker["type"] != "private")
+					fail (prefix + "type", "Must be standard, open or private.");
 				trackers.push_back (std::move (tracker));
 			}
 			return trackers;
@@ -423,7 +500,7 @@ namespace torrents
 		boost::json::array trackers;
 		for (const auto& it: GetTrackers ())
 			trackers.push_back (boost::json::object {{ "name", it.name }, { "website", it.website },
-				{ "announce", it.announce }, { "type", it.open ? "open" : "standard" }});
+				{ "announce", it.announce }, { "type", it.open ? "open" : it.isPrivate ? "private" : "standard" }});
 		values[KEY_TRACKERS] = std::move (trackers);
 		for (const auto& it: NUMBERS)
 			if (it.i2cpName.empty ())
@@ -438,8 +515,8 @@ namespace torrents
 		get (KEY_I2CP_OPTIONS, boost::json::object {});
 		get (KEY_THEME, "system");
 		get (KEY_REFRESH, 5);
-		get ("smart-sorting", false);
-		get ("collapsible-panels", true);
+		for (const auto& it: FLAGS)
+			get (it.first, it.second);
 		return values;
 	}
 
@@ -466,6 +543,17 @@ namespace torrents
 			problems.emplace_back ("The settings file " + m_FilePath.string () + " can't be read. The values of tunnels.conf are used.");
 		for (const auto& it: m_Problems)
 			problems.emplace_back (it);
+		if (GetFlag (KEY_FILES_READABLE))
+			for (auto dir = NormalizeDir (GetDataDir ()).parent_path (); dir.has_relative_path (); dir = dir.parent_path ())
+			{
+				std::error_code ec;
+				auto status = std::filesystem::status (dir, ec);
+				if (!ec && (status.permissions () & std::filesystem::perms::others_exec) == std::filesystem::perms::none)
+				{
+					problems.emplace_back ("Others can't read the torrent files because the folder " + dir.string () + " is closed for them.");
+					break;
+				}
+			}
 		return {{ "values", std::move (values) }, { "origins", std::move (origins) },
 			{ "restart-required", std::move (restartRequired) }, { "problems", std::move (problems) }};
 	}
@@ -506,37 +594,15 @@ namespace torrents
 
 	bool TorrentsSettings::Save (const boost::json::object& values)
 	{
-		std::error_code ec;
-		auto dir = m_FilePath.parent_path ();
-		if (std::filesystem::create_directories (dir, ec) && !ec)
-			std::filesystem::permissions (dir, std::filesystem::perms::owner_all, ec);
-		auto tmpPath = m_FilePath; tmpPath += ".tmp";
-		{
-			std::ofstream f (tmpPath, std::ofstream::binary | std::ofstream::trunc);
-			if (f)
-				std::filesystem::permissions (tmpPath, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ec);
-			f << boost::json::serialize (boost::json::object {{ "version", 1 }, { "values", values }}) << std::endl;
-			f.close ();
-			if (!f)
-			{
-				LogPrint (eLogError, "TorrentsSettings: Can't write ", tmpPath.string ());
-				std::filesystem::remove (tmpPath, ec);
-				return false;
-			}
-		}
 		if (m_IsFileBroken)
 		{
+			std::error_code ec;
 			auto badPath = m_FilePath; badPath += ".bad";
-			std::filesystem::rename (m_FilePath, badPath, ec);
+			std::filesystem::copy_file (m_FilePath, badPath, std::filesystem::copy_options::overwrite_existing, ec);
 			if (ec) LogPrint (eLogWarning, "TorrentsSettings: Can't keep broken ", m_FilePath.string (), ": ", ec.message ());
 		}
-		std::filesystem::rename (tmpPath, m_FilePath, ec);
-		if (ec)
-		{
-			LogPrint (eLogError, "TorrentsSettings: Can't write ", m_FilePath.string (), ": ", ec.message ());
-			std::filesystem::remove (tmpPath, ec);
+		if (!SaveFile (m_FilePath, boost::json::serialize (boost::json::object {{ "version", 1 }, { "values", values }}) + "\n"))
 			return false;
-		}
 		m_IsFileBroken = false;
 		return true;
 	}
@@ -570,6 +636,11 @@ namespace torrents
 		std::lock_guard<std::recursive_mutex> l(m_Mutex);
 		auto trackers = GetValues ().at (KEY_TRACKERS).as_array ();
 		auto it = std::find_if (trackers.begin (), trackers.end (), [announce](const auto& tracker) { return std::string_view (tracker.at ("announce").as_string ()) == announce; });
+		if (std::any_of (trackers.begin (), trackers.end (), [host = GetHost (announce)](const auto& tracker)
+			{
+				return tracker.at ("type") == "private" && boost::iequals (GetHost (tracker.at ("announce").as_string ()), host);
+			}))
+			return false; // other torrents must not be announced there
 		if (it != trackers.end ())
 			it->as_object ()["type"] = "open";
 		else
@@ -591,6 +662,8 @@ namespace torrents
 	std::vector<TorrentsTracker> TorrentsSettings::GetTrackers () const { return GetDefaultTrackers (); }
 	std::map<std::string, std::string> TorrentsSettings::GetI2CPOptions () const { return {}; }
 	void TorrentsSettings::SetActive () {}
+	bool TorrentsSettings::GetFlag (std::string_view key) const { return GetDefaultFlag (key); }
+	int TorrentsSettings::GetNumber (std::string_view key) const { return GetDefaultNumber (key); }
 
 	int TorrentsSettings::GetTunnelOption (std::string_view name) const
 	{

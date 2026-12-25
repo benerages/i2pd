@@ -21,6 +21,7 @@
 #include <vector>
 #include <array>
 #include <list>
+#include <set>
 #include <string>
 #include <string_view>
 #include <random>
@@ -85,6 +86,7 @@ namespace torrents
 	constexpr int PIECE_PARTIAL_DATA_TIMEOUT = 300; // in seconds, release buffer of abandoned incomplete piece
 	constexpr int HANDSHAKE_RECEIVE_TIMEOUT = 20; // in seconds
 	constexpr int BANDWIDTH_RATE_SAMPLING_INTERVAL = 1500; // in milliseconds
+	constexpr int UPLOAD_SLOT_IDLE_TIMEOUT = 60; // in seconds, without requests if other peers wait
 	constexpr int PEER_INACTIVITY_INTERVAL = 16000; // in milliseconds
 	constexpr int TORRENT_FILE_FLUSH_INTERVAL = 30; // in seconds
 	constexpr int TORRENT_FILE_INACTIVITY_TIMEOUT = 90; // in seconds
@@ -155,6 +157,7 @@ namespace torrents
 			bool IsPart () const { return m_IsPart; }
 			bool IsPadding () const { return m_IsPadding; }
 			void UpdateFullPath (const std::filesystem::path& rootDir);
+			void SetReadable (const std::filesystem::path& rootDir, bool isReadable); // by others, everything between rootDir and file
 			bool CreateIfEmpty (); // files without content have no pieces, so nothing else creates them
 
 		private:
@@ -164,7 +167,7 @@ namespace torrents
 
 		private:
 
-			std::filesystem::path m_FullFilePath;
+			std::filesystem::path m_FullFilePath, m_ReadableRootDir; // empty if not for others
 			size_t m_FileLength;
 			bool m_IsPart, m_IsPadding;
 			std::fstream m_File;
@@ -318,6 +321,7 @@ namespace torrents
 			bool IsActive () const { return !m_Connections.empty (); }
 			TorrentStatus GetStatus () const;
 			bool IsSingleFile () const { return m_IsSingleFile; }
+			bool IsPrivate () const { return m_IsPrivate; } // BEP27, see TorrentsTunnel::IsPrivate
 			bool HasPaddings () const { return m_HasPaddings; }
 			bool IsVerifying () const { return m_IsVerifying; }
 			void SetVerifying (bool verifying);
@@ -429,8 +433,9 @@ namespace torrents
 			std::vector<Piece> m_Pieces;
 			std::vector<TrackerStats> m_TrackerStats;
 			std::unordered_map<i2p::data::IdentHash, std::weak_ptr<PeerConnection> > m_Connections; // remote ident hash -> connection
-			std::atomic<bool> m_IsComplete;
-			bool m_IsStopped, m_IsSingleFile, m_HasPaddings;
+			std::atomic<bool> m_IsComplete, m_IsPrivate;
+			std::atomic<bool> m_IsStopped;
+			bool m_IsSingleFile, m_HasPaddings;
 			std::atomic<bool> m_IsVerifying, m_IsQueuedToVerify, m_IsVerificationCancelled;
 			std::list<std::shared_ptr<TorrentFile> > m_Files;
 			size_t m_Uploaded, m_Downloaded;
@@ -445,10 +450,12 @@ namespace torrents
 		ePeerConnectionOriginTracker = 0,
 		ePeerConnectionOriginIncoming,
 		ePeerConnectionOriginPEX,
-		ePeerConnectionOriginDHT
+		ePeerConnectionOriginDHT,
+		ePeerConnectionOriginOpenTracker // not from the own tracker of the torrent
 	};
 
 	class TorrentsTunnel;
+	class TorrentsLimits;
 	class PeerConnection: public i2p::client::I2PServiceHandler, public std::enable_shared_from_this<PeerConnection>
 	{
 		using ExtendedMessageHandler = void (PeerConnection::*)(const uint8_t * buf, size_t len);
@@ -481,6 +488,13 @@ namespace torrents
 			PeerConnectionOrigin GetOrigin () const { return m_Origin; }
 			void UpdateInterested ();
 
+			// called by limits
+			void ContinueUpload ();
+			void UnchokeIfPossible ();
+			void ContinueDownload ();
+			void Unchoke ();
+			void ChokeForOthers (); // also rejects requests waiting for upload
+
 			// stats
 			void ResetStats ();
 			uint64_t GetDownloadRate () const { return m_DownloadRate; }
@@ -501,6 +515,7 @@ namespace torrents
 			void Terminate ();
 			void ScheduleHandshakeReceiveTimer ();
 			std::shared_ptr<TorrentsTunnel> GetTorrentsTunnel () const;
+			TorrentsLimits& GetLimits () const { return *m_Limits; }
 
 			void WriteToStream (const uint8_t * buf, size_t len);
 			void StreamReceive ();
@@ -548,10 +563,14 @@ namespace torrents
 			std::optional<RequestedBlock> GetNextBlockToRequest ();
 			bool RequestNextBlocks ();
 			bool SendRequestedBlock (const RequestedBlock& requestedBlock);
+			void SendOrLoadBlock (const RequestedBlock& requestedBlock);
+			void RejectRequest (const RequestedBlock& requestedBlock);
+			void ForgetRequests (); // which are not answered anymore
 
 		private:
 
 			std::shared_ptr<i2p::stream::Stream> m_Stream;
+			std::shared_ptr<TorrentsLimits> m_Limits; // exists longer than the tunnel
 			PeerConnectionOrigin m_Origin;
 			uint8_t m_ReceiveBuffer[PEER_CONNECTION_RECEIVE_BUFFER_SIZE];
 			size_t m_ReceiveBufferOffset, m_NextMsgLength;
@@ -562,8 +581,9 @@ namespace torrents
 			boost::dynamic_bitset<> m_RemoteBitfield;
 			bool m_IsHandshakeSent, m_IsEstablished, m_IsChoked, m_IsRemoteChoked,
 				m_IsInterested, m_IsRemoteInterested;
-			uint64_t m_LastReceiveTime, m_LastSendTime; // monotonic seconds
+			uint64_t m_LastReceiveTime, m_LastSendTime, m_LastRequestTime; // monotonic seconds
 			size_t m_NumRequests, m_NumPieces; // outgoing
+			std::set<std::pair<uint32_t, uint32_t> > m_PaidBlocks; // requested with download limit. Index and offset
 			std::list<RequestedBlock> m_IncomingRequestsQueue;
 			int m_LastRequestedPieceIndex;
 			std::unique_ptr<boost::asio::steady_timer> m_HandshakeReceiveTimer;

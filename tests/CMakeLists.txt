@@ -96,6 +96,10 @@ set(test-torrents-settings_SRCS
   test-torrents-settings.cpp
 )
 
+set(test-torrents-limits_SRCS
+  test-torrents-limits.cpp
+)
+
 add_executable(test-http-merge_chunked ${test-http-merge_chunked_SRCS})
 add_executable(test-http-req ${test-http-req_SRCS})
 add_executable(test-http-res ${test-http-res_SRCS})
@@ -116,10 +120,13 @@ add_executable(test-torrent-files ${test-torrent-files_SRCS})
 target_include_directories(test-torrent-files PRIVATE ../libi2pd_client)
 add_executable(test-torrents-verify ${test-torrents-verify_SRCS})
 add_executable(test-torrents-settings ${test-torrents-settings_SRCS})
+add_executable(test-torrents-limits ${test-torrents-limits_SRCS})
 target_include_directories(test-torrents-verify PRIVATE ../libi2pd_client)
 target_include_directories(test-torrents-settings PRIVATE ../libi2pd_client)
+target_include_directories(test-torrents-limits PRIVATE ../libi2pd_client)
 target_compile_options(test-torrents-verify PRIVATE -fno-access-control)
 target_compile_options(test-torrents-settings PRIVATE -fno-access-control)
+target_compile_options(test-torrents-limits PRIVATE -fno-access-control)
 target_compile_options(test-ntcp2-routerinfo PRIVATE -fno-access-control)
 
 set(LIBS
@@ -152,6 +159,7 @@ target_link_libraries(test-reseed-cancel ${LIBS})
 target_link_libraries(test-torrent-files libi2pdclient libi2pdlang ${LIBS})
 target_link_libraries(test-torrents-verify libi2pdclient libi2pdlang ${LIBS})
 target_link_libraries(test-torrents-settings libi2pdclient libi2pdlang ${LIBS})
+target_link_libraries(test-torrents-limits libi2pdclient libi2pdlang ${LIBS})
 
 add_test(test-http-merge_chunked ${TEST_PATH}/test-http-merge_chunked)
 add_test(test-http-req ${TEST_PATH}/test-http-req)
@@ -172,3 +180,4 @@ add_test(test-reseed-cancel ${TEST_PATH}/test-reseed-cancel)
 add_test(test-torrent-files ${TEST_PATH}/test-torrent-files)
 add_test(test-torrents-verify ${TEST_PATH}/test-torrents-verify)
 add_test(test-torrents-settings ${TEST_PATH}/test-torrents-settings)
+add_test(test-torrents-limits ${TEST_PATH}/test-torrents-limits)

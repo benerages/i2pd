@@ -27,7 +27,7 @@ test("no dialog and no popover in any view", async () => {
         await page.keyboard.press("Escape");
         await page.click("#btn-dht"); await check(page, "dht");
         await page.keyboard.press("Escape");
-        for (const area of ["files", "trackers", "tunnels", "display", "access"]) {
+        for (const area of ["files", "bandwidth", "trackers", "tunnels", "display", "access"]) {
             await page.goto(`${page.url().split("#")[0]}#/settings/${area}`);
             await page.waitForSelector(`#settings [data-area=${area}][aria-current]`);
             await check(page, area);
