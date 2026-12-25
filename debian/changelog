@@ -11,6 +11,8 @@ i2pd (3.0.0+git20261225-1+deb13u16) trixie; urgency=medium
     looked up through the shared destination anymore
   * Torrents: several torrents started, paused, reannounced or deleted at
     once are announced spread over time
+  * Merge upstream up to 711b026c: not more than 16 tunnels per direction,
+    also if I2CP clients change the number later
 
  -- benerages <97194040+benerages@users.noreply.github.com>  Fri, 25 Dec 2026 08:40:00 +0000
 
