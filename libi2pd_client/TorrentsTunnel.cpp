@@ -1069,17 +1069,26 @@ namespace torrents
 		req->set (boost::beast::http::field::host, reqURL.host);
 		req->set (boost::beast::http::field::user_agent, "I2PSocketEepGet");
 		req->keep_alive (false); // Connection: close
-		CreateStream ([this, req, torrent, trackerID](std::shared_ptr<i2p::stream::Stream> stream)
+		CreateStream ([this, req, torrent, trackerID, event](std::shared_ptr<i2p::stream::Stream> stream)
 			{
-				if (stream)
-				{
-					auto httpStream = std::make_shared<i2p::client::BoostAsyncStream>(stream);
-					boost::beast::http::async_write (*httpStream, *req,
-						std::bind (&TorrentsTunnel::TrackerRequestSent, this, std::placeholders::_1,
-							std::placeholders::_2, httpStream, torrent, req, trackerID));
-				}
+				if (stream) SendTrackerRequest (stream, torrent, req, trackerID, event);
 			}, reqURL.host, reqURL.port);
 		return true;
+	}
+
+	void TorrentsTunnel::SendTrackerRequest (std::shared_ptr<i2p::stream::Stream> stream, std::shared_ptr<Torrent> torrent,
+		std::shared_ptr<boost::beast::http::request<boost::beast::http::string_body> > req, size_t trackerID, TrackerAnnounceEvent event)
+	{
+		// might be private or paused since the stream was requested
+		if (!IsTrackerUsed (trackerID, *torrent) || (torrent->IsStopped () && event != eTrackerAnnounceEventStopped))
+		{
+			stream->AsyncClose ();
+			return;
+		}
+		auto httpStream = std::make_shared<i2p::client::BoostAsyncStream>(stream);
+		boost::beast::http::async_write (*httpStream, *req,
+			std::bind (&TorrentsTunnel::TrackerRequestSent, this, std::placeholders::_1,
+				std::placeholders::_2, httpStream, torrent, req, trackerID));
 	}
 
 	void TorrentsTunnel::TrackerRequestSent (const boost::beast::error_code& ecode, size_t bytes_transferred,
@@ -1587,7 +1596,7 @@ namespace torrents
 
 	static bool IsSameHost (const std::string& host1, const std::string& host2) // might be another name of the same address
 	{
-		if (host1 == host2) return true;
+		if (boost::iequals (host1, host2)) return true;
 		auto addr1 = i2p::client::context.GetAddressBook ().GetAddress (host1);
 		if (!addr1) return false;
 		auto addr2 = i2p::client::context.GetAddressBook ().GetAddress (host2);
@@ -1666,7 +1675,7 @@ namespace torrents
 	bool TorrentsTunnel::IsOwnTrackerImpl (size_t id, const Torrent& torrent) const
 	{
 		return torrent.GetAnnounceTrackerID () == (int)id ||
-			std::get<0>(m_Trackers[id]).host == i2p::http::URL (torrent.GetAnnounce ()).host;
+			boost::iequals (std::get<0>(m_Trackers[id]).host, i2p::http::URL (torrent.GetAnnounce ()).host);
 	}
 
 	void TorrentsTunnel::ApplyTrackers ()
@@ -1733,9 +1742,14 @@ namespace torrents
 			});
 		bool areFilesReadable = m_Settings->GetFlag (KEY_FILES_READABLE);
 		if (m_AreFilesReadable.exchange (areFilesReadable) != areFilesReadable) // otherwise permissions are not our business
-			for (const auto& it: GetTorrents ())
-				if (it->GetLength ()) // files are known already, otherwise see InitTorrentFiles
-					boost::asio::post (GetDiskIOService (), [this, it]() { SetFilesReadable (it); });
+			boost::asio::post (GetService (), [this, tunnel = weak_from_this ()]() // files of a magnet are set there
+				{
+					auto s = tunnel.lock ();
+					if (!s) return;
+					for (const auto& it: GetTorrents ())
+						if (!it->GetFiles ().empty ()) // known already, otherwise see InitTorrentFiles
+							boost::asio::post (GetDiskIOService (), [this, it]() { SetFilesReadable (it); });
+				});
 		auto localDestination = GetLocalDestination ();
 		auto numbers = GetTunnelNumbers ();
 		// only if they were changed, the pool might use others because of explicit peers

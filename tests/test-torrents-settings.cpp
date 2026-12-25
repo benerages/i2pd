@@ -622,6 +622,15 @@ static void PrivateTracker ()
 	CHECK (!t.tunnel->IsPrivate (*torrent) && used ().size () > 2*A.size ());
 	torrent->m_IsPrivate = true;
 	CHECK (t.tunnel->IsPrivate (*torrent) && used () == "http://" + A + "/announce ");
+	// names are the same in upper case
+	Tunnel other (NewDir ());
+	other.Set (Tracker ("http://tracker.i2p/a", "", "T", "private"));
+	auto upper = other.tunnel->AddTorrent (TorrentFileWith ("http://Tracker.I2P/a")).first;
+	CHECK (upper && other.tunnel->IsPrivate (*upper));
+	CHECK (other.tunnel->AddTracker ("http://tracker.i2p/a", false) == other.tunnel->AddTracker ("http://Tracker.i2p/a", false));
+	int id = other.tunnel->AddTracker ("http://tracker.i2p/a", false);
+	upper->SetAnnounceTrackerID (-1);
+	CHECK (other.tunnel->IsOwnTracker (id, *upper));
 }
 
 static void RPCSettings ()
@@ -1016,6 +1025,30 @@ static void ReadableFiles ()
 	}
 	umask (oldMask);
 }
+
+static void ReadableInOrder ()
+{
+	auto oldMask = umask (077);
+	auto dir = NewDir (), data = dir / "downloads";
+	auto mode = [&]() { return (int)fs::status (data / "e").permissions (); };
+	std::ofstream (data / "e.torrent") << "d4:infod6:lengthi4e4:name1:e12:piece lengthi16384e6:pieces20:" + std::string (20, 'e') + "ee";
+	std::ofstream (data / "e") << "data";
+	{
+		Running r (dir);
+		CHECK (r.tunnel->GetTorrents ().size () == 1 && mode () == 0600);
+		// a list of files might be filled in tunnel's thread right now
+		std::promise<void> done;
+		boost::asio::post (r.service, [&done]() { done.get_future ().wait (); });
+		CHECK (Set (*r.settings, R"({"files-readable":true})"));
+		r.tunnel->ApplySettings ();
+		boost::asio::post (r.tunnel->GetDiskIOService (), boost::asio::use_future ([]() {})).get ();
+		CHECK (mode () == 0600);
+		done.set_value ();
+		r.Sync ();
+		CHECK (mode () == 0644);
+	}
+	umask (oldMask);
+}
 #endif
 
 static void StartupDelayOfNothing ()
@@ -1087,6 +1120,7 @@ int main ()
 	StartupDelayOfNothing ();
 #ifndef _WIN32
 	ReadableFiles ();
+	ReadableInOrder ();
 #endif
 	ManyThreads ();
 	StopWhileDHTIsSwitched (11);

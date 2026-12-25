@@ -201,6 +201,8 @@ namespace torrents
 			std::array<int, 4> GetTunnelNumbers () const; // inbound and outbound length, inbound and outbound quantity
 			bool RequestTracker (size_t trackerID, std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event);
 			void RequestTorrentTrackers (std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event);
+			void SendTrackerRequest (std::shared_ptr<i2p::stream::Stream> stream, std::shared_ptr<Torrent> torrent,
+				std::shared_ptr<boost::beast::http::request<boost::beast::http::string_body> > req, size_t trackerID, TrackerAnnounceEvent event);
 			void TrackerRequestSent (const boost::beast::error_code& ecode, size_t bytes_transferred,
 				std::shared_ptr<i2p::client::BoostAsyncStream> httpStream, std::shared_ptr<Torrent> torrent,
 				std::shared_ptr<boost::beast::http::request<boost::beast::http::string_body> > req, size_t trackerID);

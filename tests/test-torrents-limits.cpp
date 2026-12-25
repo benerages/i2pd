@@ -418,6 +418,15 @@ static void Accounting ()
 	conn.HandleRejectRequestMsg (reject.data (), reject.size ());
 	CHECK (balance () - before < block/2 && conn.m_NumRequests == 3);
 	conn.m_NumRequests = 0;
+	// we have everything, but still upload to this peer
+	auto d = s.Connect (down);
+	auto& leecher = *s.peers[d].conn;
+	for (uint32_t i = 0; i < 3; i++) s.Message (d, eMessageTypeHave, { i });
+	s.Message (d, eMessageTypeUnchoke);
+	s.Run (400ms);
+	CHECK (leecher.m_Stream && !leecher.m_PaidBlocks.empty ());
+	leecher.TorrentComplete ();
+	CHECK (leecher.m_Stream && leecher.m_PaidBlocks.empty () && !leecher.m_NumRequests);
 	// nothing goes on after stop
 	limits->Set (0, 0, 0);
 	limits->Stop ();
@@ -466,11 +475,35 @@ static void PrivateLater ()
 	CHECK (dht->m_Queries.size () == 2);
 	CHECK (!local->GetPeers ().contains (s.dest->GetIdentHash ()));
 	CHECK (local->GetPeers ().contains (ident)); // others have to know
+	dht->m_Torrents.begin ()->second->RemovePeer (ident);
+	local->AddPeer (s.dest->GetIdentHash ());
+	dht->RemoveTorrent (torrent->GetInfoHash ());
+	CHECK (dht->m_Torrents.empty ()); // nobody left
 	// open tracker answers late
 	int tracker = s.tunnel->AddTracker ("http://" + std::string (52, 'a') + ".b32.i2p/a", true);
 	torrent->SetNextTrackerRequestTime (tracker, 1);
 	std::get<0>(torrent->m_TrackerStats[tracker]).emplace (ident);
 	CHECK (!s.tunnel->ConnectToPeers (torrent, tracker));
+	// stream to a tracker is there late
+	auto isSent = [&](TrackerAnnounceEvent event)
+		{
+			auto stream = std::make_shared<i2p::stream::Stream> (s.service, *s.dest->GetStreamingDestination ());
+			auto req = std::make_shared<boost::beast::http::request<boost::beast::http::string_body> > (boost::beast::http::verb::get, "/a", 11);
+			stream->m_IsSendTime = false; // stays in the buffer
+			s.tunnel->SendTrackerRequest (stream, torrent, req, tracker, event);
+			s.Run (0ms);
+			bool sent = !stream->m_SendBuffer.IsEmpty ();
+			stream->m_SendBuffer.CleanUp ();
+			stream->Terminate (false);
+			s.Run (0ms);
+			return sent;
+		};
+	CHECK (!isSent (eTrackerAnnounceEventNone)); // private
+	torrent->m_IsPrivate = false;
+	CHECK (isSent (eTrackerAnnounceEventNone));
+	torrent->SetStopped (true);
+	CHECK (!isSent (eTrackerAnnounceEventStarted)); // paused
+	CHECK (isSent (eTrackerAnnounceEventStopped));
 	dht->m_RoutingTable = nullptr;
 	s.tunnel->m_DHT = nullptr;
 }

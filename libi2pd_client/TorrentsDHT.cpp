@@ -944,7 +944,9 @@ namespace torrents
 	{
 		auto it = m_Torrents.find (infoHash);
 		auto dest = m_Tunnel.GetLocalDestination ();
-		if (it != m_Torrents.end () && dest) it->second->RemovePeer (dest->GetIdentHash ());
+		if (it == m_Torrents.end () || !dest) return;
+		it->second->RemovePeer (dest->GetIdentHash ());
+		if (!it->second->HasPeers ()) m_Torrents.erase (it);
 	}
 
 	void TorrentsDHT::SendNextGetPeersQuery (std::shared_ptr<RequestInfo> info)

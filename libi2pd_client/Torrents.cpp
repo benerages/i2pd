@@ -2049,6 +2049,7 @@ namespace torrents
 		else
 		{
 			ResetStats ();
+			ForgetRequests (); // nothing is needed anymore
 			if (m_IsInterested)
 			{
 				m_IsInterested = false;
