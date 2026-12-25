@@ -68,6 +68,25 @@ test("coming back from the settings asks again", async () => {
     });
 });
 
+test("late answers don't bring back an old header or DHT", async () => {
+    await list({ settings: { "refresh-seconds": 0 } }, async (page, server) => {
+        await page.waitForSelector("#btn-dht:not([hidden])");
+        for (const [method, change, isNew] of [
+            ["dht-stats", () => { server.changed["dht-enabled"] = false; }, () => document.getElementById("btn-dht").hidden],
+            ["session-stats", () => { server.downloadSpeed = 1024; }, () => /1\.0 KiB\/s/.test(document.getElementById("stat-down").textContent)]]) {
+            const old = server.holdNext(method);
+            await page.click("#btn-refresh");
+            await old.arrived;
+            change();
+            await page.click("#btn-refresh");
+            await page.waitForFunction(isNew);
+            old.release();
+            await page.waitForTimeout(200);
+            assert.ok(await page.evaluate(isNew), method);
+        }
+    });
+});
+
 test("sorting on phones starts with the biggest number", async () => {
     await ui({ width: 360, torrents: [torrent(1, "b", { up: 10 }), torrent(2, "c", { up: 30 }), torrent(3, "a", { up: 20 })] }, async page => {
         await page.waitForSelector(row(1));

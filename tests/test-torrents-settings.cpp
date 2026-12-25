@@ -683,12 +683,12 @@ static void ExpiredTimerOfDHT ()
 	CHECK (!t.tunnel->SupportsDHT ());
 }
 
-static void StopWhileDHTIsSwitched ()
+static void StopWhileDHTIsSwitched (int count)
 {
 	auto dir = NewDir ();
 	RPC rpc (dir, true);
 	boost::asio::post (rpc.service, boost::asio::use_future ([&rpc]() { rpc.tunnel->Start (); })).get ();
-	for (int i = 0; i < 11; i++) // the last one switches off
+	for (int i = 0; i < count; i++) // odd: the last one switches off
 		CHECK (rpc.Ok ("i2pd-settings-set", json::serialize (json::object {{ "dht-enabled", bool (i & 1) }})));
 	rpc.server.Stop ();
 	auto ts = std::chrono::steady_clock::now ();
@@ -750,7 +750,8 @@ int main ()
 	RPCTransmission ();
 	MissingDataDirectory ();
 	ManyThreads ();
-	StopWhileDHTIsSwitched ();
+	StopWhileDHTIsSwitched (11);
+	StopWhileDHTIsSwitched (12);
 	ExpiredTimerOfDHT ();
 	LengthChangedMeanwhile ();
 	fs::remove_all (g_Dir);

@@ -562,12 +562,17 @@
     });
 
     // --- Refreshing ---
-    let refreshes = 0;
+    const asked = { torrents: 0, stats: 0, session: 0, dht: 0 };
+    async function newest(name, request) { // null if it was asked again meanwhile, this answer is older
+        const number = ++asked[name];
+        const answer = await request;
+        return number === asked[name] ? answer : null;
+    }
+
     async function refresh() {
-        const number = ++refreshes;
-        const { torrents } = await util.rpc.torrent.get();
-        if (number !== refreshes) return; // asked again meanwhile, this answer is older
-        state.torrents = torrents || [];
+        const answer = await newest("torrents", util.rpc.torrent.get());
+        if (!answer) return;
+        state.torrents = answer.torrents || [];
         const ids = new Set(state.torrents.map(t => t.id));
         state.selected.forEach(id => { if (!ids.has(id)) state.selected.delete(id); });
         if (!ids.has(state.activeId)) state.activeId = null;
@@ -577,7 +582,7 @@
     }
 
     async function refreshStats() {
-        const stats = (await util.rpc.stats())["current-stats"];
+        const stats = (await newest("stats", util.rpc.stats()))?.["current-stats"];
         if (!stats) return;
         $("stat-down").textContent = util.fmt.speed(stats.downloadSpeed);
         $("stat-up").textContent = util.fmt.speed(stats.uploadSpeed);
@@ -585,13 +590,16 @@
     }
 
     async function refreshSession() {
-        state.session = await util.rpc.session();
+        const session = await newest("session", util.rpc.session());
+        if (!session) return;
+        state.session = session;
         const free = state.session["download-dir-free-space"];
         $("stat-disk").textContent = free >= 0 ? `${util.fmt.size(free)} free` : "";
     }
 
     async function refreshDht() {
-        const dht = await util.rpc.dhtStats();
+        const dht = await newest("dht", util.rpc.dhtStats());
+        if (!dht) return;
         $("btn-dht").hidden = !dht.supported;
         $("btn-dht").textContent = `DHT: ${dht.numNodes || 0} nodes`;
     }
@@ -617,7 +625,7 @@
     }
     function dropUpdates() { // answers which are still on their way
         updates++;
-        refreshes++;
+        for (const name in asked) asked[name]++;
         state.refreshing = false;
     }
     const refreshAll = () => update(refresh, refreshStats, refreshSession, refreshDht);

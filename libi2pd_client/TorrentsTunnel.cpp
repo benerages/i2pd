@@ -130,20 +130,28 @@ namespace torrents
 		auto& service = GetService ();
 		if (!service.stopped () && !service.get_executor ().running_in_this_thread ())
 		{
-			// DHT might be used or switched there right now. See ClientDestination::Stop
+			// DHT might be used or switched there right now. See ClientDestination::Stop.
+			// Deleted there as well, an expired timer might still wait for the thread when the tunnel is deleted
 			auto done = std::make_shared<std::promise<void> >();
 			auto future = done->get_future ();
 			boost::asio::post (service, [this, tunnel = weak_from_this (), done]()
 				{
 					auto s = tunnel.lock ();
-					if (s && m_DHT) m_DHT->Stop ();
+					if (s && m_DHT)
+					{
+						m_DHT->Stop ();
+						m_DHT = nullptr;
+					}
 					done->set_value ();
 				});
 			if (future.wait_for (std::chrono::seconds (STOP_DHT_TIMEOUT)) != std::future_status::ready)
 				LogPrint (eLogError, "TorrentsTunnel: DHT didn't stop in ", STOP_DHT_TIMEOUT, " seconds");
 		}
 		else if (m_DHT)
+		{
 			m_DHT->Stop ();
+			m_DHT = nullptr;
+		}
 		auto localDestination = GetLocalDestination ();
 		if (localDestination)
 		{

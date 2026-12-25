@@ -45,7 +45,7 @@ export const defaultSettings = () => ({
 // options: auth, torrents, settings, readOnly, problems, check (values) -> errors, supported
 export async function startServer(options = {}) {
     const o = { auth: false, torrents: [], settings: {}, readOnly: {}, problems: [], check: () => ({}), supported: true, ...options };
-    const state = { options: o, torrents: o.torrents, sessions: new Set(), calls: [], changed: { ...o.settings }, restart: [], failing: false };
+    const state = { options: o, torrents: o.torrents, sessions: new Set(), calls: [], changed: { ...o.settings }, restart: [], failing: false, downloadSpeed: 122880 };
     const sid = req => /sid=(\w+)/.exec(req.headers.cookie || "")?.[1];
 
     const settings = () => ({
@@ -56,8 +56,8 @@ export async function startServer(options = {}) {
     const methods = {
         "torrent-get": () => ({ torrents: state.torrents }),
         "session-get": () => ({ "dht-enabled": settings().values["dht-enabled"], "download-dir": "/var/lib/i2pd/downloads", "download-dir-free-space": 5e11 }),
-        "session-stats": () => ({ "current-stats": { downloadSpeed: 122880, uploadSpeed: 40960, downloadedBytes: 5e9, uploadedBytes: 1e9 } }),
-        "dht-stats": a => a.fields?.includes("torrentHashes") ? { torrentHashes: ["ab".repeat(20)] } : { supported: true, numNodes: 143, numTorrents: 1 },
+        "session-stats": () => ({ "current-stats": { downloadSpeed: state.downloadSpeed, uploadSpeed: 40960, downloadedBytes: 5e9, uploadedBytes: 1e9 } }),
+        "dht-stats": a => a.fields?.includes("torrentHashes") ? { torrentHashes: ["ab".repeat(20)] } : { supported: settings().values["dht-enabled"], numNodes: 143, numTorrents: 1 },
         "torrent-remove": a => { const ids = [a.ids].flat(); state.torrents = state.torrents.filter(t => !ids.includes(t.id)); return {}; },
         "torrent-add": () => { const id = state.torrents.length + 1; state.torrents.push(torrent(id, `added ${id}`)); return {}; }
     };
