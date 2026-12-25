@@ -667,6 +667,8 @@ namespace torrents
 				return GetTrackerStats (torrent);
 			if (field == "files")
 				return GetFiles (torrent);
+			if (field == "isPrivate")
+				return m_Tunnel->IsPrivate (*torrent);
 			auto it = fields.find (field);
 			if (it != fields.end ())
 				return it->second (torrent);

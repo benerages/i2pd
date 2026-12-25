@@ -319,6 +319,7 @@ namespace torrents
 			bool IsActive () const { return !m_Connections.empty (); }
 			TorrentStatus GetStatus () const;
 			bool IsSingleFile () const { return m_IsSingleFile; }
+			bool IsPrivate () const { return m_IsPrivate; } // BEP27, see TorrentsTunnel::IsPrivate
 			bool HasPaddings () const { return m_HasPaddings; }
 			bool IsVerifying () const { return m_IsVerifying; }
 			void SetVerifying (bool verifying);
@@ -430,7 +431,7 @@ namespace torrents
 			std::vector<Piece> m_Pieces;
 			std::vector<TrackerStats> m_TrackerStats;
 			std::unordered_map<i2p::data::IdentHash, std::weak_ptr<PeerConnection> > m_Connections; // remote ident hash -> connection
-			std::atomic<bool> m_IsComplete;
+			std::atomic<bool> m_IsComplete, m_IsPrivate;
 			bool m_IsStopped, m_IsSingleFile, m_HasPaddings;
 			std::atomic<bool> m_IsVerifying, m_IsQueuedToVerify, m_IsVerificationCancelled;
 			std::list<std::shared_ptr<TorrentFile> > m_Files;

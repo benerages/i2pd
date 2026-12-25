@@ -298,7 +298,7 @@ namespace torrents
 		std::vector<TorrentsTracker> trackers;
 		for (const auto& it: value->as_array ())
 			trackers.push_back ({ std::string (it.at ("name").as_string ()), std::string (it.at ("website").as_string ()),
-				std::string (it.at ("announce").as_string ()), it.at ("type") == "open" });
+				std::string (it.at ("announce").as_string ()), it.at ("type") == "open", it.at ("type") == "private" });
 		return trackers;
 	}
 
@@ -482,8 +482,8 @@ namespace torrents
 					fail (prefix + "announce", "Must be an http:// or udp:// address of an .i2p host.");
 				else if (std::any_of (trackers.begin (), trackers.end (), [&announce](const auto& it) { return it.at ("announce").as_string () == announce; }))
 					fail (prefix + "announce", "This tracker is already in the list.");
-				if (tracker["type"] != "standard" && tracker["type"] != "open")
-					fail (prefix + "type", "Must be standard or open.");
+				if (tracker["type"] != "standard" && tracker["type"] != "open" && tracker["type"] != "private")
+					fail (prefix + "type", "Must be standard, open or private.");
 				trackers.push_back (std::move (tracker));
 			}
 			return trackers;
@@ -500,7 +500,7 @@ namespace torrents
 		boost::json::array trackers;
 		for (const auto& it: GetTrackers ())
 			trackers.push_back (boost::json::object {{ "name", it.name }, { "website", it.website },
-				{ "announce", it.announce }, { "type", it.open ? "open" : "standard" }});
+				{ "announce", it.announce }, { "type", it.open ? "open" : it.isPrivate ? "private" : "standard" }});
 		values[KEY_TRACKERS] = std::move (trackers);
 		for (const auto& it: NUMBERS)
 			if (it.i2cpName.empty ())
@@ -626,7 +626,10 @@ namespace torrents
 		auto trackers = GetValues ().at (KEY_TRACKERS).as_array ();
 		auto it = std::find_if (trackers.begin (), trackers.end (), [announce](const auto& tracker) { return std::string_view (tracker.at ("announce").as_string ()) == announce; });
 		if (it != trackers.end ())
+		{
+			if (it->at ("type") == "private") return false; // other torrents must not be announced there
 			it->as_object ()["type"] = "open";
+		}
 		else
 			trackers.push_back (boost::json::object {{ "name", GetHost (announce).substr (0, MAX_NAME_LENGTH) }, { "website", "" },
 				{ "announce", announce }, { "type", "open" }});

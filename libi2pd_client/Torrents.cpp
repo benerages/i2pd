@@ -705,7 +705,7 @@ namespace torrents
 	}
 
 	Torrent::Torrent ():
-		m_AnnounceTrackerID (-1), m_Length (0), m_PieceLength (0), m_IsComplete (false),
+		m_AnnounceTrackerID (-1), m_Length (0), m_PieceLength (0), m_IsComplete (false), m_IsPrivate (false),
 		m_IsStopped (false), m_IsSingleFile (true), m_HasPaddings (false), m_IsVerifying (false),
 		m_IsQueuedToVerify (false), m_IsVerificationCancelled (false),
 		m_Uploaded (0), m_Downloaded (0), m_NextUpdateStatusTime (0), m_NextUpdateResumeFileTime (),
@@ -828,6 +828,13 @@ namespace torrents
 				}
 				else if (key == "files")
 					return ParseFiles (buf);
+				else if (key == "private") // BEP27
+				{
+					if (buf.empty () || buf.front () != 'i') return 0; // skipped
+					auto [value, l] = ExtractInteger (buf);
+					if (l) m_IsPrivate = value == 1;
+					return l;
+				}
 				else if (key == "meta version")
 				{
 					auto [value, l] = ExtractInteger (buf);
@@ -1922,7 +1929,7 @@ namespace torrents
 
 	void PeerConnection::Connect ()
 	{
-		if (m_Torrent && m_Torrent->AddConnection (shared_from_this ()))
+		if (m_Torrent && GetTorrentsTunnel ()->CanConnectToPeer (*m_Torrent, m_Origin) && m_Torrent->AddConnection (shared_from_this ()))
 		{
 			SendHandshakeMsg ();
 			ScheduleHandshakeReceiveTimer ();
@@ -1931,7 +1938,7 @@ namespace torrents
 		else
 		{
 			LogPrint (eLogWarning, "Torrents: Connection with peer ",
-				i2p::data::GetIdentHashAbbreviation (m_Stream->GetRemoteIdentity ()->GetIdentHash ()), " already exists");
+				i2p::data::GetIdentHashAbbreviation (m_Stream->GetRemoteIdentity ()->GetIdentHash ()), " already exists or is not allowed");
 			Terminate ();
 			return;
 		}
@@ -2912,10 +2919,11 @@ namespace torrents
 				}
 			}
 			// BEP11
-			if (m_RemoteMsgIDI2PPEX)
+			bool isPrivate = GetTorrentsTunnel ()->IsPrivate (*m_Torrent);
+			if (m_RemoteMsgIDI2PPEX && !isPrivate)
 				NotifyPEXPeers ();
 			// BEP5
-			if (m_RemoteMsgIDI2PDHT && GetTorrentsTunnel ()->SupportsDHT ())
+			if (m_RemoteMsgIDI2PDHT && !isPrivate && GetTorrentsTunnel ()->SupportsDHT ())
 				SendDHTPortAdvertisement ();
 		}
 		else
@@ -2953,7 +2961,9 @@ namespace torrents
 		if (!extendedMsgID) // handshake
 		{
 			str = CreateDictionary ({
-				{ "m", GetTorrentsTunnel ()->SupportsDHT () ?
+				{ "m", GetTorrentsTunnel ()->IsPrivate (*m_Torrent) ?
+					CreateDictionary ({{ EXTENSION_NAME_UT_METADATA, CreateInteger (EXTENSION_MSGID_UT_METADATA) }}) :
+					GetTorrentsTunnel ()->SupportsDHT () ?
 					CreateDictionary ({
 						{ EXTENSION_NAME_I2P_DHT, CreateInteger (EXTENSION_MSGID_I2P_DHT) },
 						{ EXTENSION_NAME_I2P_PEX, CreateInteger (EXTENSION_MSGID_I2P_PEX) },

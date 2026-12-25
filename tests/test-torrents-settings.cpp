@@ -272,7 +272,8 @@ static void Trackers ()
 		CHECK (SetError (s, Tracker ("http://a.i2p/", it)) == "trackers.0.website");
 	CHECK (SetError (s, Tracker ("http://a.i2p/", "", "")) == "trackers.0.name");
 	CHECK (SetError (s, Tracker ("http://a.i2p/", "", "a\nb")) == "trackers.0.name");
-	CHECK (SetError (s, Tracker ("http://a.i2p/", "", "T", "private")) == "trackers.0.type"); // not yet
+	CHECK (SetError (s, Tracker ("http://a.i2p/", "", "T", "secret")) == "trackers.0.type");
+	CHECK (Set (s, Tracker ("http://a.i2p/", "", "T", "private")));
 	CHECK (SetError (s, R"({"trackers":[{"name":"A","website":"","announce":"http://a.i2p/","type":"open"},
 		{"name":"B","website":"","announce":"http://a.i2p/","type":"standard"}]})") == "trackers.1.announce");
 	CHECK (SetError (s, R"({"trackers":[1]})") == "trackers");
@@ -576,6 +577,45 @@ static void OwnTracker ()
 	inService ([&]() { torrent->SetStopped (false); tunnel.HandleTrackerRequestsCheckTimer ({}); });
 	CHECK (torrent->GetTrackerError (other).empty ());
 	CHECK (numTrackers () == 1);
+	auto isPrivate = [&rpc]()
+		{
+			return rpc.Call ("torrent-get", R"({"fields":["isPrivate"]})").at ("arguments").at ("torrents").as_array ().at (0).at ("isPrivate").as_bool ();
+		};
+	CHECK (!isPrivate ());
+	torrent->m_IsPrivate = true;
+	CHECK (isPrivate ());
+}
+
+static void PrivateTracker ()
+{
+	auto dir = NewDir ();
+	Tunnel t (dir);
+	auto list = [](std::string_view type)
+		{
+			json::array trackers;
+			for (auto [host, t]: { std::pair { A, type }, std::pair { B, std::string_view ("open") } })
+				trackers.push_back (json::object {{ "name", "T" }, { "website", "" }, { "announce", "http://" + host + "/announce" }, { "type", t }});
+			return json::serialize (json::object {{ "use-open-trackers", true }, { "trackers", trackers }});
+		};
+	t.Set (list ("private"));
+	CHECK (Make (dir).GetTrackers ()[0].isPrivate && !Make (dir).GetTrackers ()[0].open && !Make (dir).GetTrackers ()[1].isPrivate);
+	CHECK (t.settings->Get ().at ("values").at ("trackers").at (0).at ("type") == "private");
+	CHECK (t.Common () == (std::set<std::string> { "http://" + B + "/announce" }));
+	auto torrent = t.tunnel->AddTorrent (TorrentFileWith ("http://" + A + "/announce")).first;
+	auto used = [&]()
+		{
+			std::string ids;
+			for (size_t i = 0; i < t.tunnel->GetNumTrackers (); i++)
+				if (t.tunnel->IsTrackerUsed (i, *torrent)) ids += t.tunnel->GetTrackerAnnounce (i) + " ";
+			return ids;
+		};
+	CHECK (t.tunnel->IsPrivate (*torrent) && !torrent->IsPrivate ());
+	CHECK (used () == "http://" + A + "/announce ");
+	CHECK (!t.settings->AddOpenTracker ("http://" + A + "/announce")); // stays private
+	t.Set (list ("standard"));
+	CHECK (!t.tunnel->IsPrivate (*torrent) && used ().size () > 2*A.size ());
+	torrent->m_IsPrivate = true;
+	CHECK (t.tunnel->IsPrivate (*torrent) && used () == "http://" + A + "/announce ");
 }
 
 static void RPCSettings ()
@@ -949,6 +989,7 @@ int main ()
 	TunnelDHT ();
 	TunnelNumbers ();
 	OwnTracker ();
+	PrivateTracker ();
 	RPCSettings ();
 	RPCTransmission ();
 	MissingDataDirectory ();

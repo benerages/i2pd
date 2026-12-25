@@ -131,6 +131,8 @@ namespace torrents
 			std::string GetTrackerAnnounce (size_t id) const;
 			size_t GetNumTrackers () const;
 			bool IsTrackerUsed (size_t id, const Torrent& torrent) const; // common or torrent's own
+			bool IsPrivate (const Torrent& torrent) const; // because of torrent itself or its tracker
+			bool CanConnectToPeer (const Torrent& torrent, PeerConnectionOrigin origin) const;
 			int AddTracker (std::string_view announce, bool isCommon); // tarckerID or -1 if not inserted
 			std::shared_ptr<Torrent> FindTorrent (const Torrent::InfoHash& infoHash) const;
 			std::shared_ptr<Torrent> FindTorrentByID (int id) const;
@@ -189,6 +191,9 @@ namespace torrents
 			void HandleStartupTimer (const boost::system::error_code& ecode);
 			int FindTracker (const i2p::http::URL& url) const; // -1 if not found, m_TrackersMutex must be locked
 			void ApplyTrackers ();
+			bool IsPrivateTracker (const Torrent& torrent) const; // m_TrackersMutex must be locked
+			void PrivateChanged (std::shared_ptr<Torrent> torrent); // disconnect from peers which are not allowed anymore
+			void AnnounceToDHT (std::shared_ptr<Torrent> torrent);
 			void ApplyLimits (); // in the service thread
 			std::array<int, 4> GetTunnelNumbers () const; // inbound and outbound length, inbound and outbound quantity
 			bool RequestTracker (size_t trackerID, std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event);
@@ -245,7 +250,8 @@ namespace torrents
 			const std::shared_ptr<TorrentsLimits> m_Limits;
 			bool m_CanAddTorrents = true;
 			std::vector<TrackerInfo> m_Trackers; // index is tracker ID, never remove
-			mutable std::mutex m_TrackersMutex;
+			std::vector<i2p::http::URL> m_PrivateTrackers;
+			mutable std::mutex m_TrackersMutex; // for both
 			bool m_AreTrackersFromSettings = false;
 			std::array<int, 4> m_TunnelNumbers {}; // of settings, used by the tunnel pool
 			std::map<Torrent::InfoHash, std::shared_ptr<Torrent> > m_Torrents;

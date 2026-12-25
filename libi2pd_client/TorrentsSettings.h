@@ -40,6 +40,7 @@ namespace torrents
 	{
 		std::string name, website, announce;
 		bool open; // use for every torrent, not only for the ones with this tracker
+		bool isPrivate = false; // no other source of peers for torrents with this tracker
 	};
 
 	struct TorrentsTunnelConfig // from tunnels.conf

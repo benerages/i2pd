@@ -91,6 +91,7 @@ struct Swarm
 		std::shared_ptr<i2p::stream::Stream> stream;
 		size_t blocks = 0, requests = 0, rejects = 0;
 		bool choked = true;
+		std::string extended;
 	};
 	std::vector<Peer> peers;
 
@@ -109,7 +110,7 @@ struct Swarm
 		dest->Stop ();
 	}
 
-	std::shared_ptr<Torrent> Add (const std::string& name, size_t numBlocks, bool complete)
+	std::shared_ptr<Torrent> Add (const std::string& name, size_t numBlocks, bool complete, const std::string& more = "")
 	{
 		std::string content (4*BLOCK, name[0]), hash (SHA_DIGEST_LENGTH, 0), hashes;
 		SHA1 ((const uint8_t *)content.data (), content.size (), (uint8_t *)hash.data ());
@@ -120,7 +121,7 @@ struct Swarm
 			for (size_t i = 0; i < numBlocks/4; i++) f << content;
 		}
 		auto torrent = tunnel->AddTorrent ("d4:infod6:lengthi" + std::to_string (numBlocks*BLOCK) + "e4:name" + std::to_string (name.size ()) + ":" + name +
-			"12:piece lengthi" + std::to_string (4*BLOCK) + "e6:pieces" + std::to_string (hashes.size ()) + ":" + hashes + "ee").first;
+			"12:piece lengthi" + std::to_string (4*BLOCK) + "e6:pieces" + std::to_string (hashes.size ()) + ":" + hashes + more + "ee").first;
 		Sync ();
 		CHECK (torrent && torrent->IsComplete () == complete);
 		return torrent;
@@ -170,6 +171,7 @@ struct Swarm
 				case eMessageTypeChoke: peer.choked = true; break;
 				case eMessageTypeUnchoke: peer.choked = false; break;
 				case eMessageTypeRejectRequest: peer.rejects++; break;
+				case eMessageTypeExtended: peer.extended.append ((const char *)msg + 5, len - 1).append ("\n"); break;
 				case eMessageTypePiece: peer.blocks++; if (onPiece) onPiece (peer); break;
 				case eMessageTypeRequest:
 					peer.requests++;
@@ -343,6 +345,48 @@ static void UploadSlots ()
 	CHECK (choked () == ".cc.");
 }
 
+// private torrents get peers from their own tracker only
+static void PrivateTorrent ()
+{
+	Swarm s;
+	CHECK (!s.Add ("f", 4, false, "7:privatei0e")->IsPrivate ());
+	CHECK (!s.Add ("g", 4, false, "7:private1:1")->IsPrivate ());
+	auto open = s.Add ("h", 4, false), closed = s.Add ("i", 4, false, "7:privatei1e");
+	CHECK (!open->IsPrivate () && closed->IsPrivate ());
+	i2p::data::IdentHash peer; peer.Randomize ();
+	s.tunnel->m_DHT = std::make_shared<TorrentsDHT> (*s.tunnel, 7000, std::string_view ("\0", 1));
+	std::string offer = "d1:md7:i2p_dhti3e7:i2p_pexi2e11:ut_metadatai1eee", pex = "d5:added32:" + std::string ((const char *)peer.data (), 32) + "e";
+	for (auto torrent: { open, closed })
+	{
+		bool isPrivate = torrent == closed;
+		size_t a = s.Connect (torrent), b = s.Connect (torrent);
+		auto& conn = *s.peers[a].conn;
+		conn.SendExtendedMsg ();
+		s.Run (0ms);
+		auto hello = s.peers[a].extended; s.peers[a].extended.clear ();
+		CHECK (hello.find ("ut_metadata") != std::string::npos);
+		CHECK ((hello.find ("i2p_pex") == std::string::npos) == isPrivate && (hello.find ("i2p_dht") == std::string::npos) == isPrivate);
+		// peer supports everything
+		conn.HandleExtendedMsg ((const uint8_t *)(std::string (1, 0) + offer).data (), offer.size () + 1);
+		s.Run (0ms);
+		CHECK ((s.peers[a].extended.find ("rport") == std::string::npos) == isPrivate);
+		conn.HandleExtendedMsg ((const uint8_t *)("\2" + pex).data (), pex.size () + 1); // must not connect. Checked below
+		CHECK (s.tunnel->CanConnectToPeer (*torrent, ePeerConnectionOriginPEX) != isPrivate);
+		CHECK (s.tunnel->CanConnectToPeer (*torrent, ePeerConnectionOriginDHT) != isPrivate);
+		CHECK (s.tunnel->CanConnectToPeer (*torrent, ePeerConnectionOriginTracker));
+		(void)b;
+	}
+	s.tunnel->m_DHT = nullptr;
+	// magnet turns out to be private: peers of other origin have to go
+	auto torrent = s.Add ("j", 4, false);
+	size_t a = s.Connect (torrent), b = s.Connect (torrent);
+	s.peers[a].conn->m_Origin = ePeerConnectionOriginPEX;
+	torrent->m_IsPrivate = true;
+	s.tunnel->PrivateChanged (torrent);
+	s.Run (0ms);
+	CHECK (!s.peers[a].conn->m_Stream && s.peers[b].conn->m_Stream);
+}
+
 int main ()
 {
 	g_Dir = fs::temp_directory_path () / ("i2pd-test-limits-" + std::to_string (std::random_device ()()));
@@ -351,6 +395,7 @@ int main ()
 	UploadLimit ();
 	DownloadLimit ();
 	UploadSlots ();
+	PrivateTorrent ();
 	fs::remove_all (g_Dir);
 	return 0;
 }
