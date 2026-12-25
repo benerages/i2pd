@@ -908,6 +908,7 @@ namespace torrents
 			if (verification && !verification->isFinalCheck)
 			{
 				verification->restart = true; // start after verification
+				verification->numTorrents = numTorrents;
 				return;
 			}
 		}
@@ -932,7 +933,14 @@ namespace torrents
 		});
 	}
 
-	bool TorrentsTunnel::VerifyTorrent (int id)
+	void TorrentsTunnel::VerifyTorrents (const std::vector<int>& ids)
+	{
+		std::set<int> unique (ids.begin (), ids.end ());
+		for (auto id: unique)
+			VerifyTorrent (id, unique.size ());
+	}
+
+	bool TorrentsTunnel::VerifyTorrent (int id, size_t numTorrents)
 	{
 		std::shared_ptr<Torrent> torrent;
 		{
@@ -942,15 +950,15 @@ namespace torrents
 			torrent = it->second.lock ();
 			if (!torrent) return false;
 		}
-		boost::asio::post (GetService (), [this, torrent]()
+		boost::asio::post (GetService (), [this, torrent, numTorrents]()
 		{
 			{
 				std::lock_guard<std::mutex> l(m_VerificationMutex);
 				if (m_IsVerificationStopped || FindVerification (torrent)) return; // already requested
 			}
 			bool restart = !torrent->IsStopped ();
-			if (restart) StopTorrent (torrent);
-			QueueVerification (torrent, restart, false);
+			if (restart) StopTorrent (torrent, numTorrents);
+			QueueVerification (torrent, restart, false, numTorrents);
 		});
 		return true;
 	}
@@ -1139,53 +1147,50 @@ namespace torrents
 		req->set (boost::beast::http::field::host, reqURL.host);
 		req->set (boost::beast::http::field::user_agent, "I2PSocketEepGet");
 		req->keep_alive (false); // Connection: close
-		CreateStream ([this, req, torrent, trackerID, event](std::shared_ptr<i2p::stream::Stream> stream)
+		CreateStream ([tunnel = GetWeakPtr (), req, torrent, trackerID, event](std::shared_ptr<i2p::stream::Stream> stream)
 			{
-				if (stream) SendTrackerRequest (stream, torrent, req, trackerID, event);
+				if (stream) SendTrackerRequest (tunnel, stream, torrent, req, trackerID, event);
 			}, address, reqURL.port);
 		return true;
 	}
 
-	void TorrentsTunnel::SendTrackerRequest (std::shared_ptr<i2p::stream::Stream> stream, std::shared_ptr<Torrent> torrent,
+	void TorrentsTunnel::SendTrackerRequest (std::weak_ptr<TorrentsTunnel> tunnel, std::shared_ptr<i2p::stream::Stream> stream, std::shared_ptr<Torrent> torrent,
 		std::shared_ptr<boost::beast::http::request<boost::beast::http::string_body> > req, size_t trackerID, TrackerAnnounceEvent event)
 	{
-		// might be private or paused since the stream was requested
-		if (!IsTrackerUsed (trackerID, *torrent) || (torrent->IsStopped () && event != eTrackerAnnounceEventStopped))
+		auto s = tunnel.lock ();
+		// might be private or paused since the stream was requested. If the tunnel is deleted trackers have to know that we stopped
+		if ((s && !s->IsTrackerUsed (trackerID, *torrent)) || ((!s || torrent->IsStopped ()) && event != eTrackerAnnounceEventStopped))
 		{
 			stream->AsyncClose ();
 			return;
 		}
 		auto httpStream = std::make_shared<i2p::client::BoostAsyncStream>(stream);
 		boost::beast::http::async_write (*httpStream, *req,
-			std::bind (&TorrentsTunnel::TrackerRequestSent, this, std::placeholders::_1,
-				std::placeholders::_2, httpStream, torrent, req, trackerID));
+			[tunnel, httpStream, torrent, req, trackerID](const boost::beast::error_code& ecode, size_t bytes_transferred)
+			{
+				if (!ecode) ReceiveTrackerResponse (tunnel, httpStream, torrent, trackerID);
+			});
 	}
 
-	void TorrentsTunnel::TrackerRequestSent (const boost::beast::error_code& ecode, size_t bytes_transferred,
-		std::shared_ptr<i2p::client::BoostAsyncStream> httpStream, std::shared_ptr<Torrent> torrent,
-		std::shared_ptr<boost::beast::http::request<boost::beast::http::string_body> > req, size_t trackerID)
+	void TorrentsTunnel::ReceiveTrackerResponse (std::weak_ptr<TorrentsTunnel> tunnel, std::shared_ptr<i2p::client::BoostAsyncStream> httpStream,
+		std::shared_ptr<Torrent> torrent, size_t trackerID)
 	{
-		if (!ecode)
-		{
-			// receive
-			auto buf = std::make_shared<boost::beast::flat_buffer> ();
-			auto res = std::make_shared<boost::beast::http::response<boost::beast::http::string_body> >();
-			boost::beast::http::async_read (*httpStream, *buf, *res,
-				[this, httpStream, torrent, buf, res, trackerID](const boost::beast::error_code& ecode, size_t bytes_transferred)
+		auto buf = std::make_shared<boost::beast::flat_buffer> ();
+		auto res = std::make_shared<boost::beast::http::response<boost::beast::http::string_body> >();
+		boost::beast::http::async_read (*httpStream, *buf, *res,
+			[tunnel, httpStream, torrent, buf, res, trackerID](const boost::beast::error_code& ecode, size_t bytes_transferred)
+			{
+				httpStream->GetStream ()->AsyncClose ();
+				auto s = tunnel.lock ();
+				if (ecode || !s || s->m_IsStopped) return;
+				if (res->result () == boost::beast::http::status::ok)
 				{
-					httpStream->GetStream ()->AsyncClose ();
-					if (!ecode)
-					{
-						if (res->result () == boost::beast::http::status::ok)
-						{
-							torrent->ParseTrackerResponse (trackerID, res->body ());
-							ConnectToPeers (torrent, trackerID);
-						}
-						else
-							LogPrint (eLogWarning, "TorrentsTunnel: Tracker ", trackerID, " response code ", res->result_int());
-					}
-				});
-		}
+					torrent->ParseTrackerResponse (trackerID, res->body ());
+					s->ConnectToPeers (torrent, trackerID);
+				}
+				else
+					LogPrint (eLogWarning, "TorrentsTunnel: Tracker ", trackerID, " response code ", res->result_int());
+			});
 	}
 
 	void TorrentsTunnel::ConnectToPeer (std::shared_ptr<Torrent> torrent, const i2p::data::IdentHash& peer,
@@ -1198,13 +1203,16 @@ namespace torrents
 			LogPrint (eLogInfo, "TorrentsTunnel: Can't connect to self");
 			return;
 		}
-		CreateStream ([this, torrent, peer, origin](std::shared_ptr<i2p::stream::Stream> stream)
+		CreateStream ([tunnel = GetWeakPtr (), torrent, peer, origin](std::shared_ptr<i2p::stream::Stream> stream)
 			{
-				if (stream)
+				auto s = tunnel.lock ();
+				if (stream && (!s || s->m_IsStopped))
+					stream->AsyncClose ();
+				else if (stream)
 				{
 					LogPrint (eLogDebug, "TorrentsTunnel: Connected to peer ", peer.ToBase32 () + ".b32.i2p");
-					auto connection = std::make_shared<PeerConnection>(shared_from_this (), stream, torrent, origin);
-					AddHandler (connection);
+					auto connection = std::make_shared<PeerConnection>(s, stream, torrent, origin);
+					s->AddHandler (connection);
 					connection->Connect ();
 				}
 				else
@@ -1865,13 +1873,13 @@ namespace torrents
 		});
 	}
 
-	void TorrentsTunnel::QueueVerification (std::shared_ptr<Torrent> torrent, bool restart, bool isFinalCheck)
+	void TorrentsTunnel::QueueVerification (std::shared_ptr<Torrent> torrent, bool restart, bool isFinalCheck, size_t numTorrents)
 	{
 		if (!torrent) return;
 		std::lock_guard<std::mutex> l(m_VerificationMutex);
 		if (m_IsVerificationStopped || FindVerification (torrent)) return;
 		torrent->SetQueuedToVerify (true);
-		m_VerificationQueue.push_back (std::make_shared<Verification>(Verification{ torrent, restart, isFinalCheck, false, false, {} }));
+		m_VerificationQueue.push_back (std::make_shared<Verification>(Verification{ torrent, restart, isFinalCheck, false, false, {}, numTorrents }));
 		if (!m_CurrentVerification)
 			StartNextVerification ();
 	}
@@ -1999,7 +2007,7 @@ namespace torrents
 			}
 		}
 		else if (verification->restart)
-			StartTorrent (torrent);
+			StartTorrent (torrent, verification->numTorrents);
 	}
 
 	void TorrentsTunnel::ResetCompleteTorrent (std::shared_ptr<Verification> verification)

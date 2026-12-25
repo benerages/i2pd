@@ -9,8 +9,8 @@ i2pd (3.0.0+git20261225-1+deb13u16) trixie; urgency=medium
     looked up their names in the normal DNS when the settings were shown
   * Torrents: names of trackers which are not in the address book are not
     looked up through the shared destination anymore
-  * Torrents: several torrents started, paused, reannounced or deleted at
-    once are announced spread over time
+  * Torrents: several torrents started, paused, verified, reannounced or
+    deleted at once are announced spread over time
   * Merge upstream up to 711b026c: not more than 16 tunnels per direction,
     also if I2CP clients change the number later
 

@@ -907,9 +907,7 @@ namespace torrents
 	std::string JSONRPCHandler::HandleTorrentVerify (boost::json::object&& jsonRequest)
 	{
 		auto arguments = jsonRequest.at ("arguments").as_object ();
-		auto torrentIds = GetTorrentIds (arguments);
-		for (auto id: torrentIds)
-			m_Tunnel->VerifyTorrent (id);
+		m_Tunnel->VerifyTorrents (GetTorrentIds (arguments));
 		boost::json::object response; // always empty
 		return SuccessResponse (GetTag (jsonRequest), std::move (response));
 	}

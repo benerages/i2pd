@@ -493,7 +493,7 @@ static void PrivateLater ()
 			auto stream = std::make_shared<i2p::stream::Stream> (s.service, *s.dest->GetStreamingDestination ());
 			auto req = std::make_shared<boost::beast::http::request<boost::beast::http::string_body> > (boost::beast::http::verb::get, "/a", 11);
 			stream->m_IsSendTime = false; // stays in the buffer
-			s.tunnel->SendTrackerRequest (stream, torrent, req, tracker, event);
+			s.tunnel->SendTrackerRequest (s.tunnel, stream, torrent, req, tracker, event);
 			s.Run (0ms);
 			bool sent = !stream->m_SendBuffer.IsEmpty ();
 			stream->m_SendBuffer.CleanUp ();
@@ -678,6 +678,17 @@ static void AnnouncedLater ()
 		s.Run (0ms);
 		CHECK (pending.empty ());
 	}
+	// verified and started again
+	s.tunnel->VerifyTorrents (two);
+	s.service.restart (); s.service.poll ();
+	CHECK (pending.size () == 2);
+	s.tunnel->VerifyTorrents ({}); // nothing
+	for (int i = 0; i < 1000 && (torrents[0]->IsStopped () || torrents[1]->IsStopped ()); i++) s.Run (1ms);
+	CHECK (pending.size () == 2);
+	for (const auto& it: pending) CHECK (it.second.event == eTrackerAnnounceEventStarted);
+	for (int i: { 0, 1 }) s.tunnel->StartTorrent (two[i]);
+	s.Run (0ms);
+	CHECK (pending.empty ());
 	// the same one twice is a single one
 	reset ();
 	s.tunnel->StopTorrents ({ two[0], two[0] });
@@ -714,6 +725,35 @@ static void AnnouncedLater ()
 	CHECK (pending.size () == 1 && numAsked () == 1);
 }
 
+// the tunnel is deleted at shutdown, but the destination works a bit longer
+static void TrackerAfterStop ()
+{
+	Swarm s;
+	auto torrent = s.Add ("after", 4, false);
+	auto tunnel = std::make_shared<TorrentsTunnel> ("after", s.dest, g_Dir.string (), "", false);
+	std::weak_ptr<TorrentsTunnel> deleted = tunnel;
+	tunnel.reset ();
+	CHECK (deleted.expired ());
+	auto send = [&](TrackerAnnounceEvent event)
+		{
+			auto stream = std::make_shared<i2p::stream::Stream> (s.service, *s.dest->GetStreamingDestination ());
+			stream->m_Status = i2p::stream::eStreamStatusOpen;
+			stream->m_IsSendTime = false; // stays in the buffer
+			auto req = std::make_shared<boost::beast::http::request<boost::beast::http::string_body> >(boost::beast::http::verb::get, "/a", 11);
+			TorrentsTunnel::SendTrackerRequest (deleted, stream, torrent, req, 0, event);
+			s.Run (0ms);
+			auto size = stream->m_SendBuffer.GetSize ();
+			stream->m_SendBuffer.CleanUp ();
+			stream->Terminate (false);
+			return size;
+		};
+	CHECK (send (eTrackerAnnounceEventNone) == 0);
+	CHECK (send (eTrackerAnnounceEventStarted) == 0);
+	torrent->SetStopped (true);
+	CHECK (send (eTrackerAnnounceEventStopped) > 0); // trackers have to know
+	s.Run (0ms);
+}
+
 int main ()
 {
 	g_Dir = fs::temp_directory_path () / ("i2pd-test-limits-" + std::to_string (std::random_device ()()));
@@ -727,6 +767,7 @@ int main ()
 	PrivateLater ();
 	NoLookups ();
 	AnnouncedLater ();
+	TrackerAfterStop ();
 	fs::remove_all (g_Dir);
 	return 0;
 }

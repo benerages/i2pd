@@ -107,6 +107,7 @@ namespace torrents
 				bool cancelled;
 				bool filesFailed; // can't be read or renamed
 				std::vector<size_t> damagedPieces;
+				size_t numTorrents = 1; // stopped and started together with this one
 			};
 
 			using TrackerInfo = std::tuple<i2p::http::URL, bool, uint64_t, uint64_t, uint16_t>;
@@ -150,7 +151,8 @@ namespace torrents
 			bool StartTorrent (int id);
 			void StartTorrents (const std::vector<int>& ids); // all if empty
 			int GetSecondsToStart () const; // of torrents waiting after start of i2pd, 0 if they don't wait
-			bool VerifyTorrent (int id);
+			bool VerifyTorrent (int id, size_t numTorrents = 1);
+			void VerifyTorrents (const std::vector<int>& ids); // none if empty
 			bool ReannounceTorrent (int id);
 			void ReannounceTorrents (const std::vector<int>& ids); // all if empty
 			void ConnectToNewPeers (std::shared_ptr<Torrent> torrent, std::unordered_set<i2p::data::IdentHash>& newPeers, PeerConnectionOrigin origin);
@@ -207,11 +209,12 @@ namespace torrents
 			std::array<int, 4> GetTunnelNumbers () const; // inbound and outbound length, inbound and outbound quantity
 			bool RequestTracker (size_t trackerID, std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event);
 			void RequestTorrentTrackers (std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event);
-			void SendTrackerRequest (std::shared_ptr<i2p::stream::Stream> stream, std::shared_ptr<Torrent> torrent,
+			// static because a response might come after the tunnel is deleted
+			static void SendTrackerRequest (std::weak_ptr<TorrentsTunnel> tunnel, std::shared_ptr<i2p::stream::Stream> stream, std::shared_ptr<Torrent> torrent,
 				std::shared_ptr<boost::beast::http::request<boost::beast::http::string_body> > req, size_t trackerID, TrackerAnnounceEvent event);
-			void TrackerRequestSent (const boost::beast::error_code& ecode, size_t bytes_transferred,
-				std::shared_ptr<i2p::client::BoostAsyncStream> httpStream, std::shared_ptr<Torrent> torrent,
-				std::shared_ptr<boost::beast::http::request<boost::beast::http::string_body> > req, size_t trackerID);
+			static void ReceiveTrackerResponse (std::weak_ptr<TorrentsTunnel> tunnel, std::shared_ptr<i2p::client::BoostAsyncStream> httpStream,
+				std::shared_ptr<Torrent> torrent, size_t trackerID);
+			std::weak_ptr<TorrentsTunnel> GetWeakPtr () { return std::static_pointer_cast<TorrentsTunnel>(weak_from_this ().lock ()); }
 
 			void ScheduleTrackerRequestsCheck ();
 			void HandleTrackerRequestsCheckTimer (const boost::system::error_code& ecode);
@@ -240,7 +243,7 @@ namespace torrents
 				uint16_t fromPort, TrackerAnnounceEvent event);
 
 			// torrents are verified one by one
-			void QueueVerification (std::shared_ptr<Torrent> torrent, bool restart, bool isFinalCheck);
+			void QueueVerification (std::shared_ptr<Torrent> torrent, bool restart, bool isFinalCheck, size_t numTorrents = 1);
 			std::shared_ptr<Verification> FindVerification (std::shared_ptr<Torrent> torrent) const; // m_VerificationMutex must be locked
 			void StartNextVerification (); // m_VerificationMutex must be locked
 			void RunVerification (std::shared_ptr<Verification> verification); // in disk I/O thread
