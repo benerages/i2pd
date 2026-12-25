@@ -35,6 +35,7 @@
 #include "BoostStream.h"
 #include "Torrents.h"
 #include "TorrentsDHT.h"
+#include "TorrentsLimits.h"
 #include "TorrentsSettings.h"
 #include "TorrentsState.h"
 
@@ -153,10 +154,12 @@ namespace torrents
 			void ConnectToNewPeers (std::shared_ptr<Torrent> torrent, std::unordered_set<i2p::data::IdentHash>& newPeers, PeerConnectionOrigin origin);
 			void SendDHTPingQuery (const i2p::data::IdentHash& toIdent, uint16_t toPort);
 			std::pair<uint16_t, uint16_t> GetDHTPorts () const { return { m_DHT ? m_DHT->GetPort () : 0, m_DHT ? m_DHT->GetRPort () : 0 }; }
+			const std::shared_ptr<TorrentsLimits>& GetLimits () const { return m_Limits; }
 			bool SupportsDHT () const { return (bool)m_DHT; }
 			const std::shared_ptr<TorrentsDHT>& GetDHT () const { return m_DHT; }
 			void StartDHT ();
 			void StopDHT ();
+			std::atomic<int>& GetLastSpeedLimit (bool isUp) { return m_LastSpeedLimits[isUp ? 0 : 1]; }
 			bool SupportsWeb () const { return m_Web; }
 
 			const char* GetName() const override { return m_Name.c_str (); }
@@ -186,6 +189,7 @@ namespace torrents
 			void HandleStartupTimer (const boost::system::error_code& ecode);
 			int FindTracker (const i2p::http::URL& url) const; // -1 if not found, m_TrackersMutex must be locked
 			void ApplyTrackers ();
+			void ApplyLimits (); // in the service thread
 			std::array<int, 4> GetTunnelNumbers () const; // inbound and outbound length, inbound and outbound quantity
 			bool RequestTracker (size_t trackerID, std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event);
 			void RequestTorrentTrackers (std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event);
@@ -238,6 +242,7 @@ namespace torrents
 			TorrentsState m_State;
 			std::set<Torrent::InfoHash> m_WaitingTorrents; // for the startup timer
 			std::atomic<uint64_t> m_StartupTime { 0 }; // when they start, monotonic seconds
+			const std::shared_ptr<TorrentsLimits> m_Limits;
 			bool m_CanAddTorrents = true;
 			std::vector<TrackerInfo> m_Trackers; // index is tracker ID, never remove
 			mutable std::mutex m_TrackersMutex;
@@ -252,6 +257,7 @@ namespace torrents
 			std::unordered_map<uint32_t, std::tuple<size_t, uint16_t, std::weak_ptr<Torrent>, uint64_t > > m_DatragramTrackerTransactions;
 			// transactionID->(trackerID, from_port, torrent, timestamp monotonic milliseconds)
 			std::shared_ptr<TorrentsDHT> m_DHT; // switched in the service thread
+			std::array<std::atomic<int>, 2> m_LastSpeedLimits { 100, 100 }; // up, down in KB/s, for RPC while they are off
 			std::atomic<bool> m_IsStopped { false }; // DHT must not be started anymore
 			bool m_Web;
 			// verifying

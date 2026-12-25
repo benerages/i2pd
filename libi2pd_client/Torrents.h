@@ -85,6 +85,7 @@ namespace torrents
 	constexpr int PIECE_PARTIAL_DATA_TIMEOUT = 300; // in seconds, release buffer of abandoned incomplete piece
 	constexpr int HANDSHAKE_RECEIVE_TIMEOUT = 20; // in seconds
 	constexpr int BANDWIDTH_RATE_SAMPLING_INTERVAL = 1500; // in milliseconds
+	constexpr int UPLOAD_SLOT_IDLE_TIMEOUT = 60; // in seconds, without requests if other peers wait
 	constexpr int PEER_INACTIVITY_INTERVAL = 16000; // in milliseconds
 	constexpr int TORRENT_FILE_FLUSH_INTERVAL = 30; // in seconds
 	constexpr int TORRENT_FILE_INACTIVITY_TIMEOUT = 90; // in seconds
@@ -449,6 +450,7 @@ namespace torrents
 	};
 
 	class TorrentsTunnel;
+	class TorrentsLimits;
 	class PeerConnection: public i2p::client::I2PServiceHandler, public std::enable_shared_from_this<PeerConnection>
 	{
 		using ExtendedMessageHandler = void (PeerConnection::*)(const uint8_t * buf, size_t len);
@@ -481,6 +483,12 @@ namespace torrents
 			PeerConnectionOrigin GetOrigin () const { return m_Origin; }
 			void UpdateInterested ();
 
+			// called by limits
+			void ContinueUpload ();
+			void ContinueDownload ();
+			void Unchoke ();
+			void ChokeForOthers (); // also rejects requests waiting for upload
+
 			// stats
 			void ResetStats ();
 			uint64_t GetDownloadRate () const { return m_DownloadRate; }
@@ -501,6 +509,7 @@ namespace torrents
 			void Terminate ();
 			void ScheduleHandshakeReceiveTimer ();
 			std::shared_ptr<TorrentsTunnel> GetTorrentsTunnel () const;
+			TorrentsLimits& GetLimits () const { return *m_Limits; }
 
 			void WriteToStream (const uint8_t * buf, size_t len);
 			void StreamReceive ();
@@ -548,10 +557,13 @@ namespace torrents
 			std::optional<RequestedBlock> GetNextBlockToRequest ();
 			bool RequestNextBlocks ();
 			bool SendRequestedBlock (const RequestedBlock& requestedBlock);
+			void SendOrLoadBlock (const RequestedBlock& requestedBlock);
+			void RejectRequest (const RequestedBlock& requestedBlock);
 
 		private:
 
 			std::shared_ptr<i2p::stream::Stream> m_Stream;
+			std::shared_ptr<TorrentsLimits> m_Limits; // exists longer than the tunnel
 			PeerConnectionOrigin m_Origin;
 			uint8_t m_ReceiveBuffer[PEER_CONNECTION_RECEIVE_BUFFER_SIZE];
 			size_t m_ReceiveBufferOffset, m_NextMsgLength;
@@ -562,7 +574,7 @@ namespace torrents
 			boost::dynamic_bitset<> m_RemoteBitfield;
 			bool m_IsHandshakeSent, m_IsEstablished, m_IsChoked, m_IsRemoteChoked,
 				m_IsInterested, m_IsRemoteInterested;
-			uint64_t m_LastReceiveTime, m_LastSendTime; // monotonic seconds
+			uint64_t m_LastReceiveTime, m_LastSendTime, m_LastRequestTime; // monotonic seconds
 			size_t m_NumRequests, m_NumPieces; // outgoing
 			std::list<RequestedBlock> m_IncomingRequestsQueue;
 			int m_LastRequestedPieceIndex;

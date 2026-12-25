@@ -32,14 +32,18 @@ namespace torrents
 		std::shared_ptr<TorrentsSettings> settings):
 		i2p::client::I2PService (localDestination), m_Name (name), m_DHTFileName (dhtFileName), m_PeerID ("-I2PD-"),
 		m_TorrentsDir (torrentsDir), m_Settings (settings), m_State (settings ? settings->GetStatePath () : std::filesystem::path ()),
-		m_TrackerRequestsCheckTimer (GetService ()),
+		m_Limits (std::make_shared<TorrentsLimits> (GetService ())), m_TrackerRequestsCheckTimer (GetService ()),
 		m_KeepAliveCheckTimer (GetService ()), m_ReconnectCheckTimer (GetService ()),
 		m_TorrentsStatusUpdateTimer (GetService ()), m_StartupTimer (GetService ()), m_Web (web)
 	{
 		if (localDestination)
 			m_PeerID += localDestination->GetIdentHash ().ToBase64 ();
 		m_PeerID.resize (20, '0');
-		if (m_Settings) m_TunnelNumbers = GetTunnelNumbers ();
+		if (m_Settings)
+		{
+			m_TunnelNumbers = GetTunnelNumbers ();
+			ApplyLimits ();
+		}
 		if (m_Settings && m_Settings->AreTrackersChanged ())
 			ApplyTrackers ();
 		else if (!trackers.empty ())
@@ -149,20 +153,22 @@ namespace torrents
 			boost::asio::post (service, [this, tunnel = weak_from_this (), done]()
 				{
 					auto s = tunnel.lock ();
-					if (s && m_DHT)
+					if (s)
 					{
-						m_DHT->Stop ();
+						if (m_DHT) m_DHT->Stop ();
 						m_DHT = nullptr;
+						m_Limits->Stop ();
 					}
 					done->set_value ();
 				});
 			if (future.wait_for (std::chrono::seconds (STOP_DHT_TIMEOUT)) != std::future_status::ready)
 				LogPrint (eLogError, "TorrentsTunnel: DHT didn't stop in ", STOP_DHT_TIMEOUT, " seconds");
 		}
-		else if (m_DHT)
+		else
 		{
-			m_DHT->Stop ();
+			if (m_DHT) m_DHT->Stop ();
 			m_DHT = nullptr;
+			m_Limits->Stop ();
 		}
 		auto localDestination = GetLocalDestination ();
 		if (localDestination)
@@ -1624,6 +1630,12 @@ namespace torrents
 		m_AreTrackersFromSettings = true;
 	}
 
+	void TorrentsTunnel::ApplyLimits ()
+	{
+		m_Limits->Set (m_Settings->GetNumber (KEY_UP_LIMIT)*1000, m_Settings->GetNumber (KEY_DOWN_LIMIT)*1000,
+			m_Settings->GetNumber (KEY_UPLOADER_LIMIT));
+	}
+
 	bool TorrentsTunnel::AreKeysShared () const
 	{
 		auto localDestination = GetLocalDestination ();
@@ -1639,6 +1651,10 @@ namespace torrents
 			StopDHT ();
 		if (m_Settings->AreTrackersChanged () || m_AreTrackersFromSettings)
 			ApplyTrackers ();
+		boost::asio::post (GetService (), [this, tunnel = weak_from_this ()]()
+			{
+				if (auto s = tunnel.lock ()) ApplyLimits ();
+			});
 		auto localDestination = GetLocalDestination ();
 		auto numbers = GetTunnelNumbers ();
 		// only if they were changed, the pool might use others because of explicit peers

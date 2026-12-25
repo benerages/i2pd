@@ -172,6 +172,11 @@ namespace torrents
 		return "";
 	}
 
+	static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> SPEED_LIMITS // Transmission, settings
+	{{
+		{ "speed-limit-up", KEY_UP_LIMIT }, { "speed-limit-down", KEY_DOWN_LIMIT }
+	}};
+
 	std::string JSONRPCHandler::HandleSessionGet (boost::json::object&& jsonRequest)
 	{
 		boost::json::object units;
@@ -236,10 +241,12 @@ namespace torrents
 		response["seed-queue-size"] = 10; // TODO:
 		response["seedRatioLimit"] = 2;
 		response["seedRatioLimited"] = false;
-		response["speed-limit-down"] = 100;
-		response["speed-limit-down-enabled"] = false;
-		response["speed-limit-up"] = 100;
-		response["speed-limit-up-enabled"] = false;
+		for (const auto& [name, key]: SPEED_LIMITS)
+		{
+			int limit = settings ? settings->GetNumber (key) : 0;
+			response[name] = limit ? limit : m_Tunnel->GetLastSpeedLimit (key == KEY_UP_LIMIT).load ();
+			response[std::string (name) + "-enabled"] = limit > 0;
+		}
 		response["start-added-torrents"] = settings ? settings->GetFlag (KEY_START_ADDED) : true;
 		response["i2pd-seconds-to-start"] = m_Tunnel->GetSecondsToStart (); // not in Transmission
 		response["tcp-enabled"] = true;
@@ -262,9 +269,23 @@ namespace torrents
 				values["dht-enabled"] = *value;
 			if (auto value = arguments.if_contains ("start-added-torrents"); value && value->as_bool () != settings->GetFlag (KEY_START_ADDED))
 				values[KEY_START_ADDED] = *value;
+			for (const auto& [name, key]: SPEED_LIMITS)
+			{
+				int limit = settings->GetNumber (key);
+				auto& last = m_Tunnel->GetLastSpeedLimit (key == KEY_UP_LIMIT);
+				if (limit) last = limit;
+				if (auto value = arguments.if_contains (name))
+					last = std::clamp<int64_t> (value->as_int64 (), key == KEY_UP_LIMIT ? 5 : 10, 1000000); // as in settings
+				auto isEnabled = arguments.if_contains (std::string (name) + "-enabled");
+				int newLimit = (isEnabled ? isEnabled->as_bool () : limit > 0) ? last.load () : 0;
+				if (newLimit != limit) values[key] = newLimit;
+			}
 			TorrentsSettings::Errors errors;
-			if (!values.empty () && !settings->Set (values, errors))
-				return ErrorResponse (GetTag (jsonRequest), SETTINGS_NOT_SAVED);
+			if (!values.empty ())
+			{
+				if (!settings->Set (values, errors)) return ErrorResponse (GetTag (jsonRequest), SETTINGS_NOT_SAVED);
+				m_Tunnel->ApplySettings ();
+			}
 		}
 		if (arguments.contains ("dht-enabled"))
 		{

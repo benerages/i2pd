@@ -632,6 +632,24 @@ static void RPCTransmission ()
 	CHECK (rpc.Common () == (std::set<std::string> { "http://" + A + "/announce" }));
 	CHECK (Make (dir).UseOpenTrackers () && Make (dir).GetTrackers ().size () == 6);
 	CHECK (!rpc.Ok ("torrent-set", R"({"trackerAdd":["http://example.com/announce"]})"));
+	// speed limits
+	auto limits = [&rpc]()
+		{
+			auto s = rpc.Call ("session-get").at ("arguments").as_object ();
+			std::string all;
+			for (auto it: { "speed-limit-up-enabled", "speed-limit-up", "speed-limit-down-enabled", "speed-limit-down" })
+				all += json::serialize (s.at (it)) + " ";
+			return all;
+		};
+	CHECK (limits () == "false 100 false 100 ");
+	CHECK (rpc.Ok ("session-set", R"({"speed-limit-up":50})")); // still off
+	CHECK (limits () == "false 50 false 100 " && !Make (dir).GetNumber ("up-limit"));
+	CHECK (rpc.Ok ("session-set", R"({"speed-limit-up-enabled":true,"speed-limit-down-enabled":true,"speed-limit-down":3})"));
+	CHECK (limits () == "true 50 true 10 "); // not less than possible
+	CHECK (Make (dir).GetNumber ("up-limit") == 50 && Make (dir).GetNumber ("down-limit") == 10);
+	boost::asio::post (rpc.service, boost::asio::use_future ([&rpc]() { CHECK (rpc.tunnel->GetLimits ()->m_Up.limiter.m_Rate == 50000); })).get ();
+	CHECK (rpc.Ok ("session-set", R"({"speed-limit-up-enabled":false,"speed-limit-down":20})"));
+	CHECK (limits () == "false 50 true 20 " && !Make (dir).GetNumber ("up-limit"));
 }
 
 static void MissingDataDirectory ()

@@ -1,0 +1,356 @@
+// Bandwidth limits and number of peers we upload to, for all torrents of a tunnel together
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+#include <openssl/sha.h>
+#include "Destination.h"
+#include "I2PEndian.h"
+#include "Streaming.h"
+#include "TorrentsLimits.h"
+#include "TorrentsTunnel.h"
+
+using namespace i2p::torrents;
+using namespace std::chrono_literals;
+namespace fs = std::filesystem;
+
+static fs::path g_Dir;
+
+#define CHECK(cond) \
+	if (!(cond)) \
+	{ \
+		fprintf (stderr, "line %d: %s\n", __LINE__, #cond); \
+		std::error_code ec; fs::remove_all (g_Dir, ec); \
+		std::_Exit (1); \
+	}
+
+static const size_t BLOCK = REQUEST_BLOCK_SIZE;
+
+static size_t Transferred (BandwidthLimiter& limiter, uint64_t from, uint64_t to)
+{
+	size_t bytes = 0;
+	for (auto ts = from; ts < to; ts += 7)
+		while (limiter.Take (BLOCK, ts)) bytes += BLOCK;
+	return bytes;
+}
+
+static void Limiter ()
+{
+	BandwidthLimiter limiter;
+	CHECK (!limiter.IsLimited () && !limiter.GetWaitTime (0));
+	for (int i = 0; i < 1000; i++) CHECK (limiter.Take (BLOCK, 0)); // unlimited
+	uint64_t ts = 1000;
+	for (size_t rate: { 10000, 20000, 100000, 5000000 })
+	{
+		limiter = {};
+		limiter.SetRate (rate, ts);
+		CHECK (limiter.IsLimited ());
+		auto bytes = Transferred (limiter, ts, ts + 60000);
+		CHECK (bytes >= 60*rate*9/10 && bytes <= 60*rate*11/10);
+		// nothing is saved up for longer than a second
+		ts += 1000000;
+		bytes = Transferred (limiter, ts, ts + 30000);
+		CHECK (bytes <= 30*rate*11/10 + BLOCK);
+		ts += 30000;
+	}
+	// wait time is right
+	limiter = {};
+	limiter.SetRate (5000, ts);
+	while (limiter.Take (BLOCK, ts + 1)) {}
+	auto wait = limiter.GetWaitTime (ts + 1);
+	CHECK (wait > 3000 && wait < 3500);
+	CHECK (!limiter.Take (BLOCK, ts + wait - 10) && limiter.Take (BLOCK, ts + 1 + wait));
+	// a new rate counts at once
+	limiter.SetRate (1000000, ts + wait + 2);
+	CHECK (limiter.GetWaitTime (ts + wait + 2) < 40);
+	limiter.SetRate (0, ts + wait + 3);
+	CHECK (limiter.Take (BLOCK, ts + wait + 3) && !limiter.GetWaitTime (ts + wait + 3));
+	// not transferred
+	limiter = {};
+	limiter.SetRate (10000, ts);
+	CHECK (limiter.Take (BLOCK, ts + 1) && !limiter.Take (BLOCK, ts + 2));
+	limiter.GiveBack (BLOCK);
+	CHECK (limiter.Take (BLOCK, ts + 2));
+}
+
+struct Swarm
+{
+	boost::asio::io_context service;
+	std::shared_ptr<i2p::client::ClientDestination> dest;
+	std::shared_ptr<TorrentsTunnel> tunnel;
+	struct Peer
+	{
+		std::shared_ptr<PeerConnection> conn;
+		std::shared_ptr<i2p::stream::Stream> stream;
+		size_t blocks = 0, requests = 0, rejects = 0;
+		bool choked = true;
+	};
+	std::vector<Peer> peers;
+
+	Swarm (): dest (std::make_shared<i2p::client::ClientDestination> (service, i2p::data::PrivateKeys::CreateRandomKeys (), false)),
+		tunnel (std::make_shared<TorrentsTunnel> ("limits", dest, g_Dir.string (), "", false))
+	{
+		dest->CreateStreamingDestination (0);
+		tunnel->m_DiskIOService.Start ();
+	}
+	~Swarm ()
+	{
+		for (auto& it: peers) it.conn->Terminate ();
+		Run (0ms);
+		peers.clear ();
+		tunnel->m_DiskIOService.Stop ();
+		dest->Stop ();
+	}
+
+	std::shared_ptr<Torrent> Add (const std::string& name, size_t numBlocks, bool complete)
+	{
+		std::string content (4*BLOCK, name[0]), hash (SHA_DIGEST_LENGTH, 0), hashes;
+		SHA1 ((const uint8_t *)content.data (), content.size (), (uint8_t *)hash.data ());
+		for (size_t i = 0; i < numBlocks/4; i++) hashes += hash;
+		if (complete)
+		{
+			std::ofstream f (g_Dir / name, std::ios::binary);
+			for (size_t i = 0; i < numBlocks/4; i++) f << content;
+		}
+		auto torrent = tunnel->AddTorrent ("d4:infod6:lengthi" + std::to_string (numBlocks*BLOCK) + "e4:name" + std::to_string (name.size ()) + ":" + name +
+			"12:piece lengthi" + std::to_string (4*BLOCK) + "e6:pieces" + std::to_string (hashes.size ()) + ":" + hashes + "ee").first;
+		Sync ();
+		CHECK (torrent && torrent->IsComplete () == complete);
+		return torrent;
+	}
+	void Sync () { boost::asio::post (tunnel->GetDiskIOService (), boost::asio::use_future ([]() {})).get (); }
+
+	size_t Connect (std::shared_ptr<Torrent> torrent)
+	{
+		Peer peer;
+		peer.stream = std::make_shared<i2p::stream::Stream> (service, *dest->GetStreamingDestination ()); // sends nothing, see Run
+		peer.stream->m_Status = i2p::stream::eStreamStatusOpen;
+		peer.conn = std::make_shared<PeerConnection> (tunnel, peer.stream, torrent);
+		tunnel->AddHandler (peer.conn);
+		peer.conn->m_IsEstablished = peer.conn->m_IsFast = true;
+		peer.conn->m_LastReceiveTime = i2p::util::GetMonotonicSeconds ();
+		peers.push_back (peer);
+		return peers.size () - 1;
+	}
+
+	void Message (size_t peer, uint8_t type, std::vector<uint32_t> values = {})
+	{
+		auto& conn = *peers[peer].conn;
+		conn.m_ReceiveBufferOffset = 5 + 4*values.size ();
+		conn.m_NextMsgLength = 0;
+		htobe32buf (conn.m_ReceiveBuffer, 1 + 4*values.size ());
+		conn.m_ReceiveBuffer[4] = type;
+		for (size_t i = 0; i < values.size (); i++) htobe32buf (conn.m_ReceiveBuffer + 5 + 4*i, values[i]);
+		conn.HandleReceived ();
+	}
+	void Request (size_t peer, uint32_t block) { Message (peer, eMessageTypeRequest, { uint32_t (block/4), uint32_t (block%4*BLOCK), uint32_t (BLOCK) }); }
+
+	void Receive (Peer& peer) // everything we have sent to this peer
+	{
+		std::string data;
+		auto buffers = std::move (peer.stream->m_SendBuffer.m_Buffers);
+		peer.stream->m_SendBuffer.m_Buffers.clear ();
+		peer.stream->m_SendBuffer.m_Size = 0;
+		for (const auto& it: buffers) data.append ((const char *)it->buf, it->len);
+		buffers.clear (); // confirmed
+		for (size_t i = 0; i + 4 <= data.size ();)
+		{
+			auto msg = (const uint8_t *)data.data () + i;
+			size_t len = bufbe32toh (msg);
+			i += len + 4;
+			if (len) switch (msg[4])
+			{
+				case eMessageTypeChoke: peer.choked = true; break;
+				case eMessageTypeUnchoke: peer.choked = false; break;
+				case eMessageTypeRejectRequest: peer.rejects++; break;
+				case eMessageTypePiece: peer.blocks++; if (onPiece) onPiece (peer); break;
+				case eMessageTypeRequest:
+					peer.requests++;
+					if (onRequest) onRequest (peer, bufbe32toh (msg + 5), bufbe32toh (msg + 9), bufbe32toh (msg + 13));
+				break;
+			}
+		}
+	}
+	void Run (std::chrono::milliseconds time)
+	{
+		auto end = std::chrono::steady_clock::now () + time;
+		do
+		{
+			service.restart ();
+			service.poll ();
+			Sync ();
+			service.poll ();
+			for (auto& it: peers) Receive (it);
+			if (time.count ()) std::this_thread::sleep_for (1ms);
+		}
+		while (std::chrono::steady_clock::now () < end);
+	}
+	std::function<void (Peer&)> onPiece;
+	std::function<void (Peer&, uint32_t, uint32_t, uint32_t)> onRequest;
+};
+
+static void UploadLimit ()
+{
+	Swarm s;
+	auto a = s.Add ("a", 400, true), b = s.Add ("b", 400, true);
+	size_t p[] { s.Connect (a), s.Connect (a), s.Connect (b) };
+	for (auto it: p) s.Message (it, eMessageTypeInterested);
+	s.Run (0ms);
+	for (auto it: p) CHECK (!s.peers[it].choked);
+	s.tunnel->GetLimits ()->Set (1000000, 0, 0);
+	std::map<const void *, uint32_t> next;
+	s.onPiece = [&](Swarm::Peer& peer)
+		{
+			for (auto it: p)
+				if (&s.peers[it] == &peer) s.Request (it, next[&peer]++ % 400);
+		};
+	auto start = std::chrono::steady_clock::now ();
+	for (auto it: p)
+		for (int i = 0; i < 10; i++) s.Request (it, next[&s.peers[it]]++);
+	s.Run (3000ms);
+	double seconds = std::chrono::duration<double> (std::chrono::steady_clock::now () - start).count ();
+	size_t blocks = 0;
+	for (auto it: p) blocks += s.peers[it].blocks;
+	auto rate = blocks*BLOCK/seconds;
+	fprintf (stderr, "upload %.0f of 1000000 B/s: %zu %zu %zu blocks\n", rate, s.peers[p[0]].blocks, s.peers[p[1]].blocks, s.peers[p[2]].blocks);
+	CHECK (rate > 850000 && rate < 1100000);
+	for (auto it: p) CHECK (s.peers[it].blocks >= blocks/3 - 2 && s.peers[it].blocks <= blocks/3 + 2 && !s.peers[it].rejects);
+
+	// everything that waits goes on after the limit was switched off
+	s.onPiece = nullptr;
+	s.tunnel->GetLimits ()->Set (5000, 0, 0);
+	s.Run (50ms);
+	CHECK (!s.peers[p[0]].conn->m_IncomingRequestsQueue.empty ());
+	// a peer leaves while it waits
+	s.peers[p[1]].conn->Terminate ();
+	// data of waiting blocks might be released meanwhile
+	for (size_t i = 0; i < a->GetNumPieces (); i++) a->GetPiece (i).Reset ();
+	s.tunnel->GetLimits ()->Set (0, 0, 0);
+	s.Run (50ms);
+	for (auto it: { p[0], p[2] })
+	{
+		CHECK (s.peers[it].conn->m_IncomingRequestsQueue.empty () && !s.peers[it].rejects);
+		CHECK (s.peers[it].blocks == next[&s.peers[it]]);
+	}
+}
+
+static void DownloadLimit ()
+{
+	Swarm s;
+	auto torrent = s.Add ("c", 4000, false);
+	size_t p[] { s.Connect (torrent), s.Connect (torrent) };
+	s.tunnel->GetLimits ()->Set (0, 1000000, 0);
+	size_t received = 0;
+	std::string content (BLOCK, 'c');
+	s.onRequest = [&](Swarm::Peer& peer, uint32_t index, uint32_t offset, uint32_t len)
+		{
+			std::vector<uint8_t> msg (8 + len, 'c');
+			htobe32buf (msg.data (), index); htobe32buf (msg.data () + 4, offset);
+			peer.conn->HandlePieceMsg (msg.data (), msg.size ());
+			received += len;
+		};
+	for (auto it: p) s.Message (it, eMessageTypeHaveAll);
+	for (auto it: p) s.Message (it, eMessageTypeUnchoke);
+	auto start = std::chrono::steady_clock::now ();
+	s.Run (3000ms);
+	auto rate = received/std::chrono::duration<double> (std::chrono::steady_clock::now () - start).count ();
+	fprintf (stderr, "download %.0f of 1000000 B/s: %zu %zu blocks\n", rate, s.peers[p[0]].requests, s.peers[p[1]].requests);
+	CHECK (rate > 850000 && rate < 1100000);
+	CHECK (s.peers[p[0]].requests > 40 && s.peers[p[1]].requests > 40);
+
+	// rejected blocks don't count
+	auto onRequest = s.onRequest;
+	s.tunnel->GetLimits ()->Set (0, 10000, 0);
+	size_t numRejected = 0;
+	s.onRequest = [&](Swarm::Peer& peer, uint32_t index, uint32_t offset, uint32_t len)
+		{
+			std::vector<uint8_t> msg (12);
+			htobe32buf (msg.data (), index); htobe32buf (msg.data () + 4, offset);
+			if (++numRejected < 100) peer.conn->HandleRejectRequestMsg (msg.data (), msg.size ());
+		};
+	s.Run (2000ms);
+	CHECK (numRejected >= 100);
+	// one leaves while it waits, the other one goes on without a limit
+	s.peers[p[0]].conn->Terminate ();
+	s.onRequest = onRequest;
+	s.Message (p[1], eMessageTypeChoke);
+	s.Message (p[1], eMessageTypeUnchoke);
+	s.tunnel->GetLimits ()->Set (0, 0, 0);
+	s.Run (2000ms);
+	s.Sync ();
+	for (size_t i = 0; i < torrent->GetNumPieces (); i++) CHECK (torrent->GetPiece (i).IsComplete ());
+}
+
+static void UploadSlots ()
+{
+	Swarm s;
+	auto torrent = s.Add ("d", 40, true), other = s.Add ("e", 40, true);
+	s.tunnel->GetLimits ()->Set (0, 0, 2);
+	for (int i = 0; i < 4; i++) s.Connect (i & 1 ? torrent : other);
+	auto choked = [&s]()
+		{
+			s.Run (0ms);
+			std::string all;
+			for (const auto& it: s.peers) all += it.choked ? 'c' : '.';
+			return all;
+		};
+	for (int i = 0; i < 4; i++) s.Message (i, eMessageTypeInterested);
+	CHECK (choked () == "..cc");
+	s.Request (2, 0); // choked
+	s.Request (0, 0);
+	s.Run (10ms);
+	CHECK (s.peers[2].rejects == 1 && !s.peers[2].blocks && s.peers[0].blocks == 1);
+	// next one is unchoked if a peer isn't interested anymore or leaves
+	s.Message (0, eMessageTypeNotInterested);
+	CHECK (choked () == "c..c" || choked () == "c..c");
+	s.Message (0, eMessageTypeInterested); // waits again, behind the others
+	s.peers[1].conn->Terminate ();
+	s.Run (0ms); s.peers[1].choked = true;
+	CHECK (choked () == "cc..");
+	// more and less peers, waiting requests are rejected
+	s.tunnel->GetLimits ()->Set (0, 0, 3);
+	CHECK (choked () == ".c..");
+	s.tunnel->GetLimits ()->Set (5000, 0, 3);
+	for (int i = 0; i < 4; i++) s.Request (0, i);
+	s.Run (0ms);
+	auto blocks = s.peers[0].blocks;
+	s.tunnel->GetLimits ()->Set (5000, 0, 2);
+	CHECK (choked () == "cc..");
+	CHECK (s.peers[0].rejects + s.peers[0].blocks - blocks >= 3 && s.peers[0].conn->m_IncomingRequestsQueue.empty ());
+	s.tunnel->GetLimits ()->Set (0, 0, 2);
+	s.Run (20ms);
+	CHECK (choked () == "cc.."); // answers of the stream don't unchoke
+	// a peer that requests nothing makes room
+	auto ts = i2p::util::GetMonotonicSeconds ();
+	s.peers[3].conn->m_LastRequestTime = ts;
+	s.peers[2].conn->m_LastRequestTime = ts - UPLOAD_SLOT_IDLE_TIMEOUT - 1;
+	for (int i: { 2, 3 }) s.peers[i].conn->CheckKeepAlive (ts);
+	CHECK (choked () == ".cc.");
+	// no limit
+	s.tunnel->GetLimits ()->Set (0, 0, 0);
+	CHECK (choked () == ".c..");
+	s.Message (2, eMessageTypeNotInterested);
+	CHECK (choked () == ".c.."); // as always
+	// limit is switched on: interested ones first
+	s.tunnel->GetLimits ()->Set (0, 0, 2);
+	CHECK (choked () == ".cc.");
+}
+
+int main ()
+{
+	g_Dir = fs::temp_directory_path () / ("i2pd-test-limits-" + std::to_string (std::random_device ()()));
+	fs::create_directories (g_Dir);
+	Limiter ();
+	UploadLimit ();
+	DownloadLimit ();
+	UploadSlots ();
+	fs::remove_all (g_Dir);
+	return 0;
+}
