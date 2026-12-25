@@ -19,6 +19,13 @@
     };
     const FIELDS = {
         "data-directory": { ...plain, label: "Data directory", parse: v => v.trim() },
+        "files-readable": { ...plain, label: "Files readable by all" },
+        "auto-start": { ...plain, label: "Start torrents automatically" }, // the switch sets both
+        "start-added": { ...plain, label: "Start new torrents" },
+        "startup-delay": { ...number, label: "Startup delay", min: 0, max: 60 },
+        "uploader-limit": { ...number, label: "Peers to upload to at the same time", min: 0, max: 999 },
+        "up-limit": { ...number, label: "Upload limit", min: 0, max: 1000000 },
+        "down-limit": { ...number, label: "Download limit", min: 0, max: 1000000 },
         "dht-enabled": { ...plain, label: "Enable DHT" },
         "use-open-trackers": { ...plain, label: "Use open trackers also" },
         trackers: { ...plain, label: "Trackers" },
@@ -71,6 +78,7 @@
     function updateSave() {
         const button = $("settings-save");
         if (button) button.disabled = saving || !isDirty();
+        $("settings").querySelectorAll(".reset, #tracker-restore").forEach(b => { b.disabled = saving; });
     }
 
     // --- Building blocks ---
@@ -92,13 +100,14 @@
         disabled: Boolean(util.settings.data["read-only"][key])
     });
 
-    function below(key, hint) { // reason if it can't be changed, hint, way back, error
+    function below(key, hint, keys = [key]) { // reason if it can't be changed, hint, way back, error
         const reason = util.settings.data["read-only"][key];
-        const isChanged = util.settings.data.origins[key] === "file" && !reason;
+        const isChanged = keys.some(k => util.settings.data.origins[k] === "file") && !reason;
         return [
             hint && h("p", { class: "hint" }, hint),
             reason && h("p", { class: "hint locked" }, reason),
-            isChanged && h("button", { type: "button", class: "quiet reset", "data-reset": key, onclick: () => apply({ [key]: null }) }, "Reset to default"),
+            isChanged && h("button", { type: "button", class: "quiet reset", "data-reset": key, disabled: saving,
+                onclick: () => apply(Object.fromEntries(keys.map(k => [k, null]))) }, "Reset to default"),
             errorOf(key)
         ];
     }
@@ -114,6 +123,18 @@
     const toggle = (key, hint) => h("div", { class: "field" },
         h("label", { class: "check" }, h("input", { ...common(key), type: "checkbox", checked: current(key), onchange: ev => edit(key, ev.target.checked) }),
             h("span", {}, FIELDS[key].label)), ...below(key, hint));
+
+    // one switch for two settings, Transmission clients change only the second one
+    function autoStart() {
+        const keys = ["auto-start", "start-added"], [onStart, added] = keys.map(current);
+        const mixed = h("p", { class: "hint", hidden: onStart === added }, onStart
+            ? "At the moment torrents start together with i2pd, but new ones stay stopped. Another program changed this."
+            : "At the moment new torrents start at once, but nothing starts together with i2pd.");
+        return h("div", { class: "field" },
+            h("label", { class: "check" }, h("input", { ...common("auto-start"), type: "checkbox", checked: onStart && added, indeterminate: onStart !== added,
+                onchange: ev => { keys.forEach(key => edit(key, ev.target.checked)); mixed.hidden = true; } }), h("span", {}, FIELDS["auto-start"].label)),
+            mixed, ...below("auto-start", "Together with i2pd and when they are added. Torrents you paused stay paused.", keys));
+    }
 
     // --- Areas ---
     function trackerRows() {
@@ -139,7 +160,7 @@
                 input("website", "Website"),
                 h("div", { class: "field tracker-type" }, h("label", { htmlFor: `field-${type}` }, "Type"),
                     h("select", { id: `field-${type}`, "data-field": type, "data-key": type, "data-bwignore": true, onchange: ev => change(i, "type", ev.target.value) },
-                        [["standard", "Standard"], ["open", "Open"]].map(([value, label]) => h("option", { value, selected: value === tracker.type }, label))),
+                        [["standard", "Standard"], ["open", "Open"], ["private", "Private"]].map(([value, label]) => h("option", { value, selected: value === tracker.type }, label))),
                     errorOf(type)),
                 h("div", { class: "tracker-actions" },
                     /^https?:\/\//i.test(tracker.website) && h("a", { href: tracker.website, target: "_blank", rel: "noopener noreferrer" }, "Open website"),
@@ -195,18 +216,27 @@
 
     const AREAS = {
         files: ["Files", () => [
-            text("data-directory", "Where torrents are stored. Existing files are not moved. Used after a restart of i2pd.")
+            text("data-directory", "Where torrents are stored. Existing files are not moved. Used after a restart of i2pd."),
+            toggle("files-readable", "Other users and programs of this computer can read the downloaded files."),
+            autoStart(),
+            numeric("startup-delay", "Minutes from the start of i2pd until torrents start, 0 to 60. Gives i2pd time to build tunnels.")
+        ]],
+        bandwidth: ["Bandwidth", () => [
+            h("p", { class: "hint" }, "The limits are for all torrents together. 0 means no limit."),
+            h("div", { class: "pair" }, numeric("up-limit", "KB per second, at least 5"), numeric("down-limit", "KB per second, at least 10")),
+            numeric("uploader-limit", "Others wait until it's their turn.")
         ]],
         trackers: ["Trackers", () => [
             toggle("dht-enabled", "Finds peers without a tracker."),
             toggle("use-open-trackers", "Announces every torrent to the trackers of type Open as well, not only to its own."),
             h("h2", {}, "List of trackers"),
-            h("p", { class: "hint" }, "Standard trackers are used by torrents which name them. Open trackers are used for every torrent."),
+            h("p", { class: "hint" }, "Standard trackers are used by torrents which name them. Open trackers are used for every torrent. " +
+                "Torrents which name one of the private trackers get peers only from there, without DHT, exchange between peers and open trackers."),
             errorOf("trackers"),
             h("ul", { class: "trackers" }, trackerRows()),
             h("div", { class: "row" },
                 h("button", { type: "button", id: "tracker-new", onclick: addTracker }, "Add tracker"),
-                h("button", { type: "button", id: "tracker-restore", class: "quiet", onclick: () => util.panel.open($("restore-panel")) }, "Restore defaults"))
+                h("button", { type: "button", id: "tracker-restore", class: "quiet", disabled: saving, onclick: () => util.panel.open($("restore-panel")) }, "Restore defaults"))
         ]],
         tunnels: ["Tunnels", () => [
             h("p", { class: "hint" }, "More tunnels are more reliable. Shorter tunnels are faster but protect you less."),

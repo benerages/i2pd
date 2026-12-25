@@ -16,7 +16,7 @@ test("opens from the main page and goes back", async () => {
         await page.click("#btn-settings");
         await page.waitForSelector("#settings:not([hidden])");
         assert.equal(await page.isVisible("#torrent-view"), false);
-        assert.deepEqual(await page.$$eval("#settings [data-area]", a => a.map(x => x.textContent)), ["Files", "Trackers", "Tunnels", "Display", "Access"]);
+        assert.deepEqual(await page.$$eval("#settings [data-area]", a => a.map(x => x.textContent)), ["Files", "Bandwidth", "Trackers", "Tunnels", "Display", "Access"]);
         await page.click("#settings-close");
         await page.waitForSelector(".torrent-row");
     });
@@ -66,6 +66,65 @@ test("every setting of an area is saved", async () => {
         assert.deepEqual(server.sent("i2pd-settings-set"), [{ "data-directory": "/mnt/torrents" }]);
         assert.match(await page.innerText("#notices"), /Restart i2pd.*Data directory/s);
         assert.match(await page.innerText("#settings"), /not moved/);
+    });
+});
+
+test("files: readable by all and automatic start", async () => {
+    await area("files", {}, async (page, server) => {
+        await page.check(field("files-readable"));
+        await page.fill(field("startup-delay"), "10");
+        await page.uncheck(field("auto-start"));
+        await save(page);
+        assert.deepEqual(server.sent("i2pd-settings-set"), [{ "files-readable": true, "startup-delay": 10, "auto-start": false, "start-added": false }]);
+        await page.click('[data-reset="auto-start"]'); // both
+        await page.waitForSelector(field("auto-start") + ":checked");
+        assert.deepEqual(server.sent("i2pd-settings-set").at(-1), { "auto-start": null, "start-added": null });
+    });
+    // a Transmission client changes one of them
+    await area("files", { settings: { "start-added": false } }, async (page, server) => {
+        assert.match(await page.innerText("#settings"), /new ones stay stopped/);
+        assert.equal(await page.$eval(field("auto-start"), c => c.indeterminate), true);
+        await page.click(field("auto-start"));
+        assert.equal(await page.isChecked(field("auto-start")), true);
+        assert.equal(await page.evaluate(() => document.activeElement.dataset.field), "auto-start");
+        await save(page);
+        assert.deepEqual(server.sent("i2pd-settings-set"), [{ "start-added": true }]);
+        assert.doesNotMatch(await page.innerText("#settings"), /stay stopped/);
+    });
+});
+
+test("bandwidth", async () => {
+    const check = v => v["up-limit"] === 3 ? { "up-limit": "Must be 0 or a number from 5 to 1000000." } : {};
+    await area("bandwidth", { check }, async (page, server) => {
+        await page.fill(field("up-limit"), "3");
+        await page.click("#settings-save");
+        await page.waitForSelector('[data-error="up-limit"]:not([hidden])');
+        await page.fill(field("up-limit"), "50");
+        await page.fill(field("down-limit"), "200");
+        await page.fill(field("uploader-limit"), "8");
+        await save(page);
+        assert.deepEqual(server.sent("i2pd-settings-set").at(-1), { "up-limit": 50, "down-limit": 200, "uploader-limit": 8 });
+        await page.click('[data-reset="up-limit"]');
+        await page.waitForSelector('[data-reset="up-limit"]', { state: "detached" });
+        const top = name => page.$eval(field(name), f => f.getBoundingClientRect().top);
+        assert.equal(await top("up-limit"), await top("down-limit")); // a way back below one of them moves nothing
+    });
+});
+
+test("nothing can be reset while a save is on its way", async () => {
+    await area("trackers", { settings: { "use-open-trackers": true } }, async (page, server) => {
+        const saving = server.holdNext("i2pd-settings-set");
+        await page.uncheck(field("dht-enabled"));
+        await page.click("#settings-save");
+        await saving.arrived;
+        assert.equal(await page.isDisabled('[data-reset="use-open-trackers"]'), true);
+        assert.equal(await page.isDisabled("#tracker-restore"), true);
+        await page.click("#tracker-new"); // draws everything again
+        assert.equal(await page.isDisabled('[data-reset="use-open-trackers"]'), true);
+        assert.equal(await page.isDisabled("#tracker-restore"), true);
+        saving.release();
+        await page.waitForSelector("#tracker-restore:enabled");
+        assert.equal(await page.isEnabled('[data-reset="use-open-trackers"]'), true);
     });
 });
 
@@ -181,7 +240,11 @@ test("tracker list", async () => {
         await page.click("#restore-confirm");
         await page.waitForFunction(() => document.querySelector('[data-field="trackers.0.name"]').value === "Postman");
         assert.deepEqual(server.sent("i2pd-settings-set").at(-1), { trackers: null });
-        assert.deepEqual(await page.$$eval(field("trackers.0.type") + " option", o => o.map(x => x.value)), ["standard", "open"]);
+        assert.deepEqual(await page.$$eval(field("trackers.0.type") + " option", o => o.map(x => x.value)), ["standard", "open", "private"]);
+        await page.selectOption(field("trackers.0.type"), "private");
+        await save(page);
+        assert.equal(server.sent("i2pd-settings-set").at(-1).trackers[0].type, "private");
+        assert.match(await page.innerText("#settings"), /private trackers.*without DHT/is);
     });
 });
 
@@ -225,7 +288,7 @@ test("password managers ignore every field except the sign-in", async () => {
     await area("access", { torrents: [torrent(1, "a")] }, async page => {
         const missing = () => page.$$eval("input:not([type=checkbox]):not([type=file]), textarea, select", i => i.filter(x => !x.hasAttribute("data-bwignore")).map(x => x.id || x.dataset.field));
         assert.deepEqual(await missing(), []);
-        for (const name of ["files", "trackers", "tunnels", "display"]) { await goto(page, name); assert.deepEqual(await missing(), []); }
+        for (const name of ["files", "bandwidth", "trackers", "tunnels", "display"]) { await goto(page, name); assert.deepEqual(await missing(), []); }
         await page.click("#settings-close");
         await page.click(".torrent-name");
         await page.click("[data-tab=trackers]");

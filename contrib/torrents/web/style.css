@@ -131,7 +131,7 @@ input[type="checkbox"] { display: block; width: 1.125rem; height: 1.125rem; marg
 }
 .toggle[aria-expanded="true"]::after { transform: translateY(-2px) rotate(45deg); }
 
-.field { display: grid; gap: 0.35rem; justify-items: start; }
+.field { display: grid; gap: 0.35rem; justify-items: start; align-content: start; }
 .field > label:not(.check) { font-weight: 600; }
 .field > .row { width: 100%; }
 .check { display: flex; align-items: center; gap: 0.6rem; min-height: 1.75rem; font-weight: 500; cursor: pointer; }
@@ -240,6 +240,7 @@ th { text-align: left; color: var(--muted); font-weight: 500; }
 #details { padding: 0.9rem 1rem 1rem; border-radius: 8px; background: var(--raised); }
 .details-head { display: flex; align-items: start; gap: 0.25rem; }
 .details-head h2 { flex: 1; min-width: 0; padding-top: 0.35rem; overflow-wrap: anywhere; }
+.badge { margin-left: 0.6rem; padding: 0.1rem 0.5rem; border-radius: 4px; background: var(--selected); font-size: 0.8125rem; font-weight: 600; vertical-align: 0.1em; }
 .tabs { display: flex; flex-wrap: wrap; gap: 0 1.25rem; margin-bottom: 0.9rem; border-bottom: 1px solid var(--line); }
 .tabs button { padding: 0; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--muted); }
 .tabs [aria-pressed="true"] { border-color: var(--accent); color: var(--text); }

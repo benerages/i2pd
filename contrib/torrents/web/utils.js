@@ -353,7 +353,7 @@
 
             torrent: {
                 fields: [
-                    "id", "name", "status", "error", "errorString",
+                    "id", "name", "status", "isPrivate", "error", "errorString",
                     "pieces", "pieceCount", "pieceSize", "piecesAvailable",
                     "rateDownload", "rateUpload",
                     "downloadedEver", "uploadedEver",

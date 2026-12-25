@@ -235,7 +235,7 @@
         };
         util.replace($("details"),
             h("div", { class: "details-head" },
-                h("h2", {}, t.name || t.hashString),
+                h("h2", {}, t.name || t.hashString, t.isPrivate && h("span", { class: "badge", title: "Gets peers only from its own tracker" }, "Private")),
                 setting("collapsible-panels", true) && h("button", { type: "button", id: "btn-toggle-details", class: "quiet toggle", "data-key": "toggle-details",
                     "aria-expanded": String(!collapsed), "aria-controls": "details-body", onclick: () => { toggleCollapsed("details"); renderDetails(); } }, "Details"),
                 h("button", { type: "button", class: "quiet", "data-key": "close-details", title: "Close details (Esc)", onclick: closeDetails }, "Close")),
@@ -319,7 +319,7 @@
                 trk.announce || trk.host || "–",
                 h("span", { class: trk.lastAnnounceSucceeded ? null : "is-error" }, trk.lastAnnounceResult || (trk.lastAnnounceSucceeded ? "OK" : "Pending")),
                 trk.seederCount >= 0 ? trk.seederCount : "–", trk.leecherCount >= 0 ? trk.leecherCount : "–", util.fmt.relativeTime(trk.lastAnnounceTime)]))
-            : hint("This torrent has no tracker.")];
+            : hint(t.isPrivate ? "This torrent is private but has no tracker i2pd can use, so it can't find new peers." : "This torrent has no tracker.")];
     }
 
     // --- Actions ---
@@ -595,6 +595,9 @@
         state.session = session;
         const free = state.session["download-dir-free-space"];
         $("stat-disk").textContent = free >= 0 ? `${util.fmt.size(free)} free` : "";
+        const seconds = session["i2pd-seconds-to-start"] || 0;
+        $("startup").hidden = !seconds;
+        $("startup").textContent = `Torrents start in ${Math.ceil(seconds / 60)} min. You can start them by hand now.`;
     }
 
     async function refreshDht() {

@@ -317,6 +317,32 @@ test("details", async () => {
     });
 });
 
+test("private torrents say so", async () => {
+    const one = torrent(1, "secret", { isPrivate: true }), two = torrent(2, "open");
+    const lost = { ...torrent(3, "lost", { isPrivate: true }), trackerStats: [] };
+    await ui({ torrents: [one, two, lost] }, async (page, server) => {
+        await page.waitForSelector(".torrent-row");
+        assert.ok(server.sent("torrent-get")[0].fields.includes("isPrivate"));
+        await page.click(`${row(1)} .torrent-name`);
+        assert.equal(await page.textContent("#details .badge"), "Private");
+        await page.click(`${row(2)} .torrent-name`);
+        assert.equal(await page.$("#details .badge"), null);
+        await page.click(`${row(3)} .torrent-name`);
+        await page.click("[data-tab=trackers]");
+        assert.match(await page.innerText("#details"), /can't find new peers/);
+    });
+});
+
+test("startup delay is visible", async () => {
+    await ui({ torrents: [torrent(1, "a", { status: 0 })], secondsToStart: 700 }, async (page, server) => {
+        await page.waitForSelector("#startup:not([hidden])");
+        assert.match(await page.textContent("#startup"), /start in 12 min/);
+        server.options.secondsToStart = 0;
+        await page.click("#btn-refresh");
+        await page.waitForSelector("#startup", { state: "hidden" });
+    });
+});
+
 test("context menu", async () => {
     await list({}, async (page, server) => {
         await page.click(row(3), { button: "right" });
