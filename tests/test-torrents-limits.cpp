@@ -114,7 +114,7 @@ struct Swarm
 	~Swarm ()
 	{
 		for (auto& it: peers) it.conn->Terminate ();
-		Run (0ms);
+		if (!tunnel->m_IsStopped) Run (0ms); // otherwise the disk thread is gone already
 		peers.clear ();
 		tunnel->m_DiskIOService.Stop ();
 		service.stop (); // nobody runs it anymore, dest would wait for it
@@ -712,8 +712,6 @@ static void AnnouncedLater ()
 	pending[torrents[2]->GetInfoHash ()] = { torrents[2], eTrackerAnnounceEventStopped, 0 };
 	s.tunnel->HandleTrackerRequestsCheckTimer ({}); // expired before and comes too late
 	CHECK (pending.size () == 1 && numAsked () == 1);
-	s.tunnel->GetDiskIOService ().restart ();
-	s.tunnel->m_DiskIOService.Start (); // for Swarm
 }
 
 int main ()
