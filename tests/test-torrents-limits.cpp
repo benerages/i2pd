@@ -625,8 +625,11 @@ static void AnnouncedLater ()
 			s.tunnel->HandleTrackerRequestsCheckTimer ({});
 			CHECK (numAsked () < 4); // the first ones might be asked at once
 			for (auto& it: pending) it.second.time = 0;
+			for (const auto& it: torrents) it->SetNextTrackerRequestTime (id, now + 5000);
 			s.tunnel->HandleTrackerRequestsCheckTimer ({});
 			CHECK (numAsked () == (int)torrents.size () && pending.empty ());
+			if (event != eTrackerAnnounceEventStopped) // the regular one doesn't follow shortly after
+				for (const auto& it: torrents) CHECK (it->GetNextTrackerRequestTime (id) > now + 10000);
 			reset ();
 		};
 	reset ();
@@ -659,6 +662,37 @@ static void AnnouncedLater ()
 	s.tunnel->StopTorrent (two[1]);
 	s.Run (0ms);
 	CHECK (pending.empty () && !torrents[1]->GetTrackerError (id).empty ());
+	// and nothing is left of the others
+	for (auto last: { &TorrentsTunnel::StartTorrents, &TorrentsTunnel::ReannounceTorrents, &TorrentsTunnel::StopTorrents })
+	{
+		(s.tunnel.get ()->*last)({ two[0], two[1] });
+		s.Run (0ms);
+		CHECK (pending.size () == 2);
+		for (int i: { 0, 1 })
+		{
+			if (last == &TorrentsTunnel::StopTorrents)
+				s.tunnel->StartTorrent (two[i]);
+			else
+				s.tunnel->ReannounceTorrent (two[i]);
+		}
+		s.Run (0ms);
+		CHECK (pending.empty ());
+	}
+	// the same one twice is a single one
+	reset ();
+	s.tunnel->StopTorrents ({ two[0], two[0] });
+	s.Run (0ms);
+	CHECK (pending.empty () && !torrents[0]->GetTrackerError (id).empty ());
+	s.tunnel->StartTorrent (two[0]);
+	// added again before the tracker knows that it was removed
+	s.tunnel->RemoveTorrents (two, false);
+	s.Run (0ms);
+	CHECK (pending.size () == 2);
+	torrents[0] = s.Add ("laterA", 4, false);
+	torrents[1] = s.Add ("laterB", 4, false);
+	s.Run (0ms);
+	CHECK (pending.empty () && !torrents[0]->IsStopped ());
+	two = { s.tunnel->FindTorrentID (torrents[0]), s.tunnel->FindTorrentID (torrents[1]) };
 	// removed
 	reset ();
 	s.tunnel->StartTorrents ({});
@@ -669,6 +703,17 @@ static void AnnouncedLater ()
 	s.tunnel->RemoveTorrents ({}, false);
 	CHECK (s.tunnel->m_Torrents.empty () && s.tunnel->m_TorrentsByID.empty ());
 	check (eTrackerAnnounceEventStopped);
+	// at shutdown
+	pending[torrents[0]->GetInfoHash ()] = { torrents[0], eTrackerAnnounceEventStopped, UINT64_MAX };
+	pending[torrents[1]->GetInfoHash ()] = { torrents[1], eTrackerAnnounceEventStarted, UINT64_MAX };
+	s.service.stop ();
+	s.tunnel->Stop ();
+	CHECK (pending.empty () && numAsked () == 1);
+	pending[torrents[2]->GetInfoHash ()] = { torrents[2], eTrackerAnnounceEventStopped, 0 };
+	s.tunnel->HandleTrackerRequestsCheckTimer ({}); // expired before and comes too late
+	CHECK (pending.size () == 1 && numAsked () == 1);
+	s.tunnel->GetDiskIOService ().restart ();
+	s.tunnel->m_DiskIOService.Start (); // for Swarm
 }
 
 int main ()

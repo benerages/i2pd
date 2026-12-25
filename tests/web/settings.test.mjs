@@ -253,11 +253,15 @@ test("websites of trackers are text to copy, never links", async () => { // a br
     await area("trackers", { settings: { trackers } }, async page => {
         assert.deepEqual(await page.$$eval("a[href]", a => a.map(x => x.getAttribute("href")).filter(x => !x.startsWith("#"))), []);
         assert.doesNotMatch(await page.innerText("#settings"), /Open website/);
-        assert.deepEqual(await page.$$eval("[data-copy]", b => b.map(x => x.dataset.copy)), ["1"]);
+        assert.deepEqual(await page.$$eval("[data-copy]:not([hidden])", b => b.map(x => x.dataset.copy)), ["1"]);
         await page.evaluate(() => { util.copy.text = async text => { window.copied = text; return true; }; });
         await page.click('[data-copy="1"]');
         await page.waitForSelector(".toast.success");
         assert.equal(await page.evaluate(() => window.copied), "http://a.i2p/");
+        await page.fill(field("trackers.2.website"), "http://c.i2p/"); // shown as soon as there is something to copy
+        assert.equal(await page.isVisible('[data-copy="2"]'), true);
+        await page.fill(field("trackers.2.website"), "");
+        assert.equal(await page.isVisible('[data-copy="2"]'), false);
         await page.fill(field("trackers.1.website"), "http://b.i2p/"); // what is typed counts
         await page.click('[data-copy="1"]');
         await page.waitForFunction(() => window.copied === "http://b.i2p/");
@@ -274,6 +278,13 @@ test("trackers can't be changed without a password", async () => {
         assert.equal(await page.isEnabled(field("dht-enabled")), true);
         await page.uncheck(field("dht-enabled")); // updates the buttons
         assert.equal(await page.isDisabled("#tracker-restore"), true);
+    });
+});
+
+test("no hop from tunnels.conf is reported by the server, not as one hop", async () => {
+    await area("tunnels", { settings: { "inbound-length": 0, "outbound-length": 1 }, readOnly: { "outbound-length": "Set rpcauth = true." } }, async page => {
+        assert.equal(await page.isVisible("#warning-inbound-length"), false);
+        assert.equal(await page.isVisible("#warning-outbound-length"), true);
     });
 });
 
@@ -294,7 +305,7 @@ test("one hop has a warning, no hop can't be chosen", async () => {
         await page.fill(field("i2cp-options"), "outbound.lengthVariance=-2");
         assert.equal(await warning("outbound-length").isVisible(), true);
         assert.equal(await warning("inbound-length").isVisible(), false);
-        await page.fill(field("i2cp-options"), "outbound.lengthVariance=1");
+        await page.fill(field("i2cp-options"), "outbound.lengthVariance=-2\noutbound.lengthVariance=1"); // the last one counts
         assert.equal(await warning("outbound-length").isVisible(), false);
         await page.fill(field("outbound-length"), "1");
         await save(page);

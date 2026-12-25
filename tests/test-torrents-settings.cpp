@@ -298,9 +298,9 @@ static void NoHops ()
 	for (std::string name: { "inbound.length", "outbound.length" })
 	{
 		TorrentsTunnelConfig config;
-		config.tunnels.emplace (name, 0);
+		config.tunnels.emplace (name, name.starts_with ("in") ? 0 : -1);
 		auto s2 = Make (NewDir (), config);
-		CHECK (s2.GetTunnelOption (name) == 0);
+		CHECK (s2.GetTunnelOption (name) <= 0);
 		auto problems = s2.Get ().at ("problems").as_array ();
 		CHECK (problems.size () == 1 && std::string (problems[0].as_string ()).find ("IP address") != std::string::npos);
 	}
@@ -722,6 +722,7 @@ static void RPCWithoutPassword ()
 	CHECK (!rpc.Ok ("session-set", R"({"dht-enabled":false,"speed-limit-up-enabled":true})"));
 	CHECK (rpc.Ok ("session-set", R"({"dht-enabled":true})")); // nothing changes
 	CHECK (!rpc.Ok ("torrent-set", R"({"ids":[1],"trackerAdd":["http://)" + A + R"(/announce"]})"));
+	CHECK (rpc.Ok ("torrent-set", R"({"ids":[1],"trackerAdd":[]})"));
 	CHECK (rpc.Common ().empty ());
 	CHECK (rpc.settings->Get ().at ("values") == before);
 	CHECK (rpc.Ok ("session-set", R"({"speed-limit-up":50,"speed-limit-up-enabled":true})"));

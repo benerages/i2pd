@@ -263,14 +263,13 @@ namespace torrents
 		boost::json::object response; // always empty
 		auto arguments = jsonRequest.at ("arguments").as_object ();
 		auto settings = m_Tunnel->GetSettings ();
+		bool isDHTChanged = arguments.contains ("dht-enabled") &&
+			arguments.at ("dht-enabled").as_bool () != (settings ? settings->IsDHTEnabled () : m_Tunnel->SupportsDHT ());
+		if (isDHTChanged && !m_IsAuthRequired) return ErrorResponse (GetTag (jsonRequest), NEEDS_PASSWORD);
 		if (settings)
 		{
 			boost::json::object values; // changed only
-			if (auto value = arguments.if_contains ("dht-enabled"); value && value->as_bool () != settings->IsDHTEnabled ())
-			{
-				if (!m_IsAuthRequired) return ErrorResponse (GetTag (jsonRequest), NEEDS_PASSWORD);
-				values["dht-enabled"] = *value;
-			}
+			if (isDHTChanged) values["dht-enabled"] = arguments.at ("dht-enabled");
 			if (auto value = arguments.if_contains ("start-added-torrents"); value && value->as_bool () != settings->GetFlag (KEY_START_ADDED))
 				values[KEY_START_ADDED] = *value;
 			for (const auto& [name, key]: SPEED_LIMITS)
@@ -1006,8 +1005,9 @@ namespace torrents
 		auto arguments = jsonRequest.at ("arguments").as_object ();
 		if (arguments.contains ("trackerAdd"))
 		{
-			if (!m_IsAuthRequired) return ErrorResponse (GetTag (jsonRequest), NEEDS_PASSWORD); // it's used for all torrents
 			auto trackers = arguments.at ("trackerAdd").as_array ();
+			if (!trackers.empty () && !m_IsAuthRequired)
+				return ErrorResponse (GetTag (jsonRequest), NEEDS_PASSWORD); // they are used for all torrents
 			auto settings = m_Tunnel->GetSettings ();
 			for (const auto& it: trackers)
 			{

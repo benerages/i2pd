@@ -79,9 +79,12 @@
 
     // tunnels might be shorter than their length by a negative variance, but have one hop at least
     function isOneHop(key) {
-        const variance = new RegExp(`^\\s*${key.replace("-length", "")}\\.lengthVariance\\s*=\\s*(-\\d+)\\s*$`, "m").exec(current("i2cp-options"));
+        let variance = 0;
+        try {
+            variance = Number(FIELDS["i2cp-options"].parse(current("i2cp-options"))[key.replace("-length", ".lengthVariance")]) || 0;
+        } catch { /* not finished yet */ }
         const length = Number(current(key));
-        return length > 0 && length + Number(variance?.[1] || 0) <= 1; // 0 is reported by the server
+        return length > 0 && length + Math.min(variance, 0) <= 1; // 0 is reported by the server
     }
 
     function updateWarnings() {
@@ -159,11 +162,13 @@
     // --- Areas ---
     function trackerRows() {
         const list = current("trackers"), disabled = isLocked("trackers");
+        const isWebsite = address => /^https?:\/\//i.test(address);
         const change = (index, name, value) => {
             const next = clone(current("trackers"));
             next[index][name] = value;
             edit("trackers", next);
             showError(`trackers.${index}.${name}`, "");
+            if (name === "website") $("settings").querySelector(`[data-copy="${index}"]`).hidden = !isWebsite(value);
         };
         return list.map((tracker, i) => {
             const input = (name, label) => {
@@ -184,7 +189,7 @@
                     errorOf(type)),
                 h("div", { class: "tracker-actions" },
                     // not a link: browsers look up the names of links, outside of I2P
-                    /^https?:\/\//i.test(tracker.website) && h("button", { type: "button", class: "quiet", "data-copy": i, "aria-label": `Copy website address of ${tracker.name}`,
+                    h("button", { type: "button", class: "quiet", "data-copy": i, hidden: !isWebsite(tracker.website), "aria-label": `Copy website address of ${tracker.name}`,
                         onclick: async () => {
                             if (await util.copy.text(current("trackers")[i].website)) app.toast("Website address copied", "success");
                         } }, "Copy website address"),

@@ -182,6 +182,9 @@ namespace torrents
 			void CompleteTorrent (std::shared_ptr<Torrent> torrent);
 			void VerifyAndCompleteTorrent (std::shared_ptr<Torrent> torrent);
 			std::list<std::shared_ptr<Torrent> > FindTorrents (const std::vector<int>& ids) const; // all if empty
+			std::list<std::shared_ptr<Torrent> > FindTorrentsLocked (const std::vector<int>& ids) const; // m_TorrentsMutex must be locked
+			void StopInService (); // in tunnel's thread, or if it's not running anymore
+			std::function<void (const boost::system::error_code&)> GetTimerHandler (void (TorrentsTunnel::*handler)(const boost::system::error_code&));
 			void StopTorrent (std::shared_ptr<Torrent> torrent, size_t numTorrents = 1); // how many at the same time
 			void StartTorrent (std::shared_ptr<Torrent> torrent, size_t numTorrents = 1);
 			void Announce (std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event, size_t numTorrents = 1); // later if more than one
@@ -280,7 +283,7 @@ namespace torrents
 			// transactionID->(trackerID, from_port, torrent, timestamp monotonic milliseconds)
 			std::shared_ptr<TorrentsDHT> m_DHT; // switched in the service thread
 			std::array<std::atomic<int>, 2> m_LastSpeedLimits { 100, 100 }; // up, down in KB/s, for RPC while they are off
-			std::atomic<bool> m_IsStopped { false }; // DHT must not be started anymore
+			std::atomic<bool> m_IsStopped { false }; // DHT must not be started and timers must do nothing anymore
 			bool m_Web;
 			// verifying
 			mutable std::mutex m_VerificationMutex; // for everything below
