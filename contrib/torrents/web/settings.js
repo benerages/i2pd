@@ -31,8 +31,8 @@
         trackers: { ...plain, label: "Trackers" },
         "inbound-quantity": { ...number, label: "Inbound tunnels", min: 1, max: 10 },
         "outbound-quantity": { ...number, label: "Outbound tunnels", min: 1, max: 10 },
-        "inbound-length": { ...number, label: "Inbound length", min: 0, max: 4 },
-        "outbound-length": { ...number, label: "Outbound length", min: 0, max: 4 },
+        "inbound-length": { ...number, label: "Inbound length", min: 1, max: 4 },
+        "outbound-length": { ...number, label: "Outbound length", min: 1, max: 4 },
         "i2cp-options": {
             label: "I2CP options",
             format: v => Object.entries(v).map(([name, value]) => `${name}=${value}`).join("\n"),
@@ -57,6 +57,7 @@
 
     const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     const clone = v => JSON.parse(JSON.stringify(v));
+    const isLocked = key => Boolean(util.settings.data["read-only"][key]);
     const isDirty = () => Object.keys(draft).length > 0;
 
     function stored(key) {
@@ -73,12 +74,24 @@
         else draft[key] = value;
         showError(key, "");
         updateSave();
+        updateWarnings();
+    }
+
+    // tunnels might be shorter than their length by a negative variance, but have one hop at least
+    function isOneHop(key) {
+        const variance = new RegExp(`^\\s*${key.replace("-length", "")}\\.lengthVariance\\s*=\\s*(-\\d+)\\s*$`, "m").exec(current("i2cp-options"));
+        const length = Number(current(key));
+        return length > 0 && length + Number(variance?.[1] || 0) <= 1; // 0 is reported by the server
+    }
+
+    function updateWarnings() {
+        $("settings").querySelectorAll("[data-warning]").forEach(e => { e.hidden = !isOneHop(e.dataset.warning); });
     }
 
     function updateSave() {
         const button = $("settings-save");
         if (button) button.disabled = saving || !isDirty();
-        $("settings").querySelectorAll(".reset, #tracker-restore").forEach(b => { b.disabled = saving; });
+        $("settings").querySelectorAll(".reset, #tracker-restore").forEach(b => { b.disabled = saving || (b.id === "tracker-restore" && isLocked("trackers")); });
     }
 
     // --- Building blocks ---
@@ -97,7 +110,7 @@
 
     const common = key => ({
         id: `field-${key}`, "data-field": key, "data-key": key, "data-bwignore": true, "aria-describedby": `error-${key}`,
-        disabled: Boolean(util.settings.data["read-only"][key])
+        disabled: isLocked(key)
     });
 
     function below(key, hint, keys = [key]) { // reason if it can't be changed, hint, way back, error
@@ -124,6 +137,13 @@
         h("label", { class: "check" }, h("input", { ...common(key), type: "checkbox", checked: current(key), onchange: ev => edit(key, ev.target.checked) }),
             h("span", {}, FIELDS[key].label)), ...below(key, hint));
 
+    const hops = key => {
+        const e = numeric(key, "1 to 4 hops");
+        e.append(h("p", { class: "hint locked", role: "status", id: `warning-${key}`, "data-warning": key, hidden: !isOneHop(key) },
+            "Tunnels can have only one hop. That single router sees your IP address and can link it to your torrents. Use 3 to stay anonymous."));
+        return e;
+    };
+
     // one switch for two settings, Transmission clients change only the second one
     function autoStart() {
         const keys = ["auto-start", "start-added"], [onStart, added] = keys.map(current);
@@ -138,7 +158,7 @@
 
     // --- Areas ---
     function trackerRows() {
-        const list = current("trackers");
+        const list = current("trackers"), disabled = isLocked("trackers");
         const change = (index, name, value) => {
             const next = clone(current("trackers"));
             next[index][name] = value;
@@ -146,11 +166,11 @@
             showError(`trackers.${index}.${name}`, "");
         };
         return list.map((tracker, i) => {
-            const input = (name, label, props = {}) => {
+            const input = (name, label) => {
                 const key = `trackers.${i}.${name}`;
                 return h("div", { class: `field tracker-${name}` }, h("label", { htmlFor: `field-${key}` }, label),
                     h("input", { id: `field-${key}`, "data-field": key, "data-key": key, "data-bwignore": true, "aria-describedby": `error-${key}`,
-                        type: "text", value: tracker[name], spellcheck: false, autocomplete: "off", oninput: ev => change(i, name, ev.target.value), ...props }),
+                        type: "text", value: tracker[name], spellcheck: false, autocomplete: "off", disabled, oninput: ev => change(i, name, ev.target.value) }),
                     errorOf(key));
             };
             const type = `trackers.${i}.type`;
@@ -159,12 +179,16 @@
                 input("announce", "Announce address"),
                 input("website", "Website"),
                 h("div", { class: "field tracker-type" }, h("label", { htmlFor: `field-${type}` }, "Type"),
-                    h("select", { id: `field-${type}`, "data-field": type, "data-key": type, "data-bwignore": true, onchange: ev => change(i, "type", ev.target.value) },
+                    h("select", { id: `field-${type}`, "data-field": type, "data-key": type, "data-bwignore": true, disabled, onchange: ev => change(i, "type", ev.target.value) },
                         [["standard", "Standard"], ["open", "Open"], ["private", "Private"]].map(([value, label]) => h("option", { value, selected: value === tracker.type }, label))),
                     errorOf(type)),
                 h("div", { class: "tracker-actions" },
-                    /^https?:\/\//i.test(tracker.website) && h("a", { href: tracker.website, target: "_blank", rel: "noopener noreferrer" }, "Open website"),
-                    h("button", { type: "button", class: "quiet danger", "data-remove": i, "aria-label": `Remove ${tracker.name}`, onclick: () => {
+                    // not a link: browsers look up the names of links, outside of I2P
+                    /^https?:\/\//i.test(tracker.website) && h("button", { type: "button", class: "quiet", "data-copy": i, "aria-label": `Copy website address of ${tracker.name}`,
+                        onclick: async () => {
+                            if (await util.copy.text(current("trackers")[i].website)) app.toast("Website address copied", "success");
+                        } }, "Copy website address"),
+                    h("button", { type: "button", class: "quiet danger", "data-remove": i, disabled, "aria-label": `Remove ${tracker.name}`, onclick: () => {
                         edit("trackers", current("trackers").filter((_, n) => n !== i));
                         render();
                     } }, "Remove")));
@@ -232,16 +256,17 @@
             h("h2", {}, "List of trackers"),
             h("p", { class: "hint" }, "Standard trackers are used by torrents which name them. Open trackers are used for every torrent. " +
                 "Torrents which name one of the private trackers get peers only from there, without DHT, exchange between peers and open trackers."),
+            isLocked("trackers") && h("p", { class: "hint locked" }, util.settings.data["read-only"].trackers),
             errorOf("trackers"),
             h("ul", { class: "trackers" }, trackerRows()),
             h("div", { class: "row" },
-                h("button", { type: "button", id: "tracker-new", onclick: addTracker }, "Add tracker"),
-                h("button", { type: "button", id: "tracker-restore", class: "quiet", disabled: saving, onclick: () => util.panel.open($("restore-panel")) }, "Restore defaults"))
+                h("button", { type: "button", id: "tracker-new", disabled: isLocked("trackers"), onclick: addTracker }, "Add tracker"),
+                h("button", { type: "button", id: "tracker-restore", class: "quiet", disabled: saving || isLocked("trackers"), onclick: () => util.panel.open($("restore-panel")) }, "Restore defaults"))
         ]],
         tunnels: ["Tunnels", () => [
             h("p", { class: "hint" }, "More tunnels are more reliable. Shorter tunnels are faster but protect you less."),
-            h("div", { class: "pair" }, numeric("inbound-quantity", "1 to 10"), numeric("inbound-length", "0 to 4 hops")),
-            h("div", { class: "pair" }, numeric("outbound-quantity", "1 to 10"), numeric("outbound-length", "0 to 4 hops")),
+            h("div", { class: "pair" }, numeric("inbound-quantity", "1 to 10"), hops("inbound-length")),
+            h("div", { class: "pair" }, numeric("outbound-quantity", "1 to 10"), hops("outbound-length")),
             field("i2cp-options", h("textarea", { ...common("i2cp-options"), rows: 4, spellcheck: false, value: current("i2cp-options"),
                 oninput: ev => edit("i2cp-options", ev.target.value) }),
             "One name=value per line, for example i2p.streaming.maxConcurrentStreams=200. Used after a restart of i2pd.")

@@ -144,15 +144,15 @@ namespace torrents
 			std::pair<std::shared_ptr<Torrent>, int> AddInfoHash (const Torrent::InfoHash& infoHash, std::optional<bool> paused = {});
 			void UpdateTorrentInfo (std::shared_ptr<Torrent> torrent); // magnet
 			bool RemoveTorrent (int id, bool deleteFiles);
-			void RemoveAllTorrents (bool deleteFiles);
+			void RemoveTorrents (const std::vector<int>& ids, bool deleteFiles); // all if empty
 			bool StopTorrent (int id);
-			void StopAllTorrents ();
+			void StopTorrents (const std::vector<int>& ids); // all if empty
 			bool StartTorrent (int id);
-			void StartAllTorrents ();
+			void StartTorrents (const std::vector<int>& ids); // all if empty
 			int GetSecondsToStart () const; // of torrents waiting after start of i2pd, 0 if they don't wait
 			bool VerifyTorrent (int id);
 			bool ReannounceTorrent (int id);
-			void ReannounceAllTorrents ();
+			void ReannounceTorrents (const std::vector<int>& ids); // all if empty
 			void ConnectToNewPeers (std::shared_ptr<Torrent> torrent, std::unordered_set<i2p::data::IdentHash>& newPeers, PeerConnectionOrigin origin);
 			void SendDHTPingQuery (const i2p::data::IdentHash& toIdent, uint16_t toPort);
 			std::pair<uint16_t, uint16_t> GetDHTPorts () const { return { m_DHT ? m_DHT->GetPort () : 0, m_DHT ? m_DHT->GetRPort () : 0 }; }
@@ -177,12 +177,15 @@ namespace torrents
 			void ReadMagnetFile (const std::filesystem::path& magnetFilePath);
 			std::pair<std::shared_ptr<Torrent>, int> AddMagnet (const Torrent::InfoHash& infoHash, std::string_view name, std::string_view announce, bool stopped);
 			std::pair<int, bool> InsertTorrent (std::shared_ptr<Torrent> torrent); // returns id > 0 if success and 0 if failed, true if innserted
-			void RemoveTorrent (std::shared_ptr<Torrent> torrent, bool deleteFiles);
+			void RemoveTorrent (std::shared_ptr<Torrent> torrent, bool deleteFiles, size_t numTorrents = 1);
 			int FindTorrentID (std::shared_ptr<Torrent> torrent) const; // 0 if not found
 			void CompleteTorrent (std::shared_ptr<Torrent> torrent);
 			void VerifyAndCompleteTorrent (std::shared_ptr<Torrent> torrent);
-			void StopTorrent (std::shared_ptr<Torrent> torrent);
-			void StartTorrent (std::shared_ptr<Torrent> torrent);
+			std::list<std::shared_ptr<Torrent> > FindTorrents (const std::vector<int>& ids) const; // all if empty
+			void StopTorrent (std::shared_ptr<Torrent> torrent, size_t numTorrents = 1); // how many at the same time
+			void StartTorrent (std::shared_ptr<Torrent> torrent, size_t numTorrents = 1);
+			void Announce (std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event, size_t numTorrents = 1); // later if more than one
+			void SendPendingAnnounces (uint64_t ts); // monotonic milliseconds
 			void SetStoppedByHand (const std::list<std::shared_ptr<Torrent> >& torrents, bool isStopped);
 			bool IsStoppedAtStart (const Torrent::InfoHash& infoHash);
 			bool IsStoppedWhenAdded (std::optional<bool> paused) const;
@@ -250,6 +253,13 @@ namespace torrents
 			std::filesystem::path m_TorrentsDir;
 			std::shared_ptr<TorrentsSettings> m_Settings;
 			TorrentsState m_State;
+			struct PendingAnnounce
+			{
+				std::shared_ptr<Torrent> torrent;
+				TrackerAnnounceEvent event = eTrackerAnnounceEventNone;
+				uint64_t time = 0; // monotonic milliseconds
+			};
+			std::map<Torrent::InfoHash, PendingAnnounce> m_PendingAnnounces; // of several torrents, in tunnel's thread
 			std::set<Torrent::InfoHash> m_WaitingTorrents; // for the startup timer
 			std::atomic<uint64_t> m_StartupTime { 0 }; // when they start, monotonic seconds
 			const std::shared_ptr<TorrentsLimits> m_Limits;

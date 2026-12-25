@@ -317,6 +317,16 @@ test("details", async () => {
     });
 });
 
+test("no tracker can be added without a password", async () => {
+    await ui({ torrents: [torrent(1, "a")], readOnly: { trackers: "Set rpcauth = true." } }, async page => {
+        await page.click('.torrent-row[data-id="1"]');
+        await page.click("[data-tab=trackers]");
+        assert.match(await page.innerText("#details"), /Set rpcauth = true\./);
+        assert.match(await page.innerText("#details"), /postman/);
+        assert.equal(await page.$("#btn-add-tracker"), null);
+    });
+});
+
 test("private torrents say so", async () => {
     const one = torrent(1, "secret", { isPrivate: true }), two = torrent(2, "open");
     const lost = { ...torrent(3, "lost", { isPrivate: true }), trackerStats: [] };

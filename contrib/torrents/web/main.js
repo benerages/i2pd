@@ -302,6 +302,7 @@
 
     function trackersTab(t) {
         const trackers = t.trackerStats || [];
+        const reason = util.settings.data?.["read-only"].trackers;
         const form = h("form", { class: "row", onsubmit: async ev => {
             ev.preventDefault();
             const url = state.trackerInput.trim();
@@ -314,7 +315,7 @@
             "aria-label": "Announce address", placeholder: "http://tracker2.postman.i2p/announce.php", value: state.trackerInput,
             oninput: ev => { state.trackerInput = ev.target.value; } }),
         h("button", { type: "submit", id: "btn-add-tracker", "data-key": "add-tracker" }, "Add tracker for all torrents"));
-        return [form, trackers.length
+        return [reason ? h("p", { class: "hint locked" }, reason) : form, trackers.length
             ? table([["Tracker"], ["Status"], ["Seeders", true], ["Leechers", true], ["Last announce", true]], trackers.map(trk => [
                 trk.announce || trk.host || "–",
                 h("span", { class: trk.lastAnnounceSucceeded ? null : "is-error" }, trk.lastAnnounceResult || (trk.lastAnnounceSucceeded ? "OK" : "Pending")),

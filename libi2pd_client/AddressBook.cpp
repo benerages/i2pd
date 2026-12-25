@@ -484,7 +484,7 @@ namespace client
 		m_ConsoleSubscriptions.clear ();
 	}
 
-	std::shared_ptr<const Address> AddressBook::GetAddress (std::string_view address)
+	std::shared_ptr<const Address> AddressBook::GetAddress (std::string_view address, bool isLookupAllowed)
 	{
 		if (address.ends_with (".b32.i2p"))
 		{
@@ -495,7 +495,7 @@ namespace client
 		{
 			if (!m_IsEnabled) return nullptr;
 			auto addr = FindAddress (address);
-			if (!addr)
+			if (!addr && isLookupAllowed)
 				LookupAddress (address); // TODO:
 			return addr;
 		}

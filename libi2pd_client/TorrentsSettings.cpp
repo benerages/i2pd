@@ -45,8 +45,8 @@ namespace torrents
 	{{
 		{ "inbound-quantity", i2p::client::I2CP_PARAM_INBOUND_TUNNELS_QUANTITY, i2p::client::DEFAULT_INBOUND_TUNNELS_QUANTITY, 1, 10 },
 		{ "outbound-quantity", i2p::client::I2CP_PARAM_OUTBOUND_TUNNELS_QUANTITY, i2p::client::DEFAULT_OUTBOUND_TUNNELS_QUANTITY, 1, 10 },
-		{ "inbound-length", i2p::client::I2CP_PARAM_INBOUND_TUNNEL_LENGTH, i2p::client::DEFAULT_INBOUND_TUNNEL_LENGTH, 0, 4 },
-		{ "outbound-length", i2p::client::I2CP_PARAM_OUTBOUND_TUNNEL_LENGTH, i2p::client::DEFAULT_OUTBOUND_TUNNEL_LENGTH, 0, 4 },
+		{ "inbound-length", i2p::client::I2CP_PARAM_INBOUND_TUNNEL_LENGTH, i2p::client::DEFAULT_INBOUND_TUNNEL_LENGTH, 1, 4 }, // without hops others can find our router, tunnels.conf only
+		{ "outbound-length", i2p::client::I2CP_PARAM_OUTBOUND_TUNNEL_LENGTH, i2p::client::DEFAULT_OUTBOUND_TUNNEL_LENGTH, 1, 4 },
 		{ "page-size", "", 50, 10, 1000 },
 		{ KEY_STARTUP_DELAY, "", 0, 0, 60 }, // minutes
 		{ KEY_UPLOADER_LIMIT, "", 0, 0, 999 }, // 0 is unlimited, also below
@@ -375,7 +375,7 @@ namespace torrents
 		return "";
 	}
 
-	static bool IsWebsite (std::string_view s) // shown as a link
+	static bool IsWebsite (std::string_view s) // to be opened in a browser
 	{
 		i2p::http::URL url;
 		return s.size () <= MAX_STRING_LENGTH && IsPrintable (s, false) && (s.starts_with ("http://") || s.starts_with ("https://")) &&
@@ -541,6 +541,8 @@ namespace torrents
 				if (values.at (key) != m_ActiveValues.at (key)) restartRequired.emplace_back (key);
 		if (m_IsFileBroken)
 			problems.emplace_back ("The settings file " + m_FilePath.string () + " can't be read. The values of tunnels.conf are used.");
+		if (!GetTunnelOption (i2p::client::I2CP_PARAM_INBOUND_TUNNEL_LENGTH) || !GetTunnelOption (i2p::client::I2CP_PARAM_OUTBOUND_TUNNEL_LENGTH))
+			problems.emplace_back ("Torrents are not anonymous: tunnels.conf sets a tunnel length of 0, so others can find your IP address. Use 3 for inbound.length and outbound.length.");
 		for (const auto& it: m_Problems)
 			problems.emplace_back (it);
 		if (GetFlag (KEY_FILES_READABLE))

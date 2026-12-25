@@ -7,11 +7,13 @@
 #include <functional>
 #include <map>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
+#include "ClientContext.h"
 #include "Destination.h"
 #include "I2PEndian.h"
 #include "Streaming.h"
@@ -115,6 +117,7 @@ struct Swarm
 		Run (0ms);
 		peers.clear ();
 		tunnel->m_DiskIOService.Stop ();
+		service.stop (); // nobody runs it anymore, dest would wait for it
 		dest->Stop ();
 	}
 
@@ -559,6 +562,115 @@ static void PrivateTorrent ()
 	CHECK (!s.peers[a].conn->m_Stream && s.peers[b].conn->m_Stream);
 }
 
+// a name which isn't known is not asked for from another destination, not even for a paused torrent
+static void NoLookups ()
+{
+	Swarm s;
+	auto& context = i2p::client::context;
+	auto& book = context.GetAddressBook ();
+	auto shared = context.m_SharedLocalDestination;
+	context.m_SharedLocalDestination = s.dest;
+	s.dest->CreateDatagramDestination ();
+	book.m_Addresses.emplace ("evil.i2p", std::make_shared<i2p::client::Address> (std::string (52, 'a')));
+	CHECK (!book.GetAddress ("token1.evil.i2p") && book.m_Lookups.size () == 1); // this is what must not happen below
+	book.m_Lookups.clear ();
+	for (std::string schema: { "http", "udp" })
+	{
+		auto host = schema + ".evil.i2p";
+		auto announce = schema + "://" + host + "/a";
+		auto torrent = s.tunnel->AddTorrent ("d8:announce" + std::to_string (announce.size ()) + ":" + announce + "4:infod6:lengthi4e4:name4:" + schema.substr (0, 3) + "x" +
+			"12:piece lengthi16384e6:pieces20:" + std::string (20, schema[0]) + "ee", true).first;
+		CHECK (torrent && torrent->IsStopped ());
+		s.Sync ();
+		s.tunnel->m_PrivateTrackers.assign (1, i2p::http::URL ("http://private." + host + "/a"));
+		CHECK (!s.tunnel->IsPrivate (*torrent));
+		int id = torrent->GetAnnounceTrackerID ();
+		CHECK (id >= 0 && s.tunnel->IsTrackerUsed (id, *torrent));
+		torrent->SetStopped (false);
+		s.tunnel->RequestTracker (id, torrent, eTrackerAnnounceEventNone);
+		s.Run (0ms);
+		CHECK (torrent->GetTrackerError (id) == "Address not found");
+		s.tunnel->m_PrivateTrackers.clear ();
+	}
+	TorrentsTunnel other ("other", s.dest, g_Dir.string (), "http://common.evil.i2p/a", false);
+	CHECK (book.m_Lookups.empty ());
+	book.m_Addresses.erase ("evil.i2p");
+	context.m_SharedLocalDestination = shared;
+}
+
+// many torrents at the same time would tell trackers that they belong together
+static void AnnouncedLater ()
+{
+	Swarm s;
+	std::vector<std::shared_ptr<Torrent> > torrents;
+	for (char c = 'A'; c < 'M'; c++) torrents.push_back (s.Add (std::string ("later") + c, 4, false));
+	int id = s.tunnel->AddTracker ("http://nobody.i2p/a", true);
+	s.Run (0ms);
+	auto reset = [&]() { for (const auto& it: torrents) it->SetTrackerError (id, ""); };
+	auto numAsked = [&]() { return std::count_if (torrents.begin (), torrents.end (), [id](const auto& it) { return !it->GetTrackerError (id).empty (); }); };
+	auto& pending = s.tunnel->m_PendingAnnounces;
+	auto check = [&](TrackerAnnounceEvent event)
+		{
+			auto now = i2p::util::GetMonotonicMilliseconds ();
+			s.Run (0ms);
+			CHECK (!numAsked () && pending.size () == torrents.size ());
+			std::set<uint64_t> times;
+			for (const auto& it: pending)
+			{
+				CHECK (it.second.event == event && it.second.time >= now && it.second.time <= now + TRACKER_INITIAL_REQUEST_INTERVAL_VARIANCE + 1000);
+				times.insert (it.second.time);
+			}
+			CHECK (times.size () > 3);
+			for (const auto& it: torrents) it->SetNextTrackerRequestTime (id, 1); // due, but has to wait as well
+			s.tunnel->HandleTrackerRequestsCheckTimer ({});
+			CHECK (numAsked () < 4); // the first ones might be asked at once
+			for (auto& it: pending) it.second.time = 0;
+			s.tunnel->HandleTrackerRequestsCheckTimer ({});
+			CHECK (numAsked () == (int)torrents.size () && pending.empty ());
+			reset ();
+		};
+	reset ();
+	s.tunnel->StopTorrents ({});
+	check (eTrackerAnnounceEventStopped);
+	for (const auto& it: torrents) CHECK (it->IsStopped ()); // at once
+	s.tunnel->StartTorrents ({});
+	check (eTrackerAnnounceEventStarted);
+	s.tunnel->ReannounceTorrents ({});
+	check (eTrackerAnnounceEventNone);
+	s.tunnel->StartTorrents ({});
+	s.Run (0ms);
+	s.tunnel->ReannounceTorrents ({});
+	check (eTrackerAnnounceEventStarted); // is not lost
+	// some of them, and changed meanwhile
+	std::vector<int> two { s.tunnel->FindTorrentID (torrents[0]), s.tunnel->FindTorrentID (torrents[1]), 12345 };
+	s.tunnel->StopTorrents (two);
+	s.Run (0ms);
+	CHECK (pending.size () == 2 && torrents[0]->IsStopped () && !torrents[2]->IsStopped ());
+	s.tunnel->StartTorrents (two);
+	s.Run (0ms);
+	CHECK (pending.size () == 2 && pending.begin ()->second.event == eTrackerAnnounceEventStarted);
+	torrents[0]->SetStopped (true);
+	for (const auto& it: torrents) it->SetNextTrackerRequestTime (id, i2p::util::GetMonotonicMilliseconds () + 1000000);
+	for (auto& it: pending) it.second.time = 0;
+	s.tunnel->HandleTrackerRequestsCheckTimer ({});
+	CHECK (pending.empty () && torrents[0]->GetTrackerError (id).empty () && !torrents[1]->GetTrackerError (id).empty ());
+	// a single one doesn't wait
+	reset ();
+	s.tunnel->StopTorrent (two[1]);
+	s.Run (0ms);
+	CHECK (pending.empty () && !torrents[1]->GetTrackerError (id).empty ());
+	// removed
+	reset ();
+	s.tunnel->StartTorrents ({});
+	s.Run (0ms);
+	s.tunnel->RemoveTorrents (two, false);
+	s.Run (0ms);
+	CHECK (s.tunnel->m_Torrents.size () == torrents.size () - 2 && s.tunnel->m_TorrentsByID.size () == torrents.size () - 2);
+	s.tunnel->RemoveTorrents ({}, false);
+	CHECK (s.tunnel->m_Torrents.empty () && s.tunnel->m_TorrentsByID.empty ());
+	check (eTrackerAnnounceEventStopped);
+}
+
 int main ()
 {
 	g_Dir = fs::temp_directory_path () / ("i2pd-test-limits-" + std::to_string (std::random_device ()()));
@@ -570,6 +682,8 @@ int main ()
 	Accounting ();
 	PrivateTorrent ();
 	PrivateLater ();
+	NoLookups ();
+	AnnouncedLater ();
 	fs::remove_all (g_Dir);
 	return 0;
 }

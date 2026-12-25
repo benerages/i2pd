@@ -8,6 +8,7 @@
 
 #ifndef NO_TORRENTS
 
+#include <algorithm>
 #include <fstream>
 #include <boost/algorithm/string.hpp>
 #include <boost/algorithm/hex.hpp>
@@ -27,6 +28,17 @@ namespace i2p
 {
 namespace torrents
 {
+	// a lookup would come from the shared destination, whoever made the torrent could see that it belongs to us
+	static std::shared_ptr<const i2p::client::Address> GetKnownAddress (std::string_view host)
+	{
+		return i2p::client::context.GetAddressBook ().GetAddress (host, false);
+	}
+
+	static size_t GetAnnounceVariance (size_t numTorrents) // milliseconds
+	{
+		return TRACKER_INITIAL_REQUEST_INTERVAL_VARIANCE*(numTorrents/TRACKER_INITIAL_REQUEST_BATCH_SIZE + 1);
+	}
+
 	TorrentsTunnel::TorrentsTunnel (std::string_view name, std::shared_ptr<i2p::client::ClientDestination> localDestination,
 		std::string_view torrentsDir, std::string_view trackers, bool dht, std::string_view dhtFileName, bool web,
 		std::shared_ptr<TorrentsSettings> settings):
@@ -59,7 +71,7 @@ namespace torrents
 				i2p::http::URL url (it);
 				if (url.schema == "udp" && !url.port)
 					url.port = DATAGRAM_TRACKER_DEFAULT_PORT;
-				auto address = i2p::client::context.GetAddressBook ().GetAddress (url.host);
+				auto address = GetKnownAddress (url.host);
 				if (address && address->IsIdentHash ())
 				{
 					auto [it1, inserted] = hosts.emplace (address->identHash, url);
@@ -161,6 +173,7 @@ namespace torrents
 						if (m_DHT) m_DHT->Stop ();
 						m_DHT = nullptr;
 						m_Limits->Stop ();
+						m_PendingAnnounces.clear ();
 					}
 					done->set_value ();
 				});
@@ -172,6 +185,7 @@ namespace torrents
 			if (m_DHT) m_DHT->Stop ();
 			m_DHT = nullptr;
 			m_Limits->Stop ();
+			m_PendingAnnounces.clear ();
 		}
 		auto localDestination = GetLocalDestination ();
 		if (localDestination)
@@ -629,29 +643,32 @@ namespace torrents
 		return true;
 	}
 
-	void TorrentsTunnel::RemoveAllTorrents (bool deleteFiles)
+	void TorrentsTunnel::RemoveTorrents (const std::vector<int>& ids, bool deleteFiles)
 	{
-		std::list<std::shared_ptr<Torrent> > torrentsToRemove;
+		auto torrentsToRemove = FindTorrents (ids);
 		{
 			std::lock_guard<std::mutex> l(m_TorrentsMutex);
-			for (const auto& it: m_Torrents)
-				torrentsToRemove.push_back (it.second);
-			m_Torrents.clear ();
-			m_TorrentsByID.clear ();
+			for (const auto& it: torrentsToRemove)
+				m_Torrents.erase (it->GetInfoHash ());
+			std::erase_if (m_TorrentsByID, [&torrentsToRemove](const auto& it)
+				{
+					auto torrent = it.second.lock ();
+					return !torrent || std::find (torrentsToRemove.begin (), torrentsToRemove.end (), torrent) != torrentsToRemove.end ();
+				});
 		}
 		boost::asio::post (GetService (), [this, torrentsToRemove = std::move (torrentsToRemove), deleteFiles]()
 		{
 			for (auto it: torrentsToRemove)
-				RemoveTorrent (it, deleteFiles);
+				RemoveTorrent (it, deleteFiles, torrentsToRemove.size ());
 		});
 	}
 
-	void TorrentsTunnel::RemoveTorrent (std::shared_ptr<Torrent> torrent, bool deleteFiles)
+	void TorrentsTunnel::RemoveTorrent (std::shared_ptr<Torrent> torrent, bool deleteFiles, size_t numTorrents)
 	{
 		if (!torrent) return;
 		CancelVerification (torrent);
 		SetStoppedByHand ({ torrent }, false); // forget it
-		StopTorrent (torrent);
+		StopTorrent (torrent, numTorrents);
 		boost::asio::post (GetDiskIOService (), [this, torrent, deleteFiles]()
 			{
 				// delete magnet file
@@ -717,6 +734,20 @@ namespace torrents
 		return 0;
 	}
 
+	std::list<std::shared_ptr<Torrent> > TorrentsTunnel::FindTorrents (const std::vector<int>& ids) const
+	{
+		std::list<std::shared_ptr<Torrent> > torrents;
+		std::lock_guard<std::mutex> l(m_TorrentsMutex);
+		if (ids.empty ())
+			for (const auto& it: m_Torrents)
+				torrents.push_back (it.second);
+		else
+			for (auto id: ids)
+				if (auto it = m_TorrentsByID.find (id); it != m_TorrentsByID.end ())
+					if (auto torrent = it->second.lock ()) torrents.push_back (torrent);
+		return torrents;
+	}
+
 	bool TorrentsTunnel::StopTorrent (int id)
 	{
 		std::shared_ptr<Torrent> torrent;
@@ -736,14 +767,14 @@ namespace torrents
 		return true;
 	}
 
-	void TorrentsTunnel::StopTorrent (std::shared_ptr<Torrent> torrent)
+	void TorrentsTunnel::StopTorrent (std::shared_ptr<Torrent> torrent, size_t numTorrents)
 	{
 		if (!torrent) return;
 		bool wasStopped = torrent->IsStopped ();
 		torrent->SetStopped (true);
 		torrent->UpdateStatus (i2p::util::GetMonotonicSeconds ());
 		// inform trackers that we stopped
-		if (!wasStopped) RequestTorrentTrackers (torrent, eTrackerAnnounceEventStopped);
+		if (!wasStopped) Announce (torrent, eTrackerAnnounceEventStopped, numTorrents);
 		// close connections
 		auto connections = torrent->GetConnections ();
 		for (auto it: connections)
@@ -757,20 +788,15 @@ namespace torrents
 			});
 	}
 
-	void TorrentsTunnel::StopAllTorrents ()
+	void TorrentsTunnel::StopTorrents (const std::vector<int>& ids)
 	{
-		std::list<std::shared_ptr<Torrent> > torrentsToStop;
-		{
-			std::lock_guard<std::mutex> l(m_TorrentsMutex);
-			for (const auto& it: m_Torrents)
-				torrentsToStop.push_back (it.second);
-		}
+		auto torrentsToStop = FindTorrents (ids);
 		boost::asio::post (GetService (), [this, torrentsToStop = std::move (torrentsToStop)]()
 		{
-			for (auto it: torrentsToStop) // TODO: announce with random intervals
+			for (auto it: torrentsToStop)
 			{
 				CancelVerification (it);
-				StopTorrent (it);
+				StopTorrent (it, torrentsToStop.size ());
 			}
 			SetStoppedByHand (torrentsToStop, true);
 		});
@@ -860,7 +886,7 @@ namespace torrents
 		}
 	}
 
-	void TorrentsTunnel::StartTorrent (std::shared_ptr<Torrent> torrent)
+	void TorrentsTunnel::StartTorrent (std::shared_ptr<Torrent> torrent, size_t numTorrents)
 	{
 		if (!torrent) return;
 		if (torrent->IsStopped ())
@@ -880,22 +906,17 @@ namespace torrents
 		if (torrent->GetError () != eTorrentErrorNoError) return; // malformed or unsupported metainfo
 		torrent->SetStopped (false);
 		// inform trackers that we started
-		RequestTorrentTrackers (torrent, eTrackerAnnounceEventStarted);
+		Announce (torrent, eTrackerAnnounceEventStarted, numTorrents);
 	}
 
-	void TorrentsTunnel::StartAllTorrents ()
+	void TorrentsTunnel::StartTorrents (const std::vector<int>& ids)
 	{
-		std::list<std::shared_ptr<Torrent> > torrentsToStart;
-		{
-			std::lock_guard<std::mutex> l(m_TorrentsMutex);
-			for (const auto& it: m_Torrents)
-				torrentsToStart.push_back (it.second);
-		}
+		auto torrentsToStart = FindTorrents (ids);
 		boost::asio::post (GetService (), [this, torrentsToStart = std::move (torrentsToStart)]()
 		{
 			SetStoppedByHand (torrentsToStart, false);
-			for (auto it: torrentsToStart) // TODO: announce with random intervals
-				StartTorrent (it);
+			for (auto it: torrentsToStart)
+				StartTorrent (it, torrentsToStart.size ());
 		});
 	}
 
@@ -934,29 +955,18 @@ namespace torrents
 		if (!torrent || torrent->IsStopped ()) return false;
 		boost::asio::post (GetService (), [this, torrent]()
 			{
-				if (torrent->IsStopped ()) return; // meanwhile
-				RequestTorrentTrackers (torrent, eTrackerAnnounceEventNone);
-				AnnounceToDHT (torrent);
+				if (!torrent->IsStopped ()) Announce (torrent, eTrackerAnnounceEventNone);
 			});
 		return true;
 	}
 
-	void TorrentsTunnel::ReannounceAllTorrents ()
+	void TorrentsTunnel::ReannounceTorrents (const std::vector<int>& ids)
 	{
-		std::list<std::shared_ptr<Torrent> > torrentsToReannounce;
-		{
-			std::lock_guard<std::mutex> l(m_TorrentsMutex);
-			for (const auto& it: m_Torrents)
-				torrentsToReannounce.push_back (it.second);
-		}
+		auto torrentsToReannounce = FindTorrents (ids);
 		boost::asio::post (GetService (), [this, torrentsToReannounce = std::move (torrentsToReannounce)]()
 		{
-			for (auto it: torrentsToReannounce) // TODO: announce with random intervals
-			{
-				if (it->IsStopped ()) continue;
-				RequestTorrentTrackers (it, eTrackerAnnounceEventNone);
-				AnnounceToDHT (it);
-			}
+			for (auto it: torrentsToReannounce)
+				if (!it->IsStopped ()) Announce (it, eTrackerAnnounceEventNone, torrentsToReannounce.size ());
 		});
 	}
 
@@ -1002,6 +1012,38 @@ namespace torrents
 			LogPrint (eLogError, "TorrentsTunnel: Local destination not set");
 	}
 
+	void TorrentsTunnel::Announce (std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event, size_t numTorrents)
+	{
+		if (numTorrents > 1)
+		{
+			// at the same time trackers could see that they belong together. Replaces what is still waiting
+			auto delay = GetLocalDestination ()->GetRng()() % GetAnnounceVariance (numTorrents);
+			auto& pending = m_PendingAnnounces[torrent->GetInfoHash ()];
+			if (event == eTrackerAnnounceEventNone && pending.event == eTrackerAnnounceEventStarted)
+				event = eTrackerAnnounceEventStarted; // it's an announce as well
+			pending = { torrent, event, i2p::util::GetMonotonicMilliseconds () + delay };
+			return;
+		}
+		RequestTorrentTrackers (torrent, event);
+		if (event == eTrackerAnnounceEventNone) AnnounceToDHT (torrent);
+	}
+
+	void TorrentsTunnel::SendPendingAnnounces (uint64_t ts)
+	{
+		for (auto it = m_PendingAnnounces.begin (); it != m_PendingAnnounces.end ();)
+		{
+			if (ts < it->second.time)
+			{
+				it++;
+				continue;
+			}
+			auto [torrent, event, time] = it->second;
+			it = m_PendingAnnounces.erase (it);
+			// might be started or stopped one by one meanwhile
+			if (torrent->IsStopped () == (event == eTrackerAnnounceEventStopped)) Announce (torrent, event);
+		}
+	}
+
 	void TorrentsTunnel::RequestTorrentTrackers (std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event)
 	{
 		for (size_t i = 0; i < GetNumTrackers (); i++)
@@ -1021,6 +1063,13 @@ namespace torrents
 		{
 			LogPrint (eLogWarning, "TorrentsTunnel: Non-I2P address ", reqURL.host, " for torrent ", torrent->GetName ());
 			return false;
+		}
+		auto address = GetKnownAddress (reqURL.host);
+		if (!address)
+		{
+			LogPrint (eLogInfo, "TorrentsTunnel: Address of tracker ", reqURL.host, " not found");
+			torrent->SetTrackerError (trackerID, "Address not found");
+			return true; // try again later
 		}
 		if (reqURL.schema == "udp")
 		{
@@ -1072,7 +1121,7 @@ namespace torrents
 		CreateStream ([this, req, torrent, trackerID, event](std::shared_ptr<i2p::stream::Stream> stream)
 			{
 				if (stream) SendTrackerRequest (stream, torrent, req, trackerID, event);
-			}, reqURL.host, reqURL.port);
+			}, address, reqURL.port);
 		return true;
 	}
 
@@ -1219,11 +1268,12 @@ namespace torrents
 						it++;
 				}
 			}
+			SendPendingAnnounces (ts);
 			auto numTrackers = GetNumTrackers ();
 			auto torrents = GetTorrents ();
 			for (const auto& torrent: torrents)
 			{
-				if (!torrent->IsStopped ())
+				if (!torrent->IsStopped () && !m_PendingAnnounces.contains (torrent->GetInfoHash ()))
 				{
 					for (size_t i = 0; i < numTrackers; i++)
 					{
@@ -1231,7 +1281,7 @@ namespace torrents
 						if (!torrent->GetNextTrackerRequestTime (i)) // first time
 						{
 							auto initialInterval = GetLocalDestination ()->GetRng()() %
-								(TRACKER_INITIAL_REQUEST_INTERVAL_VARIANCE*(torrents.size ()/TRACKER_INITIAL_REQUEST_BATCH_SIZE + 1));
+								GetAnnounceVariance (torrents.size ());
 							if (initialInterval <= TRACKER_REQUESTS_CHECK_TIMEOUT) initialInterval = 0; // request immeditely
 							torrent->SetNextTrackerRequestTime (i, ts + initialInterval);
 						}
@@ -1429,7 +1479,7 @@ namespace torrents
 	void TorrentsTunnel::ConnectToDatagramTracker (size_t trackerID, std::string_view dest, uint16_t port)
 	{
 		LogPrint (eLogDebug, "TorrentsTunnel: Connecting to datagram tracker ", dest, ":", port);
-		auto address = i2p::client::context.GetAddressBook ().GetAddress (dest);
+		auto address = GetKnownAddress (dest);
 		if (address && address->IsIdentHash ())
 		{
 			auto localDestination = GetLocalDestination ();
@@ -1501,7 +1551,7 @@ namespace torrents
 		uint16_t fromPort, TrackerAnnounceEvent event)
 	{
 		LogPrint (eLogDebug, "TorrentsTunnel: Sending announce to datagram tracker ", dest, ":", port);
-		auto address = i2p::client::context.GetAddressBook ().GetAddress (dest);
+		auto address = GetKnownAddress (dest);
 		if (address && address->IsIdentHash ())
 		{
 			auto localDestination = GetLocalDestination ();
@@ -1597,9 +1647,9 @@ namespace torrents
 	static bool IsSameHost (const std::string& host1, const std::string& host2) // might be another name of the same address
 	{
 		if (boost::iequals (host1, host2)) return true;
-		auto addr1 = i2p::client::context.GetAddressBook ().GetAddress (host1);
+		auto addr1 = GetKnownAddress (host1);
 		if (!addr1) return false;
-		auto addr2 = i2p::client::context.GetAddressBook ().GetAddress (host2);
+		auto addr2 = GetKnownAddress (host2);
 		return addr2 && *addr1 == *addr2;
 	}
 

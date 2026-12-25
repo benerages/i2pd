@@ -248,10 +248,57 @@ test("tracker list", async () => {
     });
 });
 
-test("only http(s) websites become links", async () => {
-    const trackers = ["javascript:alert(1)", "http://a.i2p/", "data:text/html,x"].map((website, i) => ({ name: `T${i}`, website, announce: `http://t${i}.i2p/`, type: "open" }));
+test("websites of trackers are text to copy, never links", async () => { // a browser would look up the name outside of I2P
+    const trackers = ["javascript:alert(1)", "http://a.i2p/", ""].map((website, i) => ({ name: `T${i}`, website, announce: `http://t${i}.i2p/`, type: "open" }));
     await area("trackers", { settings: { trackers } }, async page => {
-        assert.deepEqual(await page.$$eval(".tracker-row a", a => a.map(x => [x.getAttribute("href"), x.rel])), [["http://a.i2p/", "noopener noreferrer"]]);
+        assert.deepEqual(await page.$$eval("a[href]", a => a.map(x => x.getAttribute("href")).filter(x => !x.startsWith("#"))), []);
+        assert.doesNotMatch(await page.innerText("#settings"), /Open website/);
+        assert.deepEqual(await page.$$eval("[data-copy]", b => b.map(x => x.dataset.copy)), ["1"]);
+        await page.evaluate(() => { util.copy.text = async text => { window.copied = text; return true; }; });
+        await page.click('[data-copy="1"]');
+        await page.waitForSelector(".toast.success");
+        assert.equal(await page.evaluate(() => window.copied), "http://a.i2p/");
+        await page.fill(field("trackers.1.website"), "http://b.i2p/"); // what is typed counts
+        await page.click('[data-copy="1"]');
+        await page.waitForFunction(() => window.copied === "http://b.i2p/");
+    });
+});
+
+test("trackers can't be changed without a password", async () => {
+    await area("trackers", { readOnly: { trackers: "Set rpcauth = true." } }, async page => {
+        assert.equal(await page.$$eval(".tracker-row input:enabled, .tracker-row select:enabled, .tracker-row [data-remove]:enabled", e => e.length), 0);
+        assert.equal(await page.isDisabled("#tracker-new"), true);
+        assert.equal(await page.isDisabled("#tracker-restore"), true);
+        assert.equal(await page.isEnabled('[data-copy="0"]'), true);
+        assert.match(await page.innerText("#settings"), /Set rpcauth = true\./);
+        assert.equal(await page.isEnabled(field("dht-enabled")), true);
+        await page.uncheck(field("dht-enabled")); // updates the buttons
+        assert.equal(await page.isDisabled("#tracker-restore"), true);
+    });
+});
+
+test("one hop has a warning, no hop can't be chosen", async () => {
+    await area("tunnels", {}, async (page, server) => {
+        const warning = name => page.locator(`#warning-${name}`);
+        assert.equal(await page.getAttribute(field("inbound-length"), "min"), "1");
+        assert.equal(await page.getAttribute(field("outbound-length"), "min"), "1");
+        assert.match(await page.innerText("#settings"), /1 to 4 hops/);
+        assert.equal(await warning("inbound-length").isVisible(), false);
+        await page.fill(field("inbound-length"), "1");
+        assert.equal(await warning("inbound-length").isVisible(), true);
+        assert.match(await warning("inbound-length").innerText(), /IP address/);
+        assert.equal(await warning("outbound-length").isVisible(), false);
+        await page.fill(field("inbound-length"), "3");
+        assert.equal(await warning("inbound-length").isVisible(), false);
+        // some of the tunnels are shorter
+        await page.fill(field("i2cp-options"), "outbound.lengthVariance=-2");
+        assert.equal(await warning("outbound-length").isVisible(), true);
+        assert.equal(await warning("inbound-length").isVisible(), false);
+        await page.fill(field("i2cp-options"), "outbound.lengthVariance=1");
+        assert.equal(await warning("outbound-length").isVisible(), false);
+        await page.fill(field("outbound-length"), "1");
+        await save(page);
+        assert.equal(await warning("outbound-length").isVisible(), true); // also what is saved
     });
 });
 
