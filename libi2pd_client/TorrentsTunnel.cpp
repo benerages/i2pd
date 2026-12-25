@@ -43,6 +43,7 @@ namespace torrents
 		{
 			m_TunnelNumbers = GetTunnelNumbers ();
 			ApplyLimits ();
+			m_AreFilesReadable = m_Settings->GetFlag (KEY_FILES_READABLE);
 		}
 		if (m_Settings && m_Settings->AreTrackersChanged ())
 			ApplyTrackers ();
@@ -288,6 +289,13 @@ namespace torrents
 		}
 		if (!torrent->IsComplete () && torrent->HasPaddings ())
 			torrent->SetPaddingBlocks ();
+		if (m_AreFilesReadable) SetFilesReadable (torrent);
+	}
+
+	void TorrentsTunnel::SetFilesReadable (std::shared_ptr<Torrent> torrent)
+	{
+		for (const auto& it: torrent->GetFiles ())
+			it->SetReadable (m_TorrentsDir, m_AreFilesReadable);
 	}
 
 	void TorrentsTunnel::SaveMagnetFile (std::shared_ptr<Torrent> torrent)
@@ -1707,6 +1715,10 @@ namespace torrents
 				ApplyLimits ();
 				for (const auto& it: GetTorrents ()) PrivateChanged (it); // type of tracker
 			});
+		bool areFilesReadable = m_Settings->GetFlag (KEY_FILES_READABLE);
+		if (m_AreFilesReadable.exchange (areFilesReadable) != areFilesReadable) // otherwise permissions are not our business
+			for (const auto& it: GetTorrents ())
+				boost::asio::post (GetDiskIOService (), [this, it]() { SetFilesReadable (it); });
 		auto localDestination = GetLocalDestination ();
 		auto numbers = GetTunnelNumbers ();
 		// only if they were changed, the pool might use others because of explicit peers

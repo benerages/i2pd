@@ -543,6 +543,17 @@ namespace torrents
 			problems.emplace_back ("The settings file " + m_FilePath.string () + " can't be read. The values of tunnels.conf are used.");
 		for (const auto& it: m_Problems)
 			problems.emplace_back (it);
+		if (GetFlag (KEY_FILES_READABLE))
+			for (auto dir = NormalizeDir (GetDataDir ()).parent_path (); dir.has_relative_path (); dir = dir.parent_path ())
+			{
+				std::error_code ec;
+				auto status = std::filesystem::status (dir, ec);
+				if (!ec && (status.permissions () & std::filesystem::perms::others_exec) == std::filesystem::perms::none)
+				{
+					problems.emplace_back ("Others can't read the torrent files because the folder " + dir.string () + " is closed for them.");
+					break;
+				}
+			}
 		return {{ "values", std::move (values) }, { "origins", std::move (origins) },
 			{ "restart-required", std::move (restartRequired) }, { "problems", std::move (problems) }};
 	}

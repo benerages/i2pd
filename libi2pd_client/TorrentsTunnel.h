@@ -194,6 +194,7 @@ namespace torrents
 			bool IsPrivateTracker (const Torrent& torrent) const; // m_TrackersMutex must be locked
 			void PrivateChanged (std::shared_ptr<Torrent> torrent); // disconnect from peers which are not allowed anymore
 			void AnnounceToDHT (std::shared_ptr<Torrent> torrent);
+			void SetFilesReadable (std::shared_ptr<Torrent> torrent); // in disk thread, as in m_AreFilesReadable
 			void ApplyLimits (); // in the service thread
 			std::array<int, 4> GetTunnelNumbers () const; // inbound and outbound length, inbound and outbound quantity
 			bool RequestTracker (size_t trackerID, std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event);
@@ -251,6 +252,7 @@ namespace torrents
 			bool m_CanAddTorrents = true;
 			std::vector<TrackerInfo> m_Trackers; // index is tracker ID, never remove
 			std::vector<i2p::http::URL> m_PrivateTrackers;
+			std::atomic<bool> m_AreFilesReadable = false; // by others
 			mutable std::mutex m_TrackersMutex; // for both
 			bool m_AreTrackersFromSettings = false;
 			std::array<int, 4> m_TunnelNumbers {}; // of settings, used by the tunnel pool

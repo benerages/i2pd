@@ -156,6 +156,7 @@ namespace torrents
 			bool IsPart () const { return m_IsPart; }
 			bool IsPadding () const { return m_IsPadding; }
 			void UpdateFullPath (const std::filesystem::path& rootDir);
+			void SetReadable (const std::filesystem::path& rootDir, bool isReadable); // by others, everything between rootDir and file
 			bool CreateIfEmpty (); // files without content have no pieces, so nothing else creates them
 
 		private:
@@ -165,7 +166,7 @@ namespace torrents
 
 		private:
 
-			std::filesystem::path m_FullFilePath;
+			std::filesystem::path m_FullFilePath, m_ReadableRootDir; // empty if not for others
 			size_t m_FileLength;
 			bool m_IsPart, m_IsPadding;
 			std::fstream m_File;

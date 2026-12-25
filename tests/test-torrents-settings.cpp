@@ -11,6 +11,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #include "Destination.h"
 #include "RouterContext.h"
 #include "TorrentsSettings.h"
@@ -942,6 +945,73 @@ static void StartupDelay ()
 	CHECK (r.Active () == "ace" && !r.tunnel->GetSecondsToStart ());
 }
 
+#ifndef _WIN32
+static void ReadableFiles ()
+{
+	auto oldMask = umask (077);
+	auto dir = NewDir (), data = dir / "downloads", outside = dir / "outside";
+	auto mode = [](const fs::path& p) { return (int)fs::symlink_status (p).permissions (); };
+	auto create = [](const fs::path& p) { fs::create_directories (p.parent_path ()); std::ofstream (p) << "data"; };
+	// folder with files, one of them in a folder which is somewhere else
+	auto files = std::string ("l6:lengthi4e4:pathl1:d1:xee") + "d6:lengthi4e4:pathl4:link1:yee" + "d6:lengthi0e4:pathl1:d5:emptyeee";
+	files.replace (0, 1, "ld");
+	std::ofstream (data / "m.torrent") << "d4:infod5:files" + files + "4:name1:m12:piece lengthi16384e6:pieces20:" + std::string (20, 'm') + "ee";
+	create (data / "m/d/x"); create (data / "m/d/other"); create (data / "single"); create (outside / "y");
+	fs::create_directory_symlink (outside, data / "m/link");
+	std::string on = R"({"files-readable":true})", off = R"({"files-readable":false})";
+	auto expect = [&](int folder, int file)
+		{
+			CHECK (mode (data / "m") == folder && mode (data / "m/d") == folder);
+			CHECK (mode (data / "m/d/x") == file && mode (data / "m/d/empty") == file && mode (data / "single") == file);
+			CHECK (mode (data / "m/d/other") == 0600 && mode (outside) == 0700 && mode (outside / "y") == 0600);
+			CHECK (mode (data / "m.torrent") == 0600 && mode (dir) == 0700);
+		};
+	fs::permissions (dir, fs::perms (0700)); fs::permissions (data, fs::perms (0700));
+	{
+		Running r (dir);
+		r.Add ("single");
+		expect (0700, 0600); // never touched
+		CHECK (r.Ok ("i2pd-settings-set", R"({"page-size":20})") && r.Ok ("i2pd-settings-set", off));
+		r.Sync ();
+		expect (0700, 0600);
+		CHECK (mode (data) == 0700);
+		fs::permissions (data / "m/d/x", fs::perms (0660));
+		CHECK (r.Ok ("i2pd-settings-set", on));
+		r.Sync ();
+		CHECK (mode (data / "m/d/x") == 0664); // nobody loses something
+		fs::permissions (data / "m/d/x", fs::perms (0644));
+		expect (0755, 0644);
+		CHECK (mode (data) == 0755);
+		// new one
+		r.Add ("new");
+		CHECK (!fs::exists (data / "new.part"));
+		boost::asio::post (r.tunnel->GetDiskIOService (), boost::asio::use_future ([&r]()
+			{
+				for (const auto& it: r.tunnel->GetTorrents ())
+					if (it->GetName () == "new") CHECK (it->GetFiles ().front ()->Save (0, (const uint8_t *)"data", 4));
+			})).get ();
+		CHECK (mode (data / "new.part") == 0644);
+		// folder above
+		auto problems = [&r]() { return r.Call ("i2pd-settings-get").at ("arguments").at ("problems").as_array (); };
+		CHECK (problems ().size () == 1 && std::string (problems ()[0].as_string ()).find (dir.string ()) != std::string::npos);
+		fs::permissions (dir, fs::perms (0711));
+		CHECK (problems ().empty ());
+		fs::permissions (dir, fs::perms (0700));
+	}
+	fs::permissions (data / "single", fs::perms (0600));
+	{
+		Running r (dir);
+		expect (0755, 0644);
+		CHECK (r.Ok ("i2pd-settings-set", off));
+		r.Sync ();
+		expect (0750, 0640);
+		CHECK (mode (data) == 0755 && mode (data / "new.part") == 0640); // others might use this folder as well
+		CHECK (r.Call ("i2pd-settings-get").at ("arguments").at ("problems").as_array ().empty ());
+	}
+	umask (oldMask);
+}
+#endif
+
 // something to find for -fsanitize=thread
 static void ManyThreads ()
 {
@@ -997,6 +1067,9 @@ int main ()
 	AutoStartOff ();
 	StartAddedOnly ();
 	StartupDelay ();
+#ifndef _WIN32
+	ReadableFiles ();
+#endif
 	ManyThreads ();
 	StopWhileDHTIsSwitched (11);
 	StopWhileDHTIsSwitched (12);

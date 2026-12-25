@@ -379,6 +379,7 @@ namespace torrents
 				return false;
 			}
 		}
+		if (!m_ReadableRootDir.empty ()) SetReadable (m_ReadableRootDir, true);
 		return true;
 	}
 
@@ -396,7 +397,50 @@ namespace torrents
 			LogPrint (eLogError, "Torrents: Can't create empty file ", m_FullFilePath);
 			return false;
 		}
+		if (!m_ReadableRootDir.empty ()) SetReadable (m_ReadableRootDir, true);
 		return true;
+	}
+
+	static void SetReadableByOthers (const std::filesystem::path& path, bool isDir, bool isReadable)
+	{
+		using std::filesystem::perms;
+		std::error_code ec;
+		auto current = std::filesystem::status (path, ec).permissions ();
+		if (ec) return;
+		auto updated = current & ~perms::others_all;
+		if (isReadable)
+		{
+			updated = current | perms::owner_read | perms::group_read | perms::others_read;
+			if (isDir) updated |= perms::owner_exec | perms::group_exec | perms::others_exec;
+		}
+		if (updated == current) return;
+		std::filesystem::permissions (path, updated, ec);
+		if (ec)
+			LogPrint (eLogWarning, "Torrents: Can't change permissions of ", path, " : ", ec.message ());
+	}
+
+	void TorrentFile::SetReadable (const std::filesystem::path& rootDir, bool isReadable)
+	{
+		m_ReadableRootDir = isReadable ? rootDir : std::filesystem::path ();
+		if (m_IsPadding) return;
+		auto rel = m_FullFilePath.lexically_relative (rootDir);
+		if (rel.empty () || *rel.begin () == ".." || *rel.begin () == ".") return; // not there
+		// others might use the root dir for something else, never take it away from them
+		if (isReadable) SetReadableByOthers (rootDir, true, true);
+		auto path = rootDir;
+		std::error_code ec;
+		for (const auto& it: rel.parent_path ())
+		{
+			path /= it;
+			if (std::filesystem::symlink_status (path, ec).type () != std::filesystem::file_type::directory) return; // no links to other places
+			SetReadableByOthers (path, true, isReadable);
+		}
+		for (auto suffix: { "", ".part" })
+		{
+			auto filePath = m_FullFilePath; filePath += suffix;
+			if (std::filesystem::symlink_status (filePath, ec).type () == std::filesystem::file_type::regular)
+				SetReadableByOthers (filePath, false, isReadable);
+		}
 	}
 
 	void TorrentFile::UpdateFullPath (const std::filesystem::path& rootDir)
