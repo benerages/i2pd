@@ -115,7 +115,7 @@ namespace client
 			void ResetTimers (); // after the shared local destination is replaced
 			void StartResolvers ();
 			void Stop ();
-			std::shared_ptr<const Address> GetAddress (std::string_view address);
+			std::shared_ptr<const Address> GetAddress (std::string_view address, bool isLookupAllowed = true); // lookup sends a datagram from the shared destination
 			std::shared_ptr<const i2p::data::IdentityEx> GetFullAddress (const std::string& address);
 			std::shared_ptr<const Address> FindAddress (std::string_view address);
 			void LookupAddress (std::string_view address);

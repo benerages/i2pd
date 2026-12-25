@@ -43,6 +43,7 @@ namespace torrents
 {
 #ifdef JSON_SUPPORTED
 
+	static constexpr std::string_view NEEDS_PASSWORD = "Set rpcauth = true with a password in tunnels.conf to change this.";
 	static constexpr std::string_view SETTINGS_NOT_SAVED = "settings can't be saved, see the log of i2pd";
 
 	class JSONRPCHandler
@@ -262,11 +263,13 @@ namespace torrents
 		boost::json::object response; // always empty
 		auto arguments = jsonRequest.at ("arguments").as_object ();
 		auto settings = m_Tunnel->GetSettings ();
+		bool isDHTChanged = arguments.contains ("dht-enabled") &&
+			arguments.at ("dht-enabled").as_bool () != (settings ? settings->IsDHTEnabled () : m_Tunnel->SupportsDHT ());
+		if (isDHTChanged && !m_IsAuthRequired) return ErrorResponse (GetTag (jsonRequest), NEEDS_PASSWORD);
 		if (settings)
 		{
 			boost::json::object values; // changed only
-			if (auto value = arguments.if_contains ("dht-enabled"); value && value->as_bool () != settings->IsDHTEnabled ())
-				values["dht-enabled"] = *value;
+			if (isDHTChanged) values["dht-enabled"] = arguments.at ("dht-enabled");
 			if (auto value = arguments.if_contains ("start-added-torrents"); value && value->as_bool () != settings->GetFlag (KEY_START_ADDED))
 				values[KEY_START_ADDED] = *value;
 			for (const auto& [name, key]: SPEED_LIMITS)
@@ -301,7 +304,9 @@ namespace torrents
 	{
 		boost::json::object readOnly;
 		if (!m_IsAuthRequired)
-			readOnly["data-directory"] = "Set rpcauth = true in tunnels.conf to change this in the browser.";
+			for (std::string_view name: { "data-directory", "files-readable", "dht-enabled", "use-open-trackers", "trackers",
+				"inbound-quantity", "outbound-quantity", "inbound-length", "outbound-length", "i2cp-options" })
+				readOnly[name] = NEEDS_PASSWORD;
 		if (m_Tunnel->AreKeysShared ())
 			for (std::string_view name: { "inbound-quantity", "outbound-quantity", "inbound-length", "outbound-length", "i2cp-options" })
 				readOnly[name] = "Another tunnel uses the same keys. Change this in tunnels.conf.";
@@ -421,11 +426,10 @@ namespace torrents
 		if (arguments.contains ("delete-local-data"))
 			deleteFiles = arguments.at ("delete-local-data").as_bool ();
 		auto torrentIds = GetTorrentIds (arguments);
-		if (!torrentIds.empty ())
-			for (auto id: torrentIds)
-				m_Tunnel->RemoveTorrent (id, deleteFiles);
- 		else
-			m_Tunnel->RemoveAllTorrents (deleteFiles);
+		if (torrentIds.size () == 1)
+			m_Tunnel->RemoveTorrent (torrentIds.front (), deleteFiles);
+		else
+			m_Tunnel->RemoveTorrents (torrentIds, deleteFiles);
 		boost::json::object response; // always empty
 		return SuccessResponse (GetTag (jsonRequest), std::move (response));
 	}
@@ -434,11 +438,10 @@ namespace torrents
 	{
 		auto arguments = jsonRequest.at ("arguments").as_object ();
 		auto torrentIds = GetTorrentIds (arguments);
-		if (!torrentIds.empty ())
-			for (auto id: torrentIds)
-				m_Tunnel->ReannounceTorrent (id);
+		if (torrentIds.size () == 1)
+			m_Tunnel->ReannounceTorrent (torrentIds.front ());
 		else
-			m_Tunnel->ReannounceAllTorrents ();
+			m_Tunnel->ReannounceTorrents (torrentIds);
 		boost::json::object response; // always empty
 		return SuccessResponse (GetTag (jsonRequest), std::move (response));
 	}
@@ -881,11 +884,10 @@ namespace torrents
 	{
 		auto arguments = jsonRequest.at ("arguments").as_object ();
 		auto torrentIds = GetTorrentIds (arguments);
-		if (!torrentIds.empty ())
-			for (auto id: torrentIds)
-				m_Tunnel->StopTorrent (id);
- 		else
-			m_Tunnel->StopAllTorrents ();
+		if (torrentIds.size () == 1)
+			m_Tunnel->StopTorrent (torrentIds.front ());
+		else
+			m_Tunnel->StopTorrents (torrentIds);
 		boost::json::object response; // always empty
 		return SuccessResponse (GetTag (jsonRequest), std::move (response));
 	}
@@ -894,11 +896,10 @@ namespace torrents
 	{
 		auto arguments = jsonRequest.at ("arguments").as_object ();
 		auto torrentIds = GetTorrentIds (arguments);
-		if (!torrentIds.empty ())
-			for (auto id: torrentIds)
-				m_Tunnel->StartTorrent (id);
+		if (torrentIds.size () == 1)
+			m_Tunnel->StartTorrent (torrentIds.front ());
 		else
-			m_Tunnel->StartAllTorrents ();
+			m_Tunnel->StartTorrents (torrentIds);
 		boost::json::object response; // always empty
 		return SuccessResponse (GetTag (jsonRequest), std::move (response));
 	}
@@ -906,9 +907,7 @@ namespace torrents
 	std::string JSONRPCHandler::HandleTorrentVerify (boost::json::object&& jsonRequest)
 	{
 		auto arguments = jsonRequest.at ("arguments").as_object ();
-		auto torrentIds = GetTorrentIds (arguments);
-		for (auto id: torrentIds)
-			m_Tunnel->VerifyTorrent (id);
+		m_Tunnel->VerifyTorrents (GetTorrentIds (arguments));
 		boost::json::object response; // always empty
 		return SuccessResponse (GetTag (jsonRequest), std::move (response));
 	}
@@ -1005,6 +1004,8 @@ namespace torrents
 		if (arguments.contains ("trackerAdd"))
 		{
 			auto trackers = arguments.at ("trackerAdd").as_array ();
+			if (!trackers.empty () && !m_IsAuthRequired)
+				return ErrorResponse (GetTag (jsonRequest), NEEDS_PASSWORD); // they are used for all torrents
 			auto settings = m_Tunnel->GetSettings ();
 			for (const auto& it: trackers)
 			{
@@ -1077,6 +1078,7 @@ namespace torrents
 	{
 		msg.set ("X-Content-Type-Options", "nosniff");
 		msg.set ("Referrer-Policy", "no-referrer");
+		msg.set ("X-DNS-Prefetch-Control", "off"); // names of links must not be resolved outside of I2P
 		msg.set ("Cross-Origin-Resource-Policy", "same-origin");
 		if (isWeb)
 		{

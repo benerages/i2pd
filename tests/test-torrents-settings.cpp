@@ -174,7 +174,7 @@ static void Limits ()
 	const std::vector<std::tuple<std::string, int, int> > limits
 	{
 		{ "inbound-quantity", 1, 10 }, { "outbound-quantity", 1, 10 },
-		{ "inbound-length", 0, 4 }, { "outbound-length", 0, 4 }, { "page-size", 10, 1000 },
+		{ "inbound-length", 1, 4 }, { "outbound-length", 1, 4 }, { "page-size", 10, 1000 },
 		{ "startup-delay", 0, 60 }, { "uploader-limit", 0, 999 }
 	};
 	for (const auto& [key, min, max]: limits)
@@ -285,6 +285,25 @@ static void Trackers ()
 	CHECK (SetError (s, R"({"trackers":{}})") == "trackers");
 	CHECK (Set (s, R"({"trackers":[]})") && s.GetTrackers ().empty ()); // all deleted
 	CHECK (Set (s, R"({"trackers":null})") && s.GetTrackers ().size () == 5);
+}
+
+// others could find the router then. Possible in tunnels.conf only
+static void NoHops ()
+{
+	auto dir = NewDir ();
+	Write (dir, R"({"version":1,"values":{"inbound-length":0,"outbound-length":0,"page-size":20}})");
+	auto s = Make (dir);
+	CHECK (s.GetTunnelOption ("inbound.length") == 3 && s.GetTunnelOption ("outbound.length") == 3);
+	CHECK (s.Get ().at ("values").at ("page-size") == 20 && s.Get ().at ("problems").as_array ().empty ());
+	for (std::string name: { "inbound.length", "outbound.length" })
+	{
+		TorrentsTunnelConfig config;
+		config.tunnels.emplace (name, name.starts_with ("in") ? 0 : -1);
+		auto s2 = Make (NewDir (), config);
+		CHECK (s2.GetTunnelOption (name) <= 0);
+		auto problems = s2.Get ().at ("problems").as_array ();
+		CHECK (problems.size () == 1 && std::string (problems[0].as_string ()).find ("IP address") != std::string::npos);
+	}
 }
 
 static void I2CPOptions ()
@@ -458,9 +477,9 @@ static void TunnelNumbers ()
 {
 	Tunnel t (NewDir ());
 	auto pool = t.dest->GetTunnelPool ();
-	t.Set (R"({"inbound-quantity":2,"outbound-quantity":3,"inbound-length":1,"outbound-length":0})");
+	t.Set (R"({"inbound-quantity":2,"outbound-quantity":3,"inbound-length":1,"outbound-length":2})");
 	CHECK (pool->GetNumInboundTunnels () == 2 && pool->GetNumOutboundTunnels () == 3);
-	CHECK (pool->GetNumInboundHops () == 1 && pool->GetNumOutboundHops () == 0);
+	CHECK (pool->GetNumInboundHops () == 1 && pool->GetNumOutboundHops () == 2);
 	CHECK (!t.tunnel->AreKeysShared ());
 	t.dest->Acquire (); // another tunnel with the same keys
 	CHECK (t.tunnel->AreKeysShared ());
@@ -494,6 +513,7 @@ struct RPC: public Tunnel
 	std::thread thread;
 	bool auth, web = true;
 	unsigned int status = 0;
+	std::string prefetch;
 
 	RPC (const fs::path& dir, bool auth_, TorrentsTunnelConfig config = {}): Tunnel (dir, config), auth (auth_)
 	{
@@ -527,6 +547,7 @@ struct RPC: public Tunnel
 		http::response<http::string_body> res;
 		http::read (socket, buf, res);
 		status = res.result_int ();
+		prefetch = res["X-DNS-Prefetch-Control"];
 		boost::system::error_code ec;
 		auto response = json::parse (res.body (), ec);
 		return ec ? json::object {} : response.as_object ();
@@ -539,7 +560,7 @@ struct RPC: public Tunnel
 	std::string ErrorField (std::string_view arguments)
 	{
 		auto response = Call ("i2pd-settings-set", arguments);
-		CHECK (response.at ("result") == "invalid settings");
+		if (response.at ("result") != "invalid settings") return "none";
 		const auto& errors = response.at ("arguments").at ("errors").as_object ();
 		return errors.size () == 1 ? std::string (errors.begin ()->key ()) : "several";
 	}
@@ -674,6 +695,38 @@ static void RPCSettings ()
 		CHECK (rpc.ErrorField (R"({"i2cp-options":{}})") == "i2cp-options");
 		CHECK (rpc.Ok ("i2pd-settings-set", R"({"page-size":30})"));
 	}
+}
+
+// everybody who can connect could make us visible otherwise
+static void RPCWithoutPassword ()
+{
+	TorrentsTunnelConfig config;
+	config.dht = true;
+	RPC rpc (NewDir (), false, config);
+	auto readOnly = rpc.Call ("i2pd-settings-get").at ("arguments").at ("read-only").as_object ();
+	CHECK (rpc.prefetch == "off");
+	auto before = rpc.settings->Get ().at ("values");
+	const std::vector<std::pair<std::string, std::string> > locked
+	{
+		{ "data-directory", "\"/tmp\"" }, { "files-readable", "true" }, { "dht-enabled", "false" }, { "use-open-trackers", "true" }, { "trackers", "[]" },
+		{ "inbound-length", "1" }, { "outbound-length", "1" }, { "inbound-quantity", "1" }, { "outbound-quantity", "1" }, { "i2cp-options", "{}" }
+	};
+	for (const auto& [key, value]: locked)
+	{
+		CHECK (readOnly.contains (key) && std::string (readOnly.at (key).as_string ()).find ("rpcauth") != std::string::npos);
+		CHECK (rpc.ErrorField ("{\"" + key + "\":" + value + "}") == key);
+		CHECK (rpc.ErrorField ("{\"" + key + "\":null}") == key);
+	}
+	CHECK (readOnly.size () == locked.size ());
+	// the same through Transmission's methods
+	CHECK (!rpc.Ok ("session-set", R"({"dht-enabled":false,"speed-limit-up-enabled":true})"));
+	CHECK (rpc.Ok ("session-set", R"({"dht-enabled":true})")); // nothing changes
+	CHECK (!rpc.Ok ("torrent-set", R"({"ids":[1],"trackerAdd":["http://)" + A + R"(/announce"]})"));
+	CHECK (rpc.Ok ("torrent-set", R"({"ids":[1],"trackerAdd":[]})"));
+	CHECK (rpc.Common ().empty ());
+	CHECK (rpc.settings->Get ().at ("values") == before);
+	CHECK (rpc.Ok ("session-set", R"({"speed-limit-up":50,"speed-limit-up-enabled":true})"));
+	CHECK (rpc.Ok ("i2pd-settings-set", R"({"theme":"dark","startup-delay":1,"auto-start":false})"));
 }
 
 static void RPCTransmission ()
@@ -1082,7 +1135,7 @@ static void ManyThreads ()
 	{
 		bool isEnabled = i & 1;
 		CHECK (rpc.Ok ("i2pd-settings-set", json::serialize (json::object {{ "dht-enabled", isEnabled }})));
-		rpc.Call ("i2pd-settings-set", json::serialize (json::object {{ "inbound-length", i & 1 }})); // refused while keys look shared
+		rpc.Call ("i2pd-settings-set", json::serialize (json::object {{ "inbound-length", 1 + (i & 1) }})); // refused while keys look shared
 		CHECK (rpc.Call ("dht-stats").at ("arguments").at ("supported") == isEnabled);
 	}
 	isDone = true;
@@ -1101,6 +1154,7 @@ int main ()
 	DataDirectory ();
 	Trackers ();
 	I2CPOptions ();
+	NoHops ();
 	BrokenFile ();
 	BadValuesAreSkipped ();
 	FileNames ();
@@ -1112,6 +1166,7 @@ int main ()
 	PrivateTracker ();
 	RPCSettings ();
 	RPCTransmission ();
+	RPCWithoutPassword ();
 	MissingDataDirectory ();
 	StoppedByHand ();
 	AutoStartOff ();

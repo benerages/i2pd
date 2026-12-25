@@ -107,6 +107,7 @@ namespace torrents
 				bool cancelled;
 				bool filesFailed; // can't be read or renamed
 				std::vector<size_t> damagedPieces;
+				size_t numTorrents = 1; // stopped and started together with this one
 			};
 
 			using TrackerInfo = std::tuple<i2p::http::URL, bool, uint64_t, uint64_t, uint16_t>;
@@ -144,15 +145,16 @@ namespace torrents
 			std::pair<std::shared_ptr<Torrent>, int> AddInfoHash (const Torrent::InfoHash& infoHash, std::optional<bool> paused = {});
 			void UpdateTorrentInfo (std::shared_ptr<Torrent> torrent); // magnet
 			bool RemoveTorrent (int id, bool deleteFiles);
-			void RemoveAllTorrents (bool deleteFiles);
+			void RemoveTorrents (const std::vector<int>& ids, bool deleteFiles); // all if empty
 			bool StopTorrent (int id);
-			void StopAllTorrents ();
+			void StopTorrents (const std::vector<int>& ids); // all if empty
 			bool StartTorrent (int id);
-			void StartAllTorrents ();
+			void StartTorrents (const std::vector<int>& ids); // all if empty
 			int GetSecondsToStart () const; // of torrents waiting after start of i2pd, 0 if they don't wait
-			bool VerifyTorrent (int id);
+			bool VerifyTorrent (int id, size_t numTorrents = 1);
+			void VerifyTorrents (const std::vector<int>& ids); // none if empty
 			bool ReannounceTorrent (int id);
-			void ReannounceAllTorrents ();
+			void ReannounceTorrents (const std::vector<int>& ids); // all if empty
 			void ConnectToNewPeers (std::shared_ptr<Torrent> torrent, std::unordered_set<i2p::data::IdentHash>& newPeers, PeerConnectionOrigin origin);
 			void SendDHTPingQuery (const i2p::data::IdentHash& toIdent, uint16_t toPort);
 			std::pair<uint16_t, uint16_t> GetDHTPorts () const { return { m_DHT ? m_DHT->GetPort () : 0, m_DHT ? m_DHT->GetRPort () : 0 }; }
@@ -177,12 +179,18 @@ namespace torrents
 			void ReadMagnetFile (const std::filesystem::path& magnetFilePath);
 			std::pair<std::shared_ptr<Torrent>, int> AddMagnet (const Torrent::InfoHash& infoHash, std::string_view name, std::string_view announce, bool stopped);
 			std::pair<int, bool> InsertTorrent (std::shared_ptr<Torrent> torrent); // returns id > 0 if success and 0 if failed, true if innserted
-			void RemoveTorrent (std::shared_ptr<Torrent> torrent, bool deleteFiles);
+			void RemoveTorrent (std::shared_ptr<Torrent> torrent, bool deleteFiles, size_t numTorrents = 1);
 			int FindTorrentID (std::shared_ptr<Torrent> torrent) const; // 0 if not found
 			void CompleteTorrent (std::shared_ptr<Torrent> torrent);
 			void VerifyAndCompleteTorrent (std::shared_ptr<Torrent> torrent);
-			void StopTorrent (std::shared_ptr<Torrent> torrent);
-			void StartTorrent (std::shared_ptr<Torrent> torrent);
+			std::list<std::shared_ptr<Torrent> > FindTorrents (const std::vector<int>& ids) const; // all if empty
+			std::list<std::shared_ptr<Torrent> > FindTorrentsLocked (const std::vector<int>& ids) const; // m_TorrentsMutex must be locked
+			void StopInService (); // in tunnel's thread, or if it's not running anymore
+			std::function<void (const boost::system::error_code&)> GetTimerHandler (void (TorrentsTunnel::*handler)(const boost::system::error_code&));
+			void StopTorrent (std::shared_ptr<Torrent> torrent, size_t numTorrents = 1); // how many at the same time
+			void StartTorrent (std::shared_ptr<Torrent> torrent, size_t numTorrents = 1);
+			void Announce (std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event, size_t numTorrents = 1); // later if more than one
+			void SendPendingAnnounces (uint64_t ts); // monotonic milliseconds
 			void SetStoppedByHand (const std::list<std::shared_ptr<Torrent> >& torrents, bool isStopped);
 			bool IsStoppedAtStart (const Torrent::InfoHash& infoHash);
 			bool IsStoppedWhenAdded (std::optional<bool> paused) const;
@@ -201,11 +209,12 @@ namespace torrents
 			std::array<int, 4> GetTunnelNumbers () const; // inbound and outbound length, inbound and outbound quantity
 			bool RequestTracker (size_t trackerID, std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event);
 			void RequestTorrentTrackers (std::shared_ptr<Torrent> torrent, TrackerAnnounceEvent event);
-			void SendTrackerRequest (std::shared_ptr<i2p::stream::Stream> stream, std::shared_ptr<Torrent> torrent,
+			// static because a response might come after the tunnel is deleted
+			static void SendTrackerRequest (std::weak_ptr<TorrentsTunnel> tunnel, std::shared_ptr<i2p::stream::Stream> stream, std::shared_ptr<Torrent> torrent,
 				std::shared_ptr<boost::beast::http::request<boost::beast::http::string_body> > req, size_t trackerID, TrackerAnnounceEvent event);
-			void TrackerRequestSent (const boost::beast::error_code& ecode, size_t bytes_transferred,
-				std::shared_ptr<i2p::client::BoostAsyncStream> httpStream, std::shared_ptr<Torrent> torrent,
-				std::shared_ptr<boost::beast::http::request<boost::beast::http::string_body> > req, size_t trackerID);
+			static void ReceiveTrackerResponse (std::weak_ptr<TorrentsTunnel> tunnel, std::shared_ptr<i2p::client::BoostAsyncStream> httpStream,
+				std::shared_ptr<Torrent> torrent, size_t trackerID);
+			std::weak_ptr<TorrentsTunnel> GetWeakPtr () { return std::static_pointer_cast<TorrentsTunnel>(weak_from_this ().lock ()); }
 
 			void ScheduleTrackerRequestsCheck ();
 			void HandleTrackerRequestsCheckTimer (const boost::system::error_code& ecode);
@@ -234,7 +243,7 @@ namespace torrents
 				uint16_t fromPort, TrackerAnnounceEvent event);
 
 			// torrents are verified one by one
-			void QueueVerification (std::shared_ptr<Torrent> torrent, bool restart, bool isFinalCheck);
+			void QueueVerification (std::shared_ptr<Torrent> torrent, bool restart, bool isFinalCheck, size_t numTorrents = 1);
 			std::shared_ptr<Verification> FindVerification (std::shared_ptr<Torrent> torrent) const; // m_VerificationMutex must be locked
 			void StartNextVerification (); // m_VerificationMutex must be locked
 			void RunVerification (std::shared_ptr<Verification> verification); // in disk I/O thread
@@ -250,6 +259,13 @@ namespace torrents
 			std::filesystem::path m_TorrentsDir;
 			std::shared_ptr<TorrentsSettings> m_Settings;
 			TorrentsState m_State;
+			struct PendingAnnounce
+			{
+				std::shared_ptr<Torrent> torrent;
+				TrackerAnnounceEvent event = eTrackerAnnounceEventNone;
+				uint64_t time = 0; // monotonic milliseconds
+			};
+			std::map<Torrent::InfoHash, PendingAnnounce> m_PendingAnnounces; // of several torrents, in tunnel's thread
 			std::set<Torrent::InfoHash> m_WaitingTorrents; // for the startup timer
 			std::atomic<uint64_t> m_StartupTime { 0 }; // when they start, monotonic seconds
 			const std::shared_ptr<TorrentsLimits> m_Limits;
@@ -270,7 +286,7 @@ namespace torrents
 			// transactionID->(trackerID, from_port, torrent, timestamp monotonic milliseconds)
 			std::shared_ptr<TorrentsDHT> m_DHT; // switched in the service thread
 			std::array<std::atomic<int>, 2> m_LastSpeedLimits { 100, 100 }; // up, down in KB/s, for RPC while they are off
-			std::atomic<bool> m_IsStopped { false }; // DHT must not be started anymore
+			std::atomic<bool> m_IsStopped { false }; // DHT must not be started and timers must do nothing anymore
 			bool m_Web;
 			// verifying
 			mutable std::mutex m_VerificationMutex; // for everything below

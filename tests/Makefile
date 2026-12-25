@@ -83,7 +83,7 @@ test-torrents-settings: test-torrents-settings.cpp $(LIBI2PDCLIENT) $(LIBI2PD)
 	$(CXX) $(CXXFLAGS) -fno-access-control $(NEEDED_CXXFLAGS) $(INCFLAGS) -I../libi2pd_client $(LDFLAGS) -o $@ $^ -lboost_json$(BOOST_SUFFIX) -lboost_url$(BOOST_SUFFIX) $(LDLIBS)
 
 test-torrents-limits: test-torrents-limits.cpp $(LIBI2PDCLIENT) $(LIBI2PD)
-	$(CXX) $(CXXFLAGS) -fno-access-control $(NEEDED_CXXFLAGS) $(INCFLAGS) -I../libi2pd_client $(LDFLAGS) -o $@ $^ -lboost_json$(BOOST_SUFFIX) -lboost_url$(BOOST_SUFFIX) $(LDLIBS)
+	$(CXX) $(CXXFLAGS) -fno-access-control $(NEEDED_CXXFLAGS) $(INCFLAGS) -I../libi2pd_client -I../i18n $(LDFLAGS) -o $@ $^ -lboost_json$(BOOST_SUFFIX) -lboost_url$(BOOST_SUFFIX) $(LDLIBS)
 
 run: $(TESTS)
 	@for TEST in $(TESTS); do echo Running $$TEST; ./$$TEST || exit 1 ; done
