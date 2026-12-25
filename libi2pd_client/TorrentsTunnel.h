@@ -191,6 +191,8 @@ namespace torrents
 			void HandleStartupTimer (const boost::system::error_code& ecode);
 			int FindTracker (const i2p::http::URL& url) const; // -1 if not found, m_TrackersMutex must be locked
 			void ApplyTrackers ();
+			bool IsOwnTracker (size_t id, const Torrent& torrent) const; // torrent names it
+			bool IsOwnTrackerImpl (size_t id, const Torrent& torrent) const; // m_TrackersMutex must be locked
 			bool IsPrivateTracker (const Torrent& torrent) const; // m_TrackersMutex must be locked
 			void PrivateChanged (std::shared_ptr<Torrent> torrent); // disconnect from peers which are not allowed anymore
 			void AnnounceToDHT (std::shared_ptr<Torrent> torrent);

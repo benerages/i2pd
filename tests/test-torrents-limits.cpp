@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <openssl/rand.h>
 #include <openssl/sha.h>
 #include "Destination.h"
 #include "I2PEndian.h"
@@ -47,17 +48,17 @@ static void Limiter ()
 	CHECK (!limiter.IsLimited () && !limiter.GetWaitTime (0));
 	for (int i = 0; i < 1000; i++) CHECK (limiter.Take (BLOCK, 0)); // unlimited
 	uint64_t ts = 1000;
-	for (size_t rate: { 10000, 20000, 100000, 5000000 })
+	for (size_t rate: { 5000, 10000, 20000, 100000, 5000000 })
 	{
 		limiter = {};
 		limiter.SetRate (rate, ts);
 		CHECK (limiter.IsLimited ());
 		auto bytes = Transferred (limiter, ts, ts + 60000);
 		CHECK (bytes >= 60*rate*9/10 && bytes <= 60*rate*11/10);
-		// nothing is saved up for longer than a second
+		// only a little is saved up, besides the block that is always possible
 		ts += 1000000;
 		bytes = Transferred (limiter, ts, ts + 30000);
-		CHECK (bytes <= 30*rate*11/10 + BLOCK);
+		CHECK (bytes <= 30*rate + rate/4 + BLOCK);
 		ts += 30000;
 	}
 	// wait time is right
@@ -72,6 +73,13 @@ static void Limiter ()
 	CHECK (limiter.GetWaitTime (ts + wait + 2) < 40);
 	limiter.SetRate (0, ts + wait + 3);
 	CHECK (limiter.Take (BLOCK, ts + wait + 3) && !limiter.GetWaitTime (ts + wait + 3));
+	// no old debt after a limit was switched off
+	limiter = {};
+	limiter.SetRate (5000, ts);
+	CHECK (limiter.Take (BLOCK, ts + 1));
+	limiter.SetRate (0, ts + 2);
+	limiter.SetRate (5000, ts + 3600000);
+	CHECK (limiter.GetWaitTime (ts + 3600000) <= 1);
 	// not transferred
 	limiter = {};
 	limiter.SetRate (10000, ts);
@@ -188,6 +196,7 @@ struct Swarm
 			service.restart ();
 			service.poll ();
 			Sync ();
+			service.restart (); // had nothing to do
 			service.poll ();
 			for (auto& it: peers) Receive (it);
 			if (time.count ()) std::this_thread::sleep_for (1ms);
@@ -311,7 +320,7 @@ static void UploadSlots ()
 	CHECK (s.peers[2].rejects == 1 && !s.peers[2].blocks && s.peers[0].blocks == 1);
 	// next one is unchoked if a peer isn't interested anymore or leaves
 	s.Message (0, eMessageTypeNotInterested);
-	CHECK (choked () == "c..c" || choked () == "c..c");
+	CHECK (choked () == "c..c");
 	s.Message (0, eMessageTypeInterested); // waits again, behind the others
 	s.peers[1].conn->Terminate ();
 	s.Run (0ms); s.peers[1].choked = true;
@@ -345,6 +354,127 @@ static void UploadSlots ()
 	CHECK (choked () == ".cc.");
 }
 
+// what is paid but not transferred comes back once, what is transferred is paid
+static void Accounting ()
+{
+	Swarm s;
+	auto limits = s.tunnel->GetLimits ();
+	auto up = s.Add ("k", 80, true), down = s.Add ("l", 80, false);
+	const int64_t block = BLOCK*1000;
+	// a peer leaves while its block is loaded from disk
+	auto a = s.Connect (up), b = s.Connect (up);
+	for (auto it: { a, b }) s.Message (it, eMessageTypeInterested);
+	limits->Set (5000, 0, 0);
+	s.Run (10ms);
+	for (size_t i = 0; i < up->GetNumPieces (); i++) up->GetPiece (i).Reset ();
+	s.Request (a, 0);
+	CHECK (limits->m_Up.limiter.m_Balance < -block/2);
+	s.peers[a].conn->Terminate ();
+	s.Run (0ms);
+	CHECK (limits->m_Up.limiter.m_Balance > -block/2);
+	// time of the last request is not enough to see who is idle
+	s.peers[b].conn->m_LastRequestTime = 0;
+	s.Request (b, 1);
+	s.peers[b].conn->m_LastRequestTime = 0;
+	s.Run (20ms);
+	CHECK (s.peers[b].blocks == 1 && s.peers[b].conn->m_LastRequestTime > 0);
+	// too many requests: choked. All of them are canceled
+	uint32_t num = 0;
+	while (!s.peers[b].conn->m_IsRemoteChoked && num < 79) s.Request (b, ++num);
+	CHECK (s.peers[b].conn->m_IsRemoteChoked);
+	s.Run (0ms);
+	CHECK (s.peers[b].choked);
+	auto rejects = s.peers[b].rejects;
+	s.peers[b].conn->m_IsFast = false; // doesn't know reject
+	for (uint32_t i = 1; i <= num; i++) s.Message (b, eMessageTypeCancel, { i/4, uint32_t (i%4*BLOCK), uint32_t (BLOCK) });
+	s.Run (0ms);
+	CHECK (s.peers[b].conn->m_IncomingRequestsQueue.empty ());
+	CHECK (!s.peers[b].choked);
+	CHECK (s.peers[b].rejects == rejects);
+	// download: choke gives everything back, late answers are paid or ignored
+	std::vector<std::pair<uint32_t, uint32_t> > requested;
+	s.onRequest = [&](Swarm::Peer&, uint32_t index, uint32_t offset, uint32_t) { requested.emplace_back (index, offset); };
+	auto c = s.Connect (down);
+	auto& conn = *s.peers[c].conn;
+	limits->Set (0, 100000, 0);
+	s.Message (c, eMessageTypeHaveAll);
+	s.Message (c, eMessageTypeUnchoke);
+	s.Run (400ms);
+	CHECK (requested.size () >= 2);
+	auto balance = [&]() { return limits->m_Down.limiter.m_Balance; };
+	s.Message (c, eMessageTypeChoke);
+	CHECK (!conn.m_NumRequests);
+	auto before = balance ();
+	std::vector<uint8_t> msg (8 + BLOCK, 'l');
+	auto fill = [&](size_t i) { htobe32buf (msg.data (), requested[i].first); htobe32buf (msg.data () + 4, requested[i].second); };
+	fill (0);
+	conn.HandlePieceMsg (msg.data (), msg.size ());
+	CHECK (before - balance () > block/2);
+	before = balance ();
+	fill (1);
+	std::vector<uint8_t> reject (msg.begin (), msg.begin () + 8);
+	reject.resize (12);
+	conn.m_NumRequests = 3; // new ones
+	conn.HandleRejectRequestMsg (reject.data (), reject.size ());
+	CHECK (balance () - before < block/2 && conn.m_NumRequests == 3);
+	conn.m_NumRequests = 0;
+	// nothing goes on after stop
+	limits->Set (0, 0, 0);
+	limits->Stop ();
+	CHECK (!limits->TakeUpload (s.peers[b].conn, BLOCK));
+}
+
+// DHT and open trackers are still busy when a torrent turns out to be private
+static void PrivateLater ()
+{
+	Swarm s;
+	auto torrent = s.Add ("m", 4, false);
+	auto dht = std::make_shared<TorrentsDHT> (*s.tunnel, 7000, std::string_view ("\0", 1));
+	s.tunnel->m_DHT = dht;
+	NodeID id; RAND_bytes (id.data (), id.size ());
+	dht->m_RoutingTable = std::make_unique<RoutingTable> (id);
+	auto info = std::make_shared<RequestInfo> (torrent, 22);
+	i2p::data::IdentHash ident; ident.Randomize ();
+	for (int i = 0; i < 4; i++)
+	{
+		RAND_bytes (id.data (), id.size ());
+		CHECK (info->AddNode (std::make_shared<Node> (id, ident, 7000)));
+	}
+	dht->SendNextGetPeersQuery (info);
+	CHECK (dht->m_Queries.size () == 1);
+	dht->SendAnnouncePeerQuery (info, 1, ident, 7001);
+	CHECK (dht->m_Queries.size () == 2);
+	auto local = std::make_shared<DHTTorrent> ();
+	local->AddPeer (ident);
+	local->AddPeer (s.dest->GetIdentHash ());
+	dht->m_Torrents.emplace (torrent->GetInfoHash (), local);
+	torrent->SetStopped (true);
+	dht->SendNextGetPeersQuery (info);
+	CHECK (dht->m_Queries.size () == 2); // paused meanwhile
+	torrent->SetStopped (false);
+
+	size_t own = s.Connect (torrent), open = s.Connect (torrent);
+	s.peers[open].conn->m_Origin = ePeerConnectionOriginOpenTracker;
+	torrent->m_IsPrivate = true;
+	s.tunnel->PrivateChanged (torrent);
+	s.Run (0ms);
+	CHECK (s.peers[own].conn->m_Stream);
+	CHECK (!s.peers[open].conn->m_Stream);
+	dht->SendNextGetPeersQuery (info);
+	CHECK (dht->m_Queries.size () == 2);
+	dht->SendAnnouncePeerQuery (info, 1, ident, 7001);
+	CHECK (dht->m_Queries.size () == 2);
+	CHECK (!local->GetPeers ().contains (s.dest->GetIdentHash ()));
+	CHECK (local->GetPeers ().contains (ident)); // others have to know
+	// open tracker answers late
+	int tracker = s.tunnel->AddTracker ("http://" + std::string (52, 'a') + ".b32.i2p/a", true);
+	torrent->SetNextTrackerRequestTime (tracker, 1);
+	std::get<0>(torrent->m_TrackerStats[tracker]).emplace (ident);
+	CHECK (!s.tunnel->ConnectToPeers (torrent, tracker));
+	dht->m_RoutingTable = nullptr;
+	s.tunnel->m_DHT = nullptr;
+}
+
 // private torrents get peers from their own tracker only
 static void PrivateTorrent ()
 {
@@ -360,6 +490,11 @@ static void PrivateTorrent ()
 	{
 		bool isPrivate = torrent == closed;
 		size_t a = s.Connect (torrent), b = s.Connect (torrent);
+		for (auto it: { a, b })
+		{
+			s.peers[it].stream->m_RemoteIdentity = i2p::data::PrivateKeys::CreateRandomKeys ().GetPublic ();
+			CHECK (torrent->AddConnection (s.peers[it].conn));
+		}
 		auto& conn = *s.peers[a].conn;
 		conn.SendExtendedMsg ();
 		s.Run (0ms);
@@ -370,11 +505,15 @@ static void PrivateTorrent ()
 		conn.HandleExtendedMsg ((const uint8_t *)(std::string (1, 0) + offer).data (), offer.size () + 1);
 		s.Run (0ms);
 		CHECK ((s.peers[a].extended.find ("rport") == std::string::npos) == isPrivate);
+		CHECK ((s.peers[a].extended.find ("5:added") == std::string::npos) == isPrivate);
+		auto numQueries = s.tunnel->m_DHT->m_Queries.size ();
+		conn.HandleExtendedMsg ((const uint8_t *)"\3d4:porti7000ee", 15);
+		s.Run (0ms);
+		CHECK ((s.tunnel->m_DHT->m_Queries.size () == numQueries) == isPrivate);
 		conn.HandleExtendedMsg ((const uint8_t *)("\2" + pex).data (), pex.size () + 1); // must not connect. Checked below
 		CHECK (s.tunnel->CanConnectToPeer (*torrent, ePeerConnectionOriginPEX) != isPrivate);
 		CHECK (s.tunnel->CanConnectToPeer (*torrent, ePeerConnectionOriginDHT) != isPrivate);
 		CHECK (s.tunnel->CanConnectToPeer (*torrent, ePeerConnectionOriginTracker));
-		(void)b;
 	}
 	s.tunnel->m_DHT = nullptr;
 	// magnet turns out to be private: peers of other origin have to go
@@ -395,7 +534,9 @@ int main ()
 	UploadLimit ();
 	DownloadLimit ();
 	UploadSlots ();
+	Accounting ();
 	PrivateTorrent ();
+	PrivateLater ();
 	fs::remove_all (g_Dir);
 	return 0;
 }

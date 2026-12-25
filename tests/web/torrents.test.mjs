@@ -428,7 +428,7 @@ for (const width of [360, 768, 1440])
             for (const tab of ["overview", "files", "peers", "trackers"]) { await page.click(`[data-tab=${tab}]`); await fits(tab); }
             await page.click("#btn-delete"); await fits("delete");
             await page.keyboard.press("Escape");
-            for (const area of ["files", "trackers", "tunnels", "display", "access"]) {
+            for (const area of ["files", "bandwidth", "trackers", "tunnels", "display", "access"]) {
                 await page.goto(`${page.url().split("#")[0]}#/settings/${area}`);
                 await page.waitForSelector(`#settings [data-area=${area}][aria-current]`);
                 await fits(area);

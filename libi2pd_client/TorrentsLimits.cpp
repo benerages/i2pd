@@ -17,12 +17,14 @@ namespace i2p
 {
 namespace torrents
 {
+	constexpr size_t MAX_DEBT = 32*REQUEST_BLOCK_SIZE; // more isn't sent after choke usually
+
 	void BandwidthLimiter::SetRate (size_t bytesPerSecond, uint64_t ts)
 	{
 		if ((int64_t)bytesPerSecond == m_Rate) return;
 		Update (ts);
 		m_Rate = bytesPerSecond;
-		m_Balance = std::min<int64_t> (m_Balance, 0);
+		m_Balance = m_Rate ? std::min<int64_t> (m_Balance, 0) : 0;
 		m_Balance = std::max<int64_t> (m_Balance, -(int64_t)REQUEST_BLOCK_SIZE*1000); // no old debt after a change
 		m_LastUpdateTime = ts;
 	}
@@ -30,10 +32,8 @@ namespace torrents
 	void BandwidthLimiter::Update (uint64_t ts)
 	{
 		if (ts <= m_LastUpdateTime) return;
-		// at most one second or one block is saved for later
-		auto maxBalance = std::max<int64_t> (m_Rate, REQUEST_BLOCK_SIZE)*1000;
 		auto elapsed = std::min<uint64_t> (ts - m_LastUpdateTime, 3600*1000);
-		m_Balance = std::min<int64_t> (m_Balance + (int64_t)elapsed*m_Rate, maxBalance);
+		m_Balance = std::min<int64_t> (m_Balance + (int64_t)elapsed*m_Rate, GetMaxBalance ());
 		m_LastUpdateTime = ts;
 	}
 
@@ -49,7 +49,13 @@ namespace torrents
 	void BandwidthLimiter::GiveBack (size_t bytes)
 	{
 		if (m_Rate)
-			m_Balance = std::min<int64_t> (m_Balance + (int64_t)bytes*1000, std::max<int64_t> (m_Rate, REQUEST_BLOCK_SIZE)*1000);
+			m_Balance = std::min<int64_t> (m_Balance + (int64_t)bytes*1000, GetMaxBalance ());
+	}
+
+	void BandwidthLimiter::Charge (size_t bytes)
+	{
+		if (m_Rate) // a peer must not stop the others by sending a lot
+			m_Balance = std::max<int64_t> (m_Balance - (int64_t)bytes*1000, -(int64_t)MAX_DEBT*1000);
 	}
 
 	uint64_t BandwidthLimiter::GetWaitTime (uint64_t ts)
@@ -124,8 +130,8 @@ namespace torrents
 
 	bool TorrentsLimits::Take (Direction& direction, const Connection& conn, size_t len)
 	{
-		if (!direction.limiter.IsLimited ()) return true;
 		if (m_IsStopped) return false;
+		if (!direction.limiter.IsLimited ()) return true;
 		if (direction.next == conn || direction.waiting.empty ())
 		{
 			direction.next = nullptr; // others are next

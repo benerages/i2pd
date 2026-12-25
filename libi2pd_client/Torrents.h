@@ -21,6 +21,7 @@
 #include <vector>
 #include <array>
 #include <list>
+#include <set>
 #include <string>
 #include <string_view>
 #include <random>
@@ -433,7 +434,8 @@ namespace torrents
 			std::vector<TrackerStats> m_TrackerStats;
 			std::unordered_map<i2p::data::IdentHash, std::weak_ptr<PeerConnection> > m_Connections; // remote ident hash -> connection
 			std::atomic<bool> m_IsComplete, m_IsPrivate;
-			bool m_IsStopped, m_IsSingleFile, m_HasPaddings;
+			std::atomic<bool> m_IsStopped;
+			bool m_IsSingleFile, m_HasPaddings;
 			std::atomic<bool> m_IsVerifying, m_IsQueuedToVerify, m_IsVerificationCancelled;
 			std::list<std::shared_ptr<TorrentFile> > m_Files;
 			size_t m_Uploaded, m_Downloaded;
@@ -448,7 +450,8 @@ namespace torrents
 		ePeerConnectionOriginTracker = 0,
 		ePeerConnectionOriginIncoming,
 		ePeerConnectionOriginPEX,
-		ePeerConnectionOriginDHT
+		ePeerConnectionOriginDHT,
+		ePeerConnectionOriginOpenTracker // not from the own tracker of the torrent
 	};
 
 	class TorrentsTunnel;
@@ -487,6 +490,7 @@ namespace torrents
 
 			// called by limits
 			void ContinueUpload ();
+			void UnchokeIfPossible ();
 			void ContinueDownload ();
 			void Unchoke ();
 			void ChokeForOthers (); // also rejects requests waiting for upload
@@ -561,6 +565,7 @@ namespace torrents
 			bool SendRequestedBlock (const RequestedBlock& requestedBlock);
 			void SendOrLoadBlock (const RequestedBlock& requestedBlock);
 			void RejectRequest (const RequestedBlock& requestedBlock);
+			void ForgetRequests (); // which are not answered anymore
 
 		private:
 
@@ -578,6 +583,7 @@ namespace torrents
 				m_IsInterested, m_IsRemoteInterested;
 			uint64_t m_LastReceiveTime, m_LastSendTime, m_LastRequestTime; // monotonic seconds
 			size_t m_NumRequests, m_NumPieces; // outgoing
+			std::set<std::pair<uint32_t, uint32_t> > m_PaidBlocks; // requested with download limit. Index and offset
 			std::list<RequestedBlock> m_IncomingRequestsQueue;
 			int m_LastRequestedPieceIndex;
 			std::unique_ptr<boost::asio::steady_timer> m_HandshakeReceiveTimer;

@@ -640,7 +640,7 @@
         if (!seconds || state.view !== "") return; // nothing changes under the hands of who edits settings
         state.timer = setInterval(() => {
             if (document.hidden || state.refreshing) return;
-            if (++polls % 6) update(refresh, refreshStats);
+            if (++polls % 6 && $("startup").hidden) update(refresh, refreshStats);
             else refreshAll();
         }, seconds * 1000);
     }

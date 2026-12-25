@@ -430,7 +430,7 @@ namespace torrents
 		{
 			if (value.is_int64 () && !value.get_int64 () && number->isZeroAllowed) return value;
 			if (!value.is_int64 () || value.get_int64 () < number->min || value.get_int64 () > number->max)
-				return fail (key, std::string (number->isZeroAllowed ? "Must be 0 or a number" : "Must be a number from ") + std::to_string (number->min) + " to " + std::to_string (number->max) + ".");
+				return fail (key, std::string (number->isZeroAllowed ? "Must be 0 or a number from " : "Must be a number from ") + std::to_string (number->min) + " to " + std::to_string (number->max) + ".");
 			return value;
 		}
 		if (key == KEY_THEME)
@@ -636,11 +636,13 @@ namespace torrents
 		std::lock_guard<std::recursive_mutex> l(m_Mutex);
 		auto trackers = GetValues ().at (KEY_TRACKERS).as_array ();
 		auto it = std::find_if (trackers.begin (), trackers.end (), [announce](const auto& tracker) { return std::string_view (tracker.at ("announce").as_string ()) == announce; });
+		if (std::any_of (trackers.begin (), trackers.end (), [host = GetHost (announce)](const auto& tracker)
+			{
+				return tracker.at ("type") == "private" && boost::iequals (GetHost (tracker.at ("announce").as_string ()), host);
+			}))
+			return false; // other torrents must not be announced there
 		if (it != trackers.end ())
-		{
-			if (it->at ("type") == "private") return false; // other torrents must not be announced there
 			it->as_object ()["type"] = "open";
-		}
 		else
 			trackers.push_back (boost::json::object {{ "name", GetHost (announce).substr (0, MAX_NAME_LENGTH) }, { "website", "" },
 				{ "announce", announce }, { "type", "open" }});

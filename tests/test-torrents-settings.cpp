@@ -184,6 +184,8 @@ static void Limits ()
 		CHECK (SetError (s, value (min - 1)) == key && SetError (s, value (max + 1)) == key);
 		CHECK (SetError (s, "{\"" + key + "\":\"5\"}") == key && SetError (s, "{\"" + key + "\":5.5}") == key);
 	}
+	Errors errors;
+	CHECK (!s.Set (Obj (R"({"up-limit":3})"), errors) && errors.at ("up-limit") == "Must be 0 or a number from 5 to 1000000.");
 	for (const auto& [key, min]: { std::pair { "up-limit", 5 }, { "down-limit", 10 } }) // KB/s
 	{
 		auto value = [key](int v) { return "{\"" + std::string (key) + "\":" + std::to_string (v) + "}"; };
@@ -615,6 +617,7 @@ static void PrivateTracker ()
 	CHECK (t.tunnel->IsPrivate (*torrent) && !torrent->IsPrivate ());
 	CHECK (used () == "http://" + A + "/announce ");
 	CHECK (!t.settings->AddOpenTracker ("http://" + A + "/announce")); // stays private
+	CHECK (!t.settings->AddOpenTracker ("http://" + A + "/other?x=1") && !t.settings->AddOpenTracker ("udp://" + A + ":6969/")); // it's the same one
 	t.Set (list ("standard"));
 	CHECK (!t.tunnel->IsPrivate (*torrent) && used ().size () > 2*A.size ());
 	torrent->m_IsPrivate = true;
@@ -937,7 +940,10 @@ static void StartupDelay ()
 		r.Do ("torrent-start", "a");
 		r.Do ("torrent-stop", "b");
 		r.Add ("e");
-		CHECK (r.Active () == "ae");
+		CHECK (r.Active () == "ae" && r.tunnel->GetSecondsToStart ());
+		r.Do ("torrent-stop", "c");
+		CHECK (!r.tunnel->GetSecondsToStart ()); // nobody waits anymore
+		r.Do ("torrent-start", "c"); r.Do ("torrent-start", "a");
 	} // stopped while waiting
 	Running r (dir);
 	CHECK (r.Active ().empty ());
@@ -1012,6 +1018,17 @@ static void ReadableFiles ()
 }
 #endif
 
+static void StartupDelayOfNothing ()
+{
+	auto dir = NewDir ();
+	auto s = Make (dir);
+	CHECK (Set (s, R"({"startup-delay":2})"));
+	Running r (dir);
+	CHECK (!r.tunnel->GetSecondsToStart ());
+	r.Add ("a");
+	CHECK (r.Active () == "a");
+}
+
 // something to find for -fsanitize=thread
 static void ManyThreads ()
 {
@@ -1067,6 +1084,7 @@ int main ()
 	AutoStartOff ();
 	StartAddedOnly ();
 	StartupDelay ();
+	StartupDelayOfNothing ();
 #ifndef _WIN32
 	ReadableFiles ();
 #endif

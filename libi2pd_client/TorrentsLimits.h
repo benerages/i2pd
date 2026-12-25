@@ -32,11 +32,13 @@ namespace torrents
 			bool IsLimited () const { return m_Rate; }
 			bool Take (size_t bytes, uint64_t ts); // false means wait. Might take more than there is once
 			void GiveBack (size_t bytes); // not transferred
+			void Charge (size_t bytes); // transferred without Take
 			uint64_t GetWaitTime (uint64_t ts); // milliseconds until Take is successful
 
 		private:
 
 			void Update (uint64_t ts);
+			int64_t GetMaxBalance () const { return m_Rate*1000/4; } // saved for later, besides the block Take allows anyway
 
 		private:
 
@@ -71,6 +73,7 @@ namespace torrents
 			bool TakeDownload (const Connection& conn, size_t len) { return Take (m_Down, conn, len); }
 			void GiveBackUpload (size_t len) { GiveBack (m_Up, len); }
 			void GiveBackDownload (size_t len) { GiveBack (m_Down, len); }
+			void ChargeDownload (size_t len) { m_Down.limiter.Charge (len); } // peer sent it anyway
 
 			// peers we upload to. If false, connection's Unchoke is called later
 			bool RequestUploadSlot (const Connection& conn);
