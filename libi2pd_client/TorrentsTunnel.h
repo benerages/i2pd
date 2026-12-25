@@ -16,6 +16,7 @@
 #include <memory>
 #include <filesystem>
 #include <array>
+#include <atomic>
 #include <vector>
 #include <list>
 #include <map>
@@ -77,6 +78,8 @@ namespace torrents
 	{
 		"", "completed", "started", "stopped"
 	};
+
+	constexpr int STOP_DHT_TIMEOUT = 5; // in seconds
 
 	class TorrentsTunnel final: public i2p::client::I2PService
 	{
@@ -146,7 +149,7 @@ namespace torrents
 			void SendDHTPingQuery (const i2p::data::IdentHash& toIdent, uint16_t toPort);
 			std::pair<uint16_t, uint16_t> GetDHTPorts () const { return { m_DHT ? m_DHT->GetPort () : 0, m_DHT ? m_DHT->GetRPort () : 0 }; }
 			bool SupportsDHT () const { return (bool)m_DHT; }
-			const std::unique_ptr<TorrentsDHT>& GetDHT () const { return m_DHT; }
+			const std::shared_ptr<TorrentsDHT>& GetDHT () const { return m_DHT; }
 			void StartDHT ();
 			void StopDHT ();
 			bool SupportsWeb () const { return m_Web; }
@@ -234,7 +237,8 @@ namespace torrents
 			DiskIOService m_DiskIOService;
 			std::unordered_map<uint32_t, std::tuple<size_t, uint16_t, std::weak_ptr<Torrent>, uint64_t > > m_DatragramTrackerTransactions;
 			// transactionID->(trackerID, from_port, torrent, timestamp monotonic milliseconds)
-			std::unique_ptr<TorrentsDHT> m_DHT;
+			std::shared_ptr<TorrentsDHT> m_DHT; // switched in the service thread
+			std::atomic<bool> m_IsStopped { false }; // DHT must not be started anymore
 			bool m_Web;
 			// verifying
 			mutable std::mutex m_VerificationMutex; // for everything below

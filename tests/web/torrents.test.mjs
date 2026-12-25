@@ -50,6 +50,24 @@ test("a late answer doesn't touch the settings page", async () => {
         });
 });
 
+test("coming back from the settings asks again", async () => {
+    await ui({ torrents: [torrent(1, "old")], settings: { "refresh-seconds": 2 } }, async (page, server) => {
+        await page.waitForSelector(row(1));
+        const poll = server.holdNext("torrent-get");
+        await poll.arrived;
+        await page.click("#btn-settings");
+        await page.waitForSelector("#settings:not([hidden])");
+        server.torrents = [torrent(2, "new")];
+        const before = server.sent("dht-stats").length;
+        await page.click("#settings-close");
+        await page.waitForSelector(row(2), { timeout: 1000 });
+        assert.ok(server.sent("dht-stats").length > before);
+        poll.release();
+        await page.waitForTimeout(100);
+        assert.deepEqual(await names(page), ["new"]);
+    });
+});
+
 test("sorting on phones starts with the biggest number", async () => {
     await ui({ width: 360, torrents: [torrent(1, "b", { up: 10 }), torrent(2, "c", { up: 30 }), torrent(3, "a", { up: 20 })] }, async page => {
         await page.waitForSelector(row(1));

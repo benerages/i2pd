@@ -218,7 +218,7 @@ namespace torrents
 	};
 
 	class TorrentsTunnel;
-	class TorrentsDHT
+	class TorrentsDHT: public std::enable_shared_from_this<TorrentsDHT>
 	{
 		public:
 

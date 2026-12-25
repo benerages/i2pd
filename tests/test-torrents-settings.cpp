@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 #include "Destination.h"
+#include "RouterContext.h"
 #include "TorrentsSettings.h"
 #include "TorrentsRPC.h"
 #include "TorrentsTunnel.h"
@@ -644,6 +645,60 @@ static void MissingDataDirectory ()
 	rpc.dest->Stop (); // like ClientContext
 }
 
+// length is changed while a tunnel without hops is created
+static void LengthChangedMeanwhile ()
+{
+	struct: public i2p::tunnel::ITunnelPeerSelector
+	{
+		bool SelectPeers (i2p::tunnel::Path&, int, bool) override { return true; } // the old length was 0
+	} selector;
+	Tunnel t (NewDir ());
+	auto pool = t.dest->GetTunnelPool ();
+	pool->SetCustomPeerSelector (&selector);
+	CHECK (pool->GetNumInboundHops () > 0 && pool->GetNumOutboundHops () > 0);
+	i2p::context.m_Keys = i2p::data::PrivateKeys::CreateRandomKeys (); // end of tunnels without hops
+	pool->CreateInboundTunnel (0);
+	CHECK (pool->GetInboundTunnels (5).size () == 1 && !pool->GetInboundTunnels (5)[0]->GetNumHops ());
+	pool->CreateOutboundTunnel (0);
+	auto outbound = pool->GetNextOutboundTunnel ();
+	CHECK (outbound && !outbound->GetNumHops ());
+	pool->UnsetCustomPeerSelector ();
+	pool->DetachTunnels ();
+}
+
+// DHT is switched off while its expired timer waits for the thread. -fsanitize=address finds access to deleted DHT
+static void ExpiredTimerOfDHT ()
+{
+	Tunnel t (NewDir ());
+	boost::asio::steady_timer first (t.service);
+	first.expires_after (std::chrono::seconds (DHT_QUERY_EXPIRATION_CHECK_INTERVAL - 1));
+	first.async_wait ([&t](const boost::system::error_code&)
+		{
+			t.tunnel->m_DHT->Stop ();
+			t.tunnel->m_DHT = nullptr;
+		});
+	t.tunnel->m_DHT->Start ();
+	std::this_thread::sleep_for (std::chrono::milliseconds (DHT_QUERY_EXPIRATION_CHECK_INTERVAL*1000 + 200));
+	t.service.poll ();
+	CHECK (!t.tunnel->SupportsDHT ());
+}
+
+static void StopWhileDHTIsSwitched ()
+{
+	auto dir = NewDir ();
+	RPC rpc (dir, true);
+	boost::asio::post (rpc.service, boost::asio::use_future ([&rpc]() { rpc.tunnel->Start (); })).get ();
+	for (int i = 0; i < 11; i++) // the last one switches off
+		CHECK (rpc.Ok ("i2pd-settings-set", json::serialize (json::object {{ "dht-enabled", bool (i & 1) }})));
+	rpc.server.Stop ();
+	auto ts = std::chrono::steady_clock::now ();
+	rpc.tunnel->Stop (); // from another thread, like ClientContext
+	CHECK (std::chrono::steady_clock::now () - ts < std::chrono::seconds (3));
+	rpc.tunnel->StartDHT (); // too late
+	boost::asio::post (rpc.service, boost::asio::use_future ([&rpc]() { CHECK (!rpc.tunnel->SupportsDHT ()); })).get ();
+	rpc.dest->Stop ();
+}
+
 // something to find for -fsanitize=thread
 static void ManyThreads ()
 {
@@ -695,6 +750,9 @@ int main ()
 	RPCTransmission ();
 	MissingDataDirectory ();
 	ManyThreads ();
+	StopWhileDHTIsSwitched ();
+	ExpiredTimerOfDHT ();
+	LengthChangedMeanwhile ();
 	fs::remove_all (g_Dir);
 	return 0;
 }

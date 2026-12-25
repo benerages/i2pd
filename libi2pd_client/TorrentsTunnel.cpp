@@ -68,12 +68,13 @@ namespace torrents
 				m_Trackers.emplace_back (TrackerInfo{ it.second, true, 0, 0, 0 });
 		}
 		if (dht)
-			m_DHT = std::make_unique<TorrentsDHT>(*this, TORRENT_PORT + (localDestination ? localDestination->GetRng()() % (65535 - TORRENT_PORT - 1) : 1), m_DHTFileName);
+			m_DHT = std::make_shared<TorrentsDHT>(*this, TORRENT_PORT + (localDestination ? localDestination->GetRng()() % (65535 - TORRENT_PORT - 1) : 1), m_DHTFileName);
 	}
 
 	void TorrentsTunnel::Start ()
 	{
 		i2p::client::I2PService::Start ();
+		m_IsStopped = false;
 		{
 			std::lock_guard<std::mutex> l(m_VerificationMutex);
 			m_IsVerificationStopped = false;
@@ -125,7 +126,24 @@ namespace torrents
 
 	void TorrentsTunnel::Stop ()
 	{
-		if (m_DHT) m_DHT->Stop ();
+		m_IsStopped = true;
+		auto& service = GetService ();
+		if (!service.stopped () && !service.get_executor ().running_in_this_thread ())
+		{
+			// DHT might be used or switched there right now. See ClientDestination::Stop
+			auto done = std::make_shared<std::promise<void> >();
+			auto future = done->get_future ();
+			boost::asio::post (service, [this, tunnel = weak_from_this (), done]()
+				{
+					auto s = tunnel.lock ();
+					if (s && m_DHT) m_DHT->Stop ();
+					done->set_value ();
+				});
+			if (future.wait_for (std::chrono::seconds (STOP_DHT_TIMEOUT)) != std::future_status::ready)
+				LogPrint (eLogError, "TorrentsTunnel: DHT didn't stop in ", STOP_DHT_TIMEOUT, " seconds");
+		}
+		else if (m_DHT)
+			m_DHT->Stop ();
 		auto localDestination = GetLocalDestination ();
 		if (localDestination)
 		{
@@ -1555,9 +1573,9 @@ namespace torrents
 		boost::asio::post (GetService (), [this, tunnel = weak_from_this ()]()
 		{
 			auto s = tunnel.lock ();
-			if (s && !m_DHT)
+			if (s && !m_DHT && !m_IsStopped)
 			{
-				m_DHT = std::make_unique<TorrentsDHT>(*this, TORRENT_PORT + (GetLocalDestination () ?
+				m_DHT = std::make_shared<TorrentsDHT>(*this, TORRENT_PORT + (GetLocalDestination () ?
 					GetLocalDestination ()->GetRng()() % (65535 - TORRENT_PORT - 1) : 1), m_DHTFileName);
 				m_DHT->Start ();
 			}

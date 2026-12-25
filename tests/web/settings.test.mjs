@@ -293,6 +293,67 @@ test("what is typed while saving stays", async () => {
     });
 });
 
+test("changing a value back while saving", async () => {
+    await area("tunnels", {}, async (page, server) => {
+        await page.fill(field("inbound-quantity"), "3");
+        const saving = server.holdNext("i2pd-settings-set");
+        await page.click("#settings-save");
+        await saving.arrived;
+        await page.fill(field("inbound-quantity"), "5");
+        saving.release();
+        await page.waitForSelector(".toast.success");
+        assert.equal(await page.inputValue(field("inbound-quantity")), "5");
+        assert.equal(await page.isEnabled("#settings-save"), true);
+    });
+});
+
+test("one save at a time", async () => {
+    await area("tunnels", {}, async (page, server) => {
+        await page.fill(field("inbound-quantity"), "3");
+        const saving = server.holdNext("i2pd-settings-set");
+        await page.click("#settings-save");
+        await saving.arrived;
+        await page.fill(field("inbound-quantity"), "4");
+        assert.equal(await page.isEnabled("#settings-save"), false);
+        await page.press(field("inbound-quantity"), "Enter");
+        await page.waitForTimeout(100);
+        assert.equal(server.sent("i2pd-settings-set").length, 1);
+        saving.release();
+        await page.waitForSelector("#settings-save:enabled");
+        await page.press(field("inbound-quantity"), "Enter");
+        await page.waitForSelector("#settings-save:disabled");
+        assert.deepEqual(server.sent("i2pd-settings-set"), [{ "inbound-quantity": 3 }, { "inbound-quantity": 4 }]);
+    });
+});
+
+test("typing after a click on reset", async () => {
+    await area("tunnels", { settings: { "inbound-quantity": 3 } }, async (page, server) => {
+        const saving = server.holdNext("i2pd-settings-set");
+        await page.click('[data-reset="inbound-quantity"]');
+        await saving.arrived;
+        await page.fill(field("inbound-quantity"), "7");
+        saving.release();
+        await page.waitForSelector(".toast.success");
+        assert.equal(await page.inputValue(field("inbound-quantity")), "7");
+    });
+});
+
+test("another area is opened while saving", async () => {
+    for (const isValid of [true, false])
+        await area("tunnels", { check: () => isValid ? {} : { "inbound-quantity": "Not this one." } }, async (page, server) => {
+            await page.fill(field("inbound-quantity"), "3");
+            const saving = server.holdNext("i2pd-settings-set");
+            await page.click("#settings-save");
+            await saving.arrived;
+            await goto(page, "access");
+            await page.click("#unsaved-discard");
+            await page.fill("#pwgen-user", "me");
+            saving.release();
+            await page.waitForSelector(isValid ? ".toast.success" : ".toast.error");
+            assert.equal(await page.inputValue("#pwgen-user"), "me");
+        });
+});
+
 test("a build without settings support still works", async () => {
     await area("files", { supported: false, torrents: [torrent(1, "a")] }, async page => {
         assert.match(await page.innerText("#settings"), /not available/);

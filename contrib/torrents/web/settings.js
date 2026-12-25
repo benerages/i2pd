@@ -46,7 +46,7 @@
         "collapsible-panels": { ...plain, label: "Collapsible panels" }
     };
 
-    let area = "", draft = {};
+    let area = "", draft = {}, saving = false;
 
     const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     const clone = v => JSON.parse(JSON.stringify(v));
@@ -61,10 +61,16 @@
     const current = key => key in draft ? draft[key] : stored(key);
 
     function edit(key, value) {
-        if (same(value, stored(key))) delete draft[key];
+        // what is stored changes with the answer
+        if (!saving && same(value, stored(key))) delete draft[key];
         else draft[key] = value;
         showError(key, "");
-        $("settings-save").disabled = !isDirty();
+        updateSave();
+    }
+
+    function updateSave() {
+        const button = $("settings-save");
+        if (button) button.disabled = saving || !isDirty();
     }
 
     // --- Building blocks ---
@@ -230,7 +236,7 @@
             hasForm && !supported ? h("p", {}, "Settings are not available in this build of i2pd. Use tunnels.conf.") : content(),
             hasForm && supported && h("div", { class: "form-actions" },
                 h("p", { class: "field-error", role: "alert", "data-error": "", hidden: true }),
-                h("button", { type: "submit", id: "settings-save", class: "primary", disabled: !isDirty(), "data-key": "save" }, "Save changes")));
+                h("button", { type: "submit", id: "settings-save", class: "primary", disabled: saving || !isDirty(), "data-key": "save" }, "Save changes")));
         util.replace($("settings"),
             h("nav", { class: "areas", "aria-label": "Settings" },
                 h("a", { id: "settings-close", href: "#/" }, "Back to torrents"),
@@ -240,7 +246,7 @@
     }
 
     async function save() {
-        const values = {}, typed = clone(draft);
+        const values = {};
         let failed = false;
         for (const [key, raw] of Object.entries(draft)) {
             try {
@@ -250,24 +256,31 @@
                 showError(key, err.message);
             }
         }
-        if (!failed && Object.keys(values).length && !await apply(values, typed)) failed = true;
+        if (!failed && Object.keys(values).length && !await apply(values)) failed = true;
         if (failed) $("settings").querySelector("[aria-invalid]")?.focus();
     }
 
-    async function apply(values, typed = {}) { // true if saved
+    async function apply(values) { // true if saved
+        if (saving) return false; // one after another, otherwise an older value could win
         $("settings").querySelectorAll("[data-error]").forEach(e => { if (e.dataset.error) showError(e.dataset.error, ""); });
         showError("", "");
-        const button = $("settings-save");
-        button.disabled = true;
+        const savedArea = area, typed = clone(draft);
+        saving = true;
+        updateSave();
+        const failed = (name, message) => { // another area might be open now
+            if (area !== savedArea) app.toast(`Not saved: ${name ? `${FIELDS[name]?.label || name}: ` : ""}${message}`, "error");
+            return area !== savedArea || showError(name, name ? message : `Not saved: ${message}`);
+        };
         try {
             const errors = await util.settings.set(values);
             if (!errors) {
                 // it was possible to go on typing meanwhile
                 for (const key of Object.keys(draft))
-                    if ((key in values && (!(key in typed) || same(draft[key], typed[key]))) || same(draft[key], stored(key))) delete draft[key];
+                    if ((key in values && key in typed && same(draft[key], typed[key])) || same(draft[key], stored(key))) delete draft[key];
                 if (values.theme === null) theme.apply("system");
                 app.toast("Settings saved", "success");
-                if (area) render();
+                saving = false;
+                if (area === savedArea) render();
                 return true;
             }
             const byField = {};
@@ -277,11 +290,14 @@
                 (byField[key] ||= []).push(option ? `${option}: ${message}` : message);
             }
             for (const [name, messages] of Object.entries(byField))
-                if (!showError(name, messages.join("\n"))) showError("", `${name}: ${messages.join(" ")}`);
+                if (!failed(name, messages.join("\n"))) showError("", `${name}: ${messages.join(" ")}`);
         } catch (err) {
-            if (err.status !== 401) showError("", `Not saved: ${err.message}`);
+            if (err.status !== 401) failed("", err.message);
+        } finally {
+            saving = false;
+            for (const key of Object.keys(draft)) if (same(draft[key], stored(key))) delete draft[key];
+            updateSave();
         }
-        button.disabled = !isDirty();
         return false;
     }
 

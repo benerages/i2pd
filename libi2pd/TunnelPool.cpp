@@ -756,7 +756,7 @@ namespace tunnel
 			if (!outboundTunnel)
 				outboundTunnel = tunnels.GetNextOutboundTunnel ();
 			std::shared_ptr<TunnelConfig> config;
-			if (m_NumInboundHops > 0)
+			if (!path.peers.empty ()) // length might be changed meanwhile
 			{
 				path.Reverse ();
 				config = std::make_shared<TunnelConfig> (path.peers, path.farEndTransports);
@@ -819,7 +819,7 @@ namespace tunnel
 			}
 
 			std::shared_ptr<TunnelConfig> config;
-			if (m_NumOutboundHops > 0)
+			if (!path.peers.empty ()) // length might be changed meanwhile
 				config = std::make_shared<TunnelConfig>(path.peers, inboundTunnel->GetNextTunnelID (),
 					inboundTunnel->GetNextIdentHash (), path.farEndTransports);
 

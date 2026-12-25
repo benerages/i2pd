@@ -597,21 +597,28 @@
     }
 
     // everything for the torrent view. Errors are shown until it works again
+    let updates = 0;
     async function update(...parts) {
-        if (state.refreshing) return;
+        const number = ++updates;
         state.refreshing = true;
         try {
             await Promise.all(parts.map(part => part()));
+            if (number !== updates) return;
             if (state.disconnected) showError();
             state.disconnected = false;
         } catch (err) {
-            if (err.status !== 401 && state.view === "") {
+            if (err.status !== 401 && number === updates) {
                 state.disconnected = true;
                 showError("Can't get data from i2pd. Trying again.", `${err.message}${err.details ? `\n${err.details}` : ""}`);
             }
         } finally {
-            state.refreshing = false;
+            if (number === updates) state.refreshing = false;
         }
+    }
+    function dropUpdates() { // answers which are still on their way
+        updates++;
+        refreshes++;
+        state.refreshing = false;
     }
     const refreshAll = () => update(refresh, refreshStats, refreshSession, refreshDht);
 
@@ -621,7 +628,7 @@
         const seconds = setting("refresh-seconds", 5);
         if (!seconds || state.view !== "") return; // nothing changes under the hands of who edits settings
         state.timer = setInterval(() => {
-            if (document.hidden) return;
+            if (document.hidden || state.refreshing) return;
             if (++polls % 6) update(refresh, refreshStats);
             else refreshAll();
         }, seconds * 1000);
@@ -668,6 +675,7 @@
         $("settings").hidden = view === "";
         document.body.classList.remove("has-selection");
         if (view) {
+            dropUpdates();
             if (state.disconnected) showError(); // nobody tries again here
             state.disconnected = false;
             $("btn-settings").setAttribute("aria-current", "page");
