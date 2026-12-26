@@ -500,15 +500,20 @@ namespace torrents
 		return { torrent, id };
 	}
 
+	static bool IsI2PAnnounce (std::string_view announce)
+	{
+		return i2p::http::URL (announce).host.ends_with (".i2p");
+	}
+
 	std::pair<std::shared_ptr<Torrent>, int> TorrentsTunnel::AddMagnet (std::string_view magnet, std::optional<bool> paused)
 	{
 		// magnet:?xt=urn:btih:<hash>&dn=<name>&tr=<tracker>
 		static constexpr std::string_view magnetPrefix { "magnet:?" };
-		if (magnet.starts_with (magnetPrefix))
+		if (boost::istarts_with (magnet, magnetPrefix))
 		{
 			Torrent::InfoHash infoHash;
-			bool isInfoHashFound = false;
-			std::string announce, name, hexStr;
+			bool isInfoHashFound = false, isName = false;
+			std::string announce, name;
 			magnet = magnet.substr (magnetPrefix.size ());
 			while (!magnet.empty())
 			{
@@ -524,15 +529,22 @@ namespace torrents
 					param = magnet;
 					magnet = "";
 				}
+				if (boost::istarts_with (param, "amp;")) param.remove_prefix (4); // &amp; copied from the source of a web page
+				if (isName && param.find ('=') == std::string_view::npos)
+				{
+					(name += '&') += param; // no parameter, "Tom & Jerry" which isn't encoded
+					continue;
+				}
+				isName = false;
 				static constexpr std::string_view hashPrefix { "xt=urn:btih:" };
 				static constexpr std::string_view trackerPrefix { "tr=" };
 				static constexpr std::string_view namePrefix { "dn=" };
-				if (param.starts_with (hashPrefix))
+				if (boost::istarts_with (param, hashPrefix))
 				{
 					if (param.size () == hashPrefix.size () + infoHash.size ()*2)
 					{
 						// hex string
-						hexStr = param.substr (hashPrefix.size (), infoHash.size ()*2);
+						auto hexStr = param.substr (hashPrefix.size (), infoHash.size ()*2);
 						try
 						{
 							boost::algorithm::unhex (hexStr.begin(), hexStr.end(), infoHash.begin());
@@ -551,17 +563,27 @@ namespace torrents
 						{
 							// base32 string
 							isInfoHashFound = true;
-							hexStr = infoHash.ToHexString ();
 						}
 						else
 							LogPrint (eLogInfo, "TorentsTunnel: Unexpected magnet param ", param);
 					}
 				}
-				else if (param.starts_with (trackerPrefix))
-					announce = i2p::http::UrlDecode (param.substr (trackerPrefix.size ()));
-				else if (param.starts_with (namePrefix))
-					name = i2p::http::UrlDecode (param.substr (namePrefix.size ()));
+				else if (boost::istarts_with (param, trackerPrefix))
+				{
+					// first one we can use, links often have trackers outside of I2P too
+					auto tracker = i2p::http::UrlDecode (param.substr (trackerPrefix.size ()));
+					if (Torrent::IsAnnounceSafe (tracker) && (announce.empty () || (!IsI2PAnnounce (announce) && IsI2PAnnounce (tracker))))
+						announce = tracker;
+				}
+				else if (boost::istarts_with (param, namePrefix))
+				{
+					name = param.substr (namePrefix.size ());
+					isName = true;
+				}
 			}
+			std::replace (name.begin (), name.end (), '+', ' '); // before decoding, %2B is a plus
+			name = i2p::http::UrlDecode (name);
+			boost::trim_if (name, [](char ch) { return ch == ' '; });
 			if (isInfoHashFound)
 			{
 				{
@@ -571,7 +593,7 @@ namespace torrents
 						return { it->second, FindTorrentID (it->second) };
 				}
 				bool stopped = IsStoppedWhenAdded (paused);
-				auto [torrent, id] = AddMagnet (infoHash, name.empty () ? hexStr : name, announce, stopped);
+				auto [torrent, id] = AddMagnet (infoHash, name, announce, stopped);
 				TorrentAdded (torrent, stopped && paused);
 				boost::asio::post (GetDiskIOService (), [this, torrent]()
 				{
@@ -588,7 +610,8 @@ namespace torrents
 	{
 		auto torrent = std::make_shared<Torrent> (infoHash);
 		if (!announce.empty ()) torrent->SetAnnounce (announce);
-		if (!name.empty ()) torrent->SetName (name);
+		torrent->SetName (name); // until we get the info
+		if (torrent->GetName ().empty ()) torrent->SetName (infoHash.ToHexString ()); // no name or not a usable one
 		if (stopped) torrent->SetStopped (true);
 		auto [id, inserted] = InsertTorrent (torrent);
 		return { torrent, id };
@@ -1647,7 +1670,7 @@ namespace torrents
 
 	int TorrentsTunnel::AddTracker (std::string_view announce, bool isCommon)
 	{
-		if (announce.empty ()) return -1;
+		if (announce.empty () || !Torrent::IsAnnounceSafe (announce)) return -1;
 		i2p::http::URL reqURL (announce);
 		if (!reqURL.host.ends_with (".i2p"))
 		{

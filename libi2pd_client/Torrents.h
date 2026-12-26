@@ -85,7 +85,7 @@ namespace torrents
 	constexpr int PIECE_INACTIVITY_TIMEOUT = 22; // in seconds
 	constexpr int PIECE_PARTIAL_DATA_TIMEOUT = 300; // in seconds, release buffer of abandoned incomplete piece
 	constexpr int HANDSHAKE_RECEIVE_TIMEOUT = 20; // in seconds
-	constexpr int BANDWIDTH_RATE_SAMPLING_INTERVAL = 1500; // in milliseconds
+	constexpr int BANDWIDTH_RATE_DECAY_TIME = 10000; // in milliseconds
 	constexpr int UPLOAD_SLOT_IDLE_TIMEOUT = 60; // in seconds, without requests if other peers wait
 	constexpr int PEER_INACTIVITY_INTERVAL = 16000; // in milliseconds
 	constexpr int TORRENT_FILE_FLUSH_INTERVAL = 30; // in seconds
@@ -329,7 +329,8 @@ namespace torrents
 			void CancelVerification () { m_IsVerificationCancelled = true; } // Verify returns as soon as possible
 
 			std::string_view GetAnnounce () const { return m_Announce; }
-			void SetAnnounce (std::string_view announce) { m_Announce = announce; }
+			void SetAnnounce (std::string_view announce) { m_Announce = IsAnnounceSafe (announce) ? announce : ""; }
+			static bool IsAnnounceSafe (std::string_view announce); // can be used in a request
 			int GetAnnounceTrackerID () const { return m_AnnounceTrackerID; }
 			void SetAnnounceTrackerID (int trackerID) { m_AnnounceTrackerID = trackerID; }
 			std::string_view GetName () const { return m_Name; }
@@ -497,8 +498,8 @@ namespace torrents
 
 			// stats
 			void ResetStats ();
-			uint64_t GetDownloadRate () const { return m_DownloadRate; }
-			uint64_t GetUploadRate () const { return m_UploadRate; }
+			uint64_t GetDownloadRate () const { return DecayRate (m_DownloadRate, m_LastBlockDownloadTimestamp); }
+			uint64_t GetUploadRate () const { return DecayRate (m_UploadRate, m_LastBlockUploadTimestamp); }
 			bool IsDownloading () const { return m_IsInterested && !m_IsChoked; }
 			bool IsUploading () const { return m_IsRemoteInterested && !m_IsRemoteChoked; }
 			bool IsInterested () const  { return m_IsInterested; }
@@ -510,6 +511,7 @@ namespace torrents
 
 		private:
 
+			static uint64_t DecayRate (uint64_t rate, uint64_t lastBlockTimestamp);
 			void ResetDownloadStats ();
 			void ResetUploadStats ();
 			void Terminate ();
@@ -594,9 +596,8 @@ namespace torrents
 			bool m_IsFast;
 			int m_SuggestedPieceIndex;
 			// stats
-			uint64_t m_DownloadRate, m_UploadRate, m_PrevDownloadRate, m_PrevUploadRate; // B/sec
+			uint64_t m_DownloadRate, m_UploadRate; // B/sec, at last block
 			uint64_t m_LastBlockDownloadTimestamp, m_LastBlockUploadTimestamp; // monotonic milliseconds
-			size_t m_ReceivedSinceLastTimestamp, m_SentSinceLastTimestamp; // bytes
 			size_t m_Downloaded, m_Uploaded; // bytes
 	};
 }

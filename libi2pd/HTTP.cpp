@@ -587,30 +587,22 @@ namespace http
 	{
 		std::string decoded;
 		decoded.reserve (url.length ());
-		size_t start = 0;
 		for (size_t i = 0; i < url.length (); i++)
 		{
-			auto c = url[i];
-			if (c == '%')
+			if (url[i] == '%' && i + 3 <= url.length ())
 			{
-				decoded.append (url, start, i - start);
-				if (i + 3 <= url.length ())
+				unsigned char ch;
+				auto end = url.data () + i + 3;
+				auto res = std::from_chars (url.data () + i + 1, end, ch, 16);
+				if (res.ec == std::errc () && res.ptr == end && (ch || allow_null))
 				{
-					unsigned char ch;
-					auto res = std::from_chars(url.data() + i + 1, url.data() + i + 3, ch, 16);
-					if (res.ec == std::errc() && (ch || allow_null))
-						decoded += ch;
-					else
-						decoded.append (url, i, 3);
+					decoded += ch;
 					i += 2;
-					start = i + 1;
+					continue;
 				}
-				else
-					break;
 			}
+			decoded += url[i]; // also '%' without two hex digits
 		}
-		if (start < url.length ())
-			decoded.append (url, start);
 		return decoded;
 	}
 

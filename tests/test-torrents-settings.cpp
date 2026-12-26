@@ -729,6 +729,114 @@ static void RPCWithoutPassword ()
 	CHECK (rpc.Ok ("i2pd-settings-set", R"({"theme":"dark","startup-delay":1,"auto-start":false})"));
 }
 
+// what is in a magnet link comes from other programs, web pages and mails
+static void MagnetLinks ()
+{
+	RPC rpc (NewDir (), true);
+	const std::string hash (40, 'A'), tracker = "http://" + A + "/a";
+	// adds a link, returns name and announce, and removes it
+	auto add = [&rpc](std::string_view link) -> std::string
+		{
+			if (!rpc.Ok ("torrent-add", json::serialize (json::object {{ "filename", link }}))) return "refused";
+			auto torrents = rpc.tunnel->GetTorrents ();
+			if (torrents.size () != 1) return "none";
+			auto s = std::string (torrents.front ()->GetName ()) + " " + std::string (torrents.front ()->GetAnnounce ());
+			CHECK (rpc.Ok ("torrent-remove", R"({"ids":[1]})"));
+			return s;
+		};
+	const std::string xt = "magnet:?xt=urn:btih:" + std::string (40, 'a'), all = "My file " + tracker;
+	// spaces in the name
+	CHECK (add (xt + "&dn=My file&tr=" + tracker) == all);
+	CHECK (add (xt + "&dn=My%20file&tr=" + tracker) == all);
+	CHECK (add (xt + "&dn=My+file&tr=" + tracker) == all);
+	CHECK (add (xt + "&dn=1%2B1+is%2b2&tr=" + tracker) == "1+1 is+2 " + tracker);
+	CHECK (add (xt + "&tr=" + tracker + "+b") == hash + " " + tracker + "+b"); // only in the name
+	// copied from the source of a web page
+	CHECK (add (xt + "&amp;dn=My%20file&amp;tr=" + tracker) == all);
+	CHECK (add (xt + "&amp;tr=" + tracker + "&dn=Tom&amp;Jerry") == "Tom&Jerry " + tracker);
+	// & in a name which isn't encoded
+	CHECK (add (xt + "&dn=Tom & Jerry&tr=" + tracker) == "Tom & Jerry " + tracker);
+	CHECK (add (xt + "&dn=A & B && C&") == "A & B && C ");
+	CHECK (add (xt + "&dn=a%26b&junk&tr=" + tracker + "&junk") == "a&b&junk " + tracker);
+	CHECK (add ("MAGNET:?XT=URN:BTIH:" + hash + "&AMP;DN=My%20file") == "My file ");
+	// not encoded at all
+	CHECK (add (xt + "&dn=Sale 50%") == "Sale 50% ");
+	CHECK (add (xt + "&dn=50%a test") == "50%a test ");
+	// upper case, e.g. from QR codes
+	CHECK (add ("MAGNET:?XT=URN:BTIH:" + hash + "&DN=My%20file&TR=" + tracker) == all);
+	// no usable name
+	for (std::string_view dn: { "", "&dn=", "&dn=.", "&dn=..", "&dn=a%0Ab", "&dn=+", "&dn=%20%20" })
+		CHECK (add (xt + std::string (dn)) == hash + " ");
+	// a tracker of the normal internet doesn't replace one of I2P
+	const std::string clearnet = "udp://tracker.example.com:1337/announce";
+	CHECK (add (xt + "&tr=" + tracker + "&tr=" + clearnet) == hash + " " + tracker);
+	CHECK (add (xt + "&tr=" + clearnet + "&tr=" + tracker) == hash + " " + tracker);
+	CHECK (add (xt + "&tr=" + tracker + "&tr=http://" + B + "/a") == hash + " " + tracker);
+	CHECK (add (xt + "&tr=" + clearnet) == hash + " " + clearnet);
+	// line breaks and spaces would get into the request to the tracker
+	for (std::string_view bad: { "/x%20HTTP/1.1%0d%0aHost:%20b.i2p", "/x%0a", "/x%0Djunk", "/a b", "/%7f" })
+	{
+		CHECK (add (xt + "&tr=http://" + B + std::string (bad)) == hash + " ");
+		CHECK (add (xt + "&tr=http://" + B + std::string (bad) + "&tr=" + tracker) == hash + " " + tracker);
+	}
+	CHECK (rpc.tunnel->AddTracker ("http://" + B + "/x\r\nHost: b.i2p", false) < 0);
+	Torrent torrent ("d8:announce22:http://b.i2p/a\r\nX: 1 y4:infod4:name1:aee");
+	CHECK (torrent.GetAnnounce ().empty ());
+	Torrent good ("d8:announce14:http://b.i2p/a4:infod4:name1:aee");
+	CHECK (good.GetAnnounce () == "http://b.i2p/a");
+	CHECK (add ("magnet:?dn=My file") == "refused" && add ("magnet:") == "refused" && add ("") == "refused");
+}
+
+// strict clients can't read the whole list if there is a byte which isn't UTF-8
+static void InvalidUTF8 ()
+{
+	RPC rpc (NewDir (), true);
+	auto name = [&rpc](std::string_view dn) -> std::string
+		{
+			CHECK (rpc.Ok ("torrent-add", json::serialize (json::object {{ "filename", "magnet:?xt=urn:btih:" + std::string (40, 'a') + "&dn=" + std::string (dn) }})));
+			auto response = rpc.Call ("torrent-get", R"({"fields":["name"]})"); // checks UTF-8
+			CHECK (rpc.Ok ("torrent-remove", R"({"ids":[1]})"));
+			if (!response.contains ("arguments")) return "unreadable";
+			return std::string (response.at ("arguments").at ("torrents").as_array ().at (0).at ("name").as_string ());
+		};
+	const std::string bad = "\xef\xbf\xbd"; // U+FFFD
+	CHECK (name ("%FF") == bad);
+	CHECK (name ("a%FFb%C3") == "a" + bad + "b" + bad);
+	CHECK (name ("%C3%A4%E2%82%AC%F0%9F%98%80") == "\xc3\xa4\xe2\x82\xac\xf0\x9f\x98\x80"); // valid with 2, 3 and 4 bytes
+	CHECK (name ("%C0%AFx") == bad + bad + "x"); // overlong
+	CHECK (name ("%ED%A0%80x") == bad + bad + bad + "x"); // surrogate
+	CHECK (name ("%F4%90%80%80x") == bad + bad + bad + bad + "x"); // above U+10FFFF
+	CHECK (name ("%E2%82x") == bad + bad + "x"); // incomplete
+}
+
+// "Copy magnet" gives a link which can be added again
+static void MagnetLinkIsCopied ()
+{
+	RPC rpc (NewDir (), true);
+	const std::string hash (40, 'A');
+	auto copy = [&rpc](std::string_view name, std::string_view announce) -> std::string
+		{
+			Torrent::InfoHash infoHash; infoHash.fill (0xaa);
+			rpc.tunnel->AddMagnet (infoHash, name, announce, true);
+			auto response = rpc.Call ("torrent-get", R"({"fields":["magnetLink"]})");
+			CHECK (response.at ("result") == "success"); // one torrent can't hide the others
+			std::string link (response.at ("arguments").at ("torrents").as_array ().at (0).at ("magnetLink").as_string ());
+			CHECK (rpc.Ok ("torrent-remove", R"({"ids":[1]})"));
+			CHECK (rpc.Ok ("torrent-add", json::serialize (json::object {{ "filename", link }})));
+			auto torrent = rpc.tunnel->GetTorrents ().front ();
+			CHECK (torrent->GetName () == name && torrent->GetAnnounce () == announce);
+			CHECK (rpc.Ok ("torrent-remove", R"({"ids":[1]})"));
+			return link;
+		};
+	const std::string xt = "magnet:?xt=urn:btih:" + hash, tracker = "http://" + A + "/a";
+	CHECK (copy ("My file", "") == xt + "&dn=My%20file");
+	CHECK (copy ("1+1 & 100% \xc3\xa4", "") == xt + "&dn=1%2B1%20%26%20100%25%20%C3%A4");
+	copy ("a", tracker);
+	copy ("a", tracker + "?x=1&y=%20+z");
+	copy ("a", tracker + "%zz"); // not a valid URL
+	copy ("a", "http://[");
+}
+
 static void RPCTransmission ()
 {
 	auto dir = NewDir ();
@@ -1165,6 +1273,9 @@ int main ()
 	OwnTracker ();
 	PrivateTracker ();
 	RPCSettings ();
+	MagnetLinks ();
+	InvalidUTF8 ();
+	MagnetLinkIsCopied ();
 	RPCTransmission ();
 	RPCWithoutPassword ();
 	MissingDataDirectory ();

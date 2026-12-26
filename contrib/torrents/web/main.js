@@ -400,9 +400,16 @@
         if (!failed.length && util.panel.current?.el === $("add-panel")) util.panel.close();
     }
 
+    // One per line, several in a line are possible too. Only names (dn) of magnet links may contain spaces and "&"
+    const splitLinks = text => text.split("\n").flatMap(line => line.split(/\s+(?=magnet:\?|[\da-f]{40}(?:\s|$))/i))
+        .flatMap(part => {
+            const [link] = part.trim().match(/^(?=magnet:)(?:[?&;]dn=(?:[^&]|&(?!(?:amp;)?[a-z][a-z.\d]*=))*|\S)+/i) || [""];
+            return [link.trim(), ...part.trim().slice(link.length).split(/\s+/)];
+        }).filter(Boolean);
+
     $("add-form").addEventListener("submit", async ev => {
         ev.preventDefault();
-        const items = $("magnet-input").value.split(/\s+/).filter(Boolean);
+        const items = splitLinks($("magnet-input").value);
         if (!items.length) return;
         $("add-submit").disabled = true;
         const failed = await addAll(items, util.rpc.torrent.addUrl);

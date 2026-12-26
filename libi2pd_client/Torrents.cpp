@@ -765,7 +765,7 @@ namespace torrents
 				if (key == "announce")
 				{
 					auto [announce, l] = ExtractByteString (buf);
-					if (l) m_Announce = announce;
+					if (l) SetAnnounce (announce);
 					return l;
 				}
 				else if (key == "info")
@@ -921,6 +921,13 @@ namespace torrents
 		if (m_Info.empty ()) return "";
 		return CreateDictionary ({ { "announce", CreateByteString (m_Announce) },
 			{ "info", std::string_view ((const char *)m_Info.data (), m_Info.size ()) } });
+	}
+
+	bool Torrent::IsAnnounceSafe (std::string_view announce)
+	{
+		// line breaks or spaces would add headers or requests of whoever made the torrent
+		return std::none_of (announce.begin (), announce.end (),
+			[](char ch) { return (unsigned char)ch <= 0x20 || ch == 0x7f; });
 	}
 
 	std::string Torrent::AdjustName (std::string_view name)
@@ -1907,6 +1914,12 @@ namespace torrents
 		Done(shared_from_this());
 	}
 
+	uint64_t PeerConnection::DecayRate (uint64_t rate, uint64_t lastBlockTimestamp)
+	{
+		auto delta = i2p::util::GetMonotonicMilliseconds () - lastBlockTimestamp;
+		return delta < BANDWIDTH_RATE_DECAY_TIME ? rate*(BANDWIDTH_RATE_DECAY_TIME - delta)/BANDWIDTH_RATE_DECAY_TIME : 0;
+	}
+
 	void PeerConnection::ResetStats ()
 	{
 		ResetDownloadStats ();
@@ -1916,17 +1929,13 @@ namespace torrents
 	void PeerConnection::ResetDownloadStats ()
 	{
 		m_DownloadRate = 0;
-		m_PrevDownloadRate = 0;
 		m_LastBlockDownloadTimestamp = 0;
-		m_ReceivedSinceLastTimestamp = 0;
 	}
 
 	void PeerConnection::ResetUploadStats ()
 	{
 		m_UploadRate = 0;
-		m_PrevUploadRate = 0;
 		m_LastBlockUploadTimestamp = 0;
-		m_SentSinceLastTimestamp = 0;
 	}
 
 	void PeerConnection::ScheduleHandshakeReceiveTimer ()
@@ -2531,22 +2540,8 @@ namespace torrents
 		// update stats
 		m_Downloaded += REQUEST_BLOCK_SIZE;
 		m_Torrent->AddDownloaded (REQUEST_BLOCK_SIZE);
-		auto ts = i2p::util::GetMonotonicMilliseconds ();
-		if (m_LastBlockDownloadTimestamp)
-		{
-			m_ReceivedSinceLastTimestamp += REQUEST_BLOCK_SIZE;
-			auto delta = ts - m_LastBlockDownloadTimestamp;
-			if (delta >= BANDWIDTH_RATE_SAMPLING_INTERVAL)
-			{
-				auto rate = m_ReceivedSinceLastTimestamp*1000/delta;
-				m_DownloadRate = m_PrevDownloadRate ? (rate + m_PrevDownloadRate)/2 : rate;
-				m_PrevDownloadRate = rate;
-				m_LastBlockDownloadTimestamp = ts;
-				m_ReceivedSinceLastTimestamp = 0;
-			}
-		}
-		else
-			m_LastBlockDownloadTimestamp = ts;
+		m_DownloadRate = GetDownloadRate () + REQUEST_BLOCK_SIZE*1000/BANDWIDTH_RATE_DECAY_TIME;
+		m_LastBlockDownloadTimestamp = i2p::util::GetMonotonicMilliseconds ();
 	}
 
 	void PeerConnection::SendPieceMsg (uint32_t index, uint32_t offset, const uint8_t * data, size_t len)
@@ -2570,22 +2565,8 @@ namespace torrents
 					s->ContinueUpload ();
 					s->UnchokeIfPossible ();
 					// update stats
-					auto ts = i2p::util::GetMonotonicMilliseconds ();
-					if (s->m_LastBlockUploadTimestamp)
-					{
-						s->m_SentSinceLastTimestamp += REQUEST_BLOCK_SIZE;
-						auto delta = ts - s->m_LastBlockUploadTimestamp;
-						if (delta >= BANDWIDTH_RATE_SAMPLING_INTERVAL)
-						{
-							auto rate = s->m_SentSinceLastTimestamp*1000/delta;
-							s->m_UploadRate = s->m_PrevUploadRate ? (rate + s->m_PrevUploadRate)/2 : rate;
-							s->m_PrevUploadRate = rate;
-							s->m_LastBlockUploadTimestamp = ts;
-							s->m_SentSinceLastTimestamp = 0;
-						}
-					}
-					else
-						s->m_LastBlockUploadTimestamp = ts;
+					s->m_UploadRate = s->GetUploadRate () + REQUEST_BLOCK_SIZE*1000/BANDWIDTH_RATE_DECAY_TIME;
+					s->m_LastBlockUploadTimestamp = i2p::util::GetMonotonicMilliseconds ();
 				}
 				else
 					s->Terminate ();

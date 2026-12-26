@@ -13,7 +13,7 @@
 #include <boost/json.hpp>
 #include <boost/url.hpp>
 #include <boost/url/encode.hpp>
-#include <boost/url/grammar/alnum_chars.hpp>
+#include <boost/url/rfc/unreserved_chars.hpp>
 #define JSON_SUPPORTED
 #endif
 #include <boost/algorithm/hex.hpp>
@@ -133,6 +133,43 @@ namespace torrents
 		return torrentIds;
 	}
 
+	// names in torrents might have another encoding, strict clients refuse the whole response then
+	static std::string ToValidUTF8 (std::string&& str)
+	{
+		auto length = [&str](size_t pos) -> size_t // of the character, 0 if invalid
+			{
+				uint8_t first = str[pos];
+				if (first < 0x80) return 1;
+				size_t len = first >= 0xc2 && first < 0xe0 ? 2 : (first & 0xf0) == 0xe0 ? 3 : first >= 0xf0 && first < 0xf5 ? 4 : 0;
+				if (!len || pos + len > str.size ()) return 0;
+				for (size_t i = 1; i < len; i++)
+					if (((uint8_t)str[pos + i] & 0xc0) != 0x80) return 0;
+				uint8_t second = str[pos + 1];
+				if ((first == 0xe0 && second < 0xa0) || (first == 0xf0 && second < 0x90)) return 0; // overlong
+				if ((first == 0xed && second >= 0xa0) || (first == 0xf4 && second >= 0x90)) return 0; // surrogate or above U+10FFFF
+				return len;
+			};
+		size_t pos = 0;
+		while (pos < str.size ())
+		{
+			auto len = length (pos);
+			if (!len) break;
+			pos += len;
+		}
+		if (pos >= str.size ()) return std::move (str); // almost always
+		std::string valid (str, 0, pos);
+		while (pos < str.size ())
+		{
+			auto len = length (pos);
+			if (len)
+				valid.append (str, pos, len);
+			else
+				valid += "\xef\xbf\xbd"; // U+FFFD
+			pos += len ? len : 1;
+		}
+		return valid;
+	}
+
 	std::string JSONRPCHandler::HandleRequest (std::string_view request)
 	{
 		const static std::map<std::string_view, std::string (JSONRPCHandler::*)(boost::json::object&& jsonRequest)> methods =
@@ -163,7 +200,7 @@ namespace torrents
 				LogPrint (eLogInfo, "TorrentsRPC: Method not found ", method);
 				return ErrorResponse (GetTag (jsonRequest), "Method not found");
 			}
-			return (this->*(it->second))(std::move (jsonRequest));
+			return ToValidUTF8 ((this->*(it->second))(std::move (jsonRequest)));
 		}
 		catch (const std::exception& ex)
 		{
@@ -571,14 +608,13 @@ namespace torrents
 					if (!torrent->GetName ().empty ())
 					{
 						magnet += "&dn=";
-						boost::urls::encoding_opts opts;
-						opts.space_as_plus = true;
-						magnet += boost::urls::encode (torrent->GetName (), boost::urls::grammar::alnum_chars, opts);
+						magnet += boost::urls::encode (torrent->GetName (), boost::urls::unreserved_chars);
 					}
 					if (!torrent->GetAnnounce ().empty ())
 					{
 						magnet += "&tr=";
-						magnet += boost::urls::url (torrent->GetAnnounce ()).buffer ();
+						// not parsed, it comes from the torrent and might be invalid
+						magnet += boost::urls::encode (torrent->GetAnnounce (), boost::urls::unreserved_chars);
 					}
 					return boost::json::value(magnet);
 				}
