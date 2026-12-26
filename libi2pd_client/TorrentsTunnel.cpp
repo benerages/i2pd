@@ -512,7 +512,7 @@ namespace torrents
 		if (boost::istarts_with (magnet, magnetPrefix))
 		{
 			Torrent::InfoHash infoHash;
-			bool isInfoHashFound = false;
+			bool isInfoHashFound = false, isName = false;
 			std::string announce, name;
 			magnet = magnet.substr (magnetPrefix.size ());
 			while (!magnet.empty())
@@ -530,6 +530,12 @@ namespace torrents
 					magnet = "";
 				}
 				if (boost::istarts_with (param, "amp;")) param.remove_prefix (4); // &amp; copied from the source of a web page
+				if (isName && param.find ('=') == std::string_view::npos)
+				{
+					(name += '&') += param; // no parameter, "Tom & Jerry" which isn't encoded
+					continue;
+				}
+				isName = false;
 				static constexpr std::string_view hashPrefix { "xt=urn:btih:" };
 				static constexpr std::string_view trackerPrefix { "tr=" };
 				static constexpr std::string_view namePrefix { "dn=" };
@@ -572,11 +578,12 @@ namespace torrents
 				else if (boost::istarts_with (param, namePrefix))
 				{
 					name = param.substr (namePrefix.size ());
-					std::replace (name.begin (), name.end (), '+', ' '); // before decoding, %2B is a plus
-					name = i2p::http::UrlDecode (name);
-					boost::trim_if (name, [](char ch) { return ch == ' '; });
+					isName = true;
 				}
 			}
+			std::replace (name.begin (), name.end (), '+', ' '); // before decoding, %2B is a plus
+			name = i2p::http::UrlDecode (name);
+			boost::trim_if (name, [](char ch) { return ch == ' '; });
 			if (isInfoHashFound)
 			{
 				{

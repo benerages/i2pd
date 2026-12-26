@@ -1,6 +1,6 @@
 i2pd (3.0.0+git20261226-1+deb13u17) trixie; urgency=medium
 
-  * Torrents web: magnet links with spaces in the name are added in one piece.
+  * Torrents web: magnet links with spaces or "&" in the name are added whole.
     They were cut at the spaces, the name and often the tracker got lost
   * Torrents: "+" in the name of a magnet link is a space. Links in upper
     case or with "&amp;" copied from web pages work, a name which can't be

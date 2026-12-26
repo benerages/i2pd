@@ -753,7 +753,11 @@ static void MagnetLinks ()
 	CHECK (add (xt + "&tr=" + tracker + "+b") == hash + " " + tracker + "+b"); // only in the name
 	// copied from the source of a web page
 	CHECK (add (xt + "&amp;dn=My%20file&amp;tr=" + tracker) == all);
-	CHECK (add (xt + "&amp;tr=" + tracker + "&dn=Tom&amp;Jerry") == "Tom " + tracker);
+	CHECK (add (xt + "&amp;tr=" + tracker + "&dn=Tom&amp;Jerry") == "Tom&Jerry " + tracker);
+	// & in a name which isn't encoded
+	CHECK (add (xt + "&dn=Tom & Jerry&tr=" + tracker) == "Tom & Jerry " + tracker);
+	CHECK (add (xt + "&dn=A & B && C&") == "A & B && C ");
+	CHECK (add (xt + "&dn=a%26b&junk&tr=" + tracker + "&junk") == "a&b&junk " + tracker);
 	CHECK (add ("MAGNET:?XT=URN:BTIH:" + hash + "&AMP;DN=My%20file") == "My file ");
 	// not encoded at all
 	CHECK (add (xt + "&dn=Sale 50%") == "Sale 50% ");

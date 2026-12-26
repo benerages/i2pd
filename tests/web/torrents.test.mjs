@@ -248,6 +248,8 @@ test("magnet links with spaces in the name stay in one piece", async () => {
     const html = `MAGNET:?xt=urn:btih:${"c".repeat(40)}&amp;dn=Other file`;
     assert.deepEqual(await add(named), [named]);
     assert.deepEqual(await add(`\n  ${named} \r\n\n${first}\n${html}\t\n`), [named, first, html]);
+    const and = `${xt("a")}&dn=Tom & Jerry & Co${tr}`, amp = `${xt("a")}&amp;dn=Tom &amp; Jerry&amp;tr=http://tracker2.postman.i2p/a`;
+    assert.deepEqual(await add(`${and} ${"d".repeat(40)}\n${amp}`), [and, "d".repeat(40), amp]);
     // several in one line
     assert.deepEqual(await add(`${named} ${first} ${html}`), [named, first, html]);
     assert.deepEqual(await add(`${"d".repeat(40)} ${"e".repeat(40)}\t${xt("f")}${tr} ${"1".repeat(40)}`),
