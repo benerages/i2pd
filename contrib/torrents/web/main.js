@@ -400,9 +400,12 @@
         if (!failed.length && util.panel.current?.el === $("add-panel")) util.panel.close();
     }
 
-    // One per line. Names of magnet links may contain spaces, several links or hashes in a line are possible too
-    const splitLinks = text => text.split("\n").flatMap(line => line.split(/\s+(?=magnet:\?)/i))
-        .flatMap(part => /^\s*magnet:.*[?&;]dn=/i.test(part) ? [part.trim()] : part.split(/\s+/)).filter(Boolean);
+    // One per line, several in a line are possible too. Only names (dn) of magnet links may contain spaces
+    const splitLinks = text => text.split("\n").flatMap(line => line.split(/\s+(?=magnet:\?|[\da-f]{40}(?:\s|$))/i))
+        .flatMap(part => {
+            const [link] = part.trim().match(/^(?=magnet:)(?:[?&;]dn=[^&]*|\S)+/i) || [""];
+            return [link.trim(), ...part.trim().slice(link.length).split(/\s+/)];
+        }).filter(Boolean);
 
     $("add-form").addEventListener("submit", async ev => {
         ev.preventDefault();

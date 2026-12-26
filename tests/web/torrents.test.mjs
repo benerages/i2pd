@@ -252,6 +252,20 @@ test("magnet links with spaces in the name stay in one piece", async () => {
     assert.deepEqual(await add(`${named} ${first} ${html}`), [named, first, html]);
     assert.deepEqual(await add(`${"d".repeat(40)} ${"e".repeat(40)}\t${xt("f")}${tr} ${"1".repeat(40)}`),
         ["d".repeat(40), "e".repeat(40), xt("f") + tr, "1".repeat(40)]);
+    assert.deepEqual(await add(`${named} ${"d".repeat(40)} ${xt("f")}&dn=My file ${"e".repeat(40)}`),
+        [named, "d".repeat(40), `${xt("f")}&dn=My file`, "e".repeat(40)]);
+});
+
+test("text behind a magnet link doesn't get into its tracker", async () => {
+    const link = `magnet:?xt=urn:btih:${"a".repeat(40)}&dn=My file&tr=http://tracker2.postman.i2p/announce.php`;
+    await list({}, async (page, server) => {
+        await page.click("#btn-add");
+        await page.fill("#magnet-input", `${link} (1.4 GB)`);
+        await page.click("#add-submit");
+        await page.waitForFunction(() => document.querySelectorAll(".torrent-row").length > 3);
+        await page.waitForSelector("#add-submit:not([disabled])", { state: "attached" });
+        assert.deepEqual(server.sent("torrent-add").map(a => a.filename), [link, "(1.4", "GB)"]); // i2pd refuses the rest
+    });
 });
 
 test("a refused magnet link with spaces can be corrected as a whole", async () => {

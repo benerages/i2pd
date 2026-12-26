@@ -759,6 +759,23 @@ static void MagnetLinks ()
 	// no usable name
 	for (std::string_view dn: { "", "&dn=", "&dn=.", "&dn=..", "&dn=a%0Ab" })
 		CHECK (add (xt + std::string (dn)) == hash + " ");
+	// a tracker of the normal internet doesn't replace one of I2P
+	const std::string clearnet = "udp://tracker.example.com:1337/announce";
+	CHECK (add (xt + "&tr=" + tracker + "&tr=" + clearnet) == hash + " " + tracker);
+	CHECK (add (xt + "&tr=" + clearnet + "&tr=" + tracker) == hash + " " + tracker);
+	CHECK (add (xt + "&tr=" + tracker + "&tr=http://" + B + "/a") == hash + " " + tracker);
+	CHECK (add (xt + "&tr=" + clearnet) == hash + " " + clearnet);
+	// line breaks and spaces would get into the request to the tracker
+	for (std::string_view bad: { "/x%20HTTP/1.1%0d%0aHost:%20b.i2p", "/x%0a", "/x%0Djunk", "/a b", "/%7f" })
+	{
+		CHECK (add (xt + "&tr=http://" + B + std::string (bad)) == hash + " ");
+		CHECK (add (xt + "&tr=http://" + B + std::string (bad) + "&tr=" + tracker) == hash + " " + tracker);
+	}
+	CHECK (rpc.tunnel->AddTracker ("http://" + B + "/x\r\nHost: b.i2p", false) < 0);
+	Torrent torrent ("d8:announce22:http://b.i2p/a\r\nX: 1 y4:infod4:name1:aee");
+	CHECK (torrent.GetAnnounce ().empty ());
+	Torrent good ("d8:announce14:http://b.i2p/a4:infod4:name1:aee");
+	CHECK (good.GetAnnounce () == "http://b.i2p/a");
 	CHECK (add ("magnet:?dn=My file") == "refused" && add ("magnet:") == "refused" && add ("") == "refused");
 }
 
@@ -786,7 +803,7 @@ static void MagnetLinkIsCopied ()
 	CHECK (copy ("1+1 & 100% ä", "") == xt + "&dn=1%2B1%20%26%20100%25%20%C3%A4");
 	copy ("a", tracker);
 	copy ("a", tracker + "?x=1&y=%20+z");
-	copy ("a", tracker + " b"); // not a valid URL
+	copy ("a", tracker + "%zz"); // not a valid URL
 	copy ("a", "http://[");
 }
 

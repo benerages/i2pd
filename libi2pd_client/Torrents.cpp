@@ -765,7 +765,7 @@ namespace torrents
 				if (key == "announce")
 				{
 					auto [announce, l] = ExtractByteString (buf);
-					if (l) m_Announce = announce;
+					if (l) SetAnnounce (announce);
 					return l;
 				}
 				else if (key == "info")
@@ -921,6 +921,13 @@ namespace torrents
 		if (m_Info.empty ()) return "";
 		return CreateDictionary ({ { "announce", CreateByteString (m_Announce) },
 			{ "info", std::string_view ((const char *)m_Info.data (), m_Info.size ()) } });
+	}
+
+	bool Torrent::IsAnnounceSafe (std::string_view announce)
+	{
+		// line breaks or spaces would add headers or requests of whoever made the torrent
+		return std::none_of (announce.begin (), announce.end (),
+			[](char ch) { return (unsigned char)ch <= 0x20 || ch == 0x7f; });
 	}
 
 	std::string Torrent::AdjustName (std::string_view name)

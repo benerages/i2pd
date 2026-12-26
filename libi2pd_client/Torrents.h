@@ -329,7 +329,8 @@ namespace torrents
 			void CancelVerification () { m_IsVerificationCancelled = true; } // Verify returns as soon as possible
 
 			std::string_view GetAnnounce () const { return m_Announce; }
-			void SetAnnounce (std::string_view announce) { m_Announce = announce; }
+			void SetAnnounce (std::string_view announce) { m_Announce = IsAnnounceSafe (announce) ? announce : ""; }
+			static bool IsAnnounceSafe (std::string_view announce); // can be used in a request
 			int GetAnnounceTrackerID () const { return m_AnnounceTrackerID; }
 			void SetAnnounceTrackerID (int trackerID) { m_AnnounceTrackerID = trackerID; }
 			std::string_view GetName () const { return m_Name; }

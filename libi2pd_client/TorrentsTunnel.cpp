@@ -500,6 +500,11 @@ namespace torrents
 		return { torrent, id };
 	}
 
+	static bool IsI2PAnnounce (std::string_view announce)
+	{
+		return i2p::http::URL (announce).host.ends_with (".i2p");
+	}
+
 	std::pair<std::shared_ptr<Torrent>, int> TorrentsTunnel::AddMagnet (std::string_view magnet, std::optional<bool> paused)
 	{
 		// magnet:?xt=urn:btih:<hash>&dn=<name>&tr=<tracker>
@@ -558,7 +563,12 @@ namespace torrents
 					}
 				}
 				else if (boost::istarts_with (param, trackerPrefix))
-					announce = i2p::http::UrlDecode (param.substr (trackerPrefix.size ()));
+				{
+					// first one we can use, links often have trackers outside of I2P too
+					auto tracker = i2p::http::UrlDecode (param.substr (trackerPrefix.size ()));
+					if (Torrent::IsAnnounceSafe (tracker) && (announce.empty () || (!IsI2PAnnounce (announce) && IsI2PAnnounce (tracker))))
+						announce = tracker;
+				}
 				else if (boost::istarts_with (param, namePrefix))
 				{
 					name = param.substr (namePrefix.size ());
@@ -1652,7 +1662,7 @@ namespace torrents
 
 	int TorrentsTunnel::AddTracker (std::string_view announce, bool isCommon)
 	{
-		if (announce.empty ()) return -1;
+		if (announce.empty () || !Torrent::IsAnnounceSafe (announce)) return -1;
 		i2p::http::URL reqURL (announce);
 		if (!reqURL.host.ends_with (".i2p"))
 		{
