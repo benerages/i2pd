@@ -15,5 +15,16 @@ int main() {
   out = UrlDecode(in, true);
   assert(strcmp(out.c_str(), "/\0/") == 0);
 
+  // not encoded
+  assert(UrlDecode("Sale 50%") == "Sale 50%");
+  assert(UrlDecode("a%4") == "a%4");
+  assert(UrlDecode("%") == "%");
+  assert(UrlDecode("a%20b%") == "a b%");
+  assert(UrlDecode("50%a test") == "50%a test");
+  assert(UrlDecode("%zz%41") == "%zzA");
+  assert(UrlDecode("%%41") == "%A");
+  assert(UrlDecode("") == "");
+  assert(UrlDecode("%41%2b%2B") == "A++");
+
   return 0;
 }

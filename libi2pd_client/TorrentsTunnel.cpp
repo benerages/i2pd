@@ -529,7 +529,7 @@ namespace torrents
 					param = magnet;
 					magnet = "";
 				}
-				if (param.starts_with ("amp;")) param.remove_prefix (4); // &amp; copied from the source of a web page
+				if (boost::istarts_with (param, "amp;")) param.remove_prefix (4); // &amp; copied from the source of a web page
 				static constexpr std::string_view hashPrefix { "xt=urn:btih:" };
 				static constexpr std::string_view trackerPrefix { "tr=" };
 				static constexpr std::string_view namePrefix { "dn=" };
@@ -574,6 +574,7 @@ namespace torrents
 					name = param.substr (namePrefix.size ());
 					std::replace (name.begin (), name.end (), '+', ' '); // before decoding, %2B is a plus
 					name = i2p::http::UrlDecode (name);
+					boost::trim_if (name, [](char ch) { return ch == ' '; });
 				}
 			}
 			if (isInfoHashFound)

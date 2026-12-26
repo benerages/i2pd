@@ -13,6 +13,9 @@ i2pd (3.0.0+git20261226-1+deb13u17) trixie; urgency=medium
     whoever made the torrent or magnet link. Such addresses are not used
   * Torrents: of several trackers in a magnet link the first one in I2P is
     used, not the last one
+  * Torrents: names and addresses which are not valid UTF-8 don't make the list
+    unreadable for clients like Transmission's anymore
+  * A "%" in a link which isn't encoded is kept, text could be doubled
   * Merge upstream up to fc31300d: a router which is not floodfill doesn't tell
     anymore which other routers it knows, exploratory lookups stay in tunnels
     if one floodfill is connected, rates of torrents go down to 0 without data
