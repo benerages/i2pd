@@ -1,3 +1,20 @@
+i2pd (3.0.0+git20261226-1+deb13u17) trixie; urgency=medium
+
+  * Torrents web: magnet links with spaces in the name are added in one piece.
+    They were cut at the spaces, the name and often the tracker got lost
+  * Torrents: "+" in the name of a magnet link is a space. Links in upper
+    case or with "&amp;" copied from web pages work, a name which can't be
+    used is replaced by the info hash
+  * Torrents web: copied magnet links work in other clients too, also with
+    spaces in the name and parameters in the address of the tracker
+  * Torrents: one torrent with an invalid address of a tracker made the whole
+    list unreadable
+  * Merge upstream up to fc31300d: a router which is not floodfill doesn't tell
+    anymore which other routers it knows, exploratory lookups stay in tunnels
+    if one floodfill is connected, rates of torrents go down to 0 without data
+
+ -- benerages <97194040+benerages@users.noreply.github.com>  Sat, 26 Dec 2026 11:30:00 +0000
+
 i2pd (3.0.0+git20261225-1+deb13u16) trixie; urgency=medium
 
   * Torrents web: without rpcauth settings which affect anonymity are locked:

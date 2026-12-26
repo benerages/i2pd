@@ -504,11 +504,11 @@ namespace torrents
 	{
 		// magnet:?xt=urn:btih:<hash>&dn=<name>&tr=<tracker>
 		static constexpr std::string_view magnetPrefix { "magnet:?" };
-		if (magnet.starts_with (magnetPrefix))
+		if (boost::istarts_with (magnet, magnetPrefix))
 		{
 			Torrent::InfoHash infoHash;
 			bool isInfoHashFound = false;
-			std::string announce, name, hexStr;
+			std::string announce, name;
 			magnet = magnet.substr (magnetPrefix.size ());
 			while (!magnet.empty())
 			{
@@ -524,15 +524,16 @@ namespace torrents
 					param = magnet;
 					magnet = "";
 				}
+				if (param.starts_with ("amp;")) param.remove_prefix (4); // &amp; copied from the source of a web page
 				static constexpr std::string_view hashPrefix { "xt=urn:btih:" };
 				static constexpr std::string_view trackerPrefix { "tr=" };
 				static constexpr std::string_view namePrefix { "dn=" };
-				if (param.starts_with (hashPrefix))
+				if (boost::istarts_with (param, hashPrefix))
 				{
 					if (param.size () == hashPrefix.size () + infoHash.size ()*2)
 					{
 						// hex string
-						hexStr = param.substr (hashPrefix.size (), infoHash.size ()*2);
+						auto hexStr = param.substr (hashPrefix.size (), infoHash.size ()*2);
 						try
 						{
 							boost::algorithm::unhex (hexStr.begin(), hexStr.end(), infoHash.begin());
@@ -551,16 +552,19 @@ namespace torrents
 						{
 							// base32 string
 							isInfoHashFound = true;
-							hexStr = infoHash.ToHexString ();
 						}
 						else
 							LogPrint (eLogInfo, "TorentsTunnel: Unexpected magnet param ", param);
 					}
 				}
-				else if (param.starts_with (trackerPrefix))
+				else if (boost::istarts_with (param, trackerPrefix))
 					announce = i2p::http::UrlDecode (param.substr (trackerPrefix.size ()));
-				else if (param.starts_with (namePrefix))
-					name = i2p::http::UrlDecode (param.substr (namePrefix.size ()));
+				else if (boost::istarts_with (param, namePrefix))
+				{
+					name = param.substr (namePrefix.size ());
+					std::replace (name.begin (), name.end (), '+', ' '); // before decoding, %2B is a plus
+					name = i2p::http::UrlDecode (name);
+				}
 			}
 			if (isInfoHashFound)
 			{
@@ -571,7 +575,7 @@ namespace torrents
 						return { it->second, FindTorrentID (it->second) };
 				}
 				bool stopped = IsStoppedWhenAdded (paused);
-				auto [torrent, id] = AddMagnet (infoHash, name.empty () ? hexStr : name, announce, stopped);
+				auto [torrent, id] = AddMagnet (infoHash, name, announce, stopped);
 				TorrentAdded (torrent, stopped && paused);
 				boost::asio::post (GetDiskIOService (), [this, torrent]()
 				{
@@ -588,7 +592,8 @@ namespace torrents
 	{
 		auto torrent = std::make_shared<Torrent> (infoHash);
 		if (!announce.empty ()) torrent->SetAnnounce (announce);
-		if (!name.empty ()) torrent->SetName (name);
+		torrent->SetName (name); // until we get the info
+		if (torrent->GetName ().empty ()) torrent->SetName (infoHash.ToHexString ()); // no name or not a usable one
 		if (stopped) torrent->SetStopped (true);
 		auto [id, inserted] = InsertTorrent (torrent);
 		return { torrent, id };

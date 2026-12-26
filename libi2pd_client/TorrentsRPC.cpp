@@ -13,7 +13,7 @@
 #include <boost/json.hpp>
 #include <boost/url.hpp>
 #include <boost/url/encode.hpp>
-#include <boost/url/grammar/alnum_chars.hpp>
+#include <boost/url/rfc/unreserved_chars.hpp>
 #define JSON_SUPPORTED
 #endif
 #include <boost/algorithm/hex.hpp>
@@ -571,14 +571,13 @@ namespace torrents
 					if (!torrent->GetName ().empty ())
 					{
 						magnet += "&dn=";
-						boost::urls::encoding_opts opts;
-						opts.space_as_plus = true;
-						magnet += boost::urls::encode (torrent->GetName (), boost::urls::grammar::alnum_chars, opts);
+						magnet += boost::urls::encode (torrent->GetName (), boost::urls::unreserved_chars);
 					}
 					if (!torrent->GetAnnounce ().empty ())
 					{
 						magnet += "&tr=";
-						magnet += boost::urls::url (torrent->GetAnnounce ()).buffer ();
+						// not parsed, it comes from the torrent and might be invalid
+						magnet += boost::urls::encode (torrent->GetAnnounce (), boost::urls::unreserved_chars);
 					}
 					return boost::json::value(magnet);
 				}

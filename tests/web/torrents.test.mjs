@@ -231,6 +231,42 @@ test("add magnet links and info hashes", async () => {
     });
 });
 
+test("magnet links with spaces in the name stay in one piece", async () => {
+    const xt = c => `magnet:?xt=urn:btih:${c.repeat(40)}`, tr = "&tr=http://tracker2.postman.i2p/announce.php";
+    const add = async text => {
+        let sent;
+        await list({}, async (page, server) => {
+            await page.click("#btn-add");
+            await page.fill("#magnet-input", text);
+            await page.click("#add-submit");
+            await page.waitForSelector("#add-panel", { state: "hidden" });
+            sent = server.sent("torrent-add").map(a => a.filename);
+        });
+        return sent;
+    };
+    const named = `${xt("a")}&dn=My file  name${tr}`, first = `magnet:?dn=My file&xt=urn:btih:${"b".repeat(40)}${tr}`;
+    const html = `MAGNET:?xt=urn:btih:${"c".repeat(40)}&amp;dn=Other file`;
+    assert.deepEqual(await add(named), [named]);
+    assert.deepEqual(await add(`\n  ${named} \r\n\n${first}\n${html}\t\n`), [named, first, html]);
+    // several in one line
+    assert.deepEqual(await add(`${named} ${first} ${html}`), [named, first, html]);
+    assert.deepEqual(await add(`${"d".repeat(40)} ${"e".repeat(40)}\t${xt("f")}${tr} ${"1".repeat(40)}`),
+        ["d".repeat(40), "e".repeat(40), xt("f") + tr, "1".repeat(40)]);
+});
+
+test("a refused magnet link with spaces can be corrected as a whole", async () => {
+    const link = `magnet:?xt=urn:btih:${"a".repeat(39)}&dn=My file name`;
+    await list({}, async page => {
+        await page.route("**/rpc", (route, request) => request.postDataJSON().method === "torrent-add"
+            ? route.fulfill({ json: { result: "invalid or corrupt torrent file", arguments: {} } }) : route.fallback());
+        await page.click("#btn-add");
+        await page.fill("#magnet-input", link);
+        await page.click("#add-submit");
+        await page.waitForSelector("#add-error:not([hidden])");
+        assert.equal(await page.inputValue("#magnet-input"), link);
+    });
+});
+
 test("add .torrent files, chosen or dropped", async () => {
     await list({}, async (page, server) => {
         await page.click("#btn-add");

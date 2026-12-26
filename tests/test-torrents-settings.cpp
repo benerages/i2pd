@@ -729,6 +729,67 @@ static void RPCWithoutPassword ()
 	CHECK (rpc.Ok ("i2pd-settings-set", R"({"theme":"dark","startup-delay":1,"auto-start":false})"));
 }
 
+// what is in a magnet link comes from other programs, web pages and mails
+static void MagnetLinks ()
+{
+	RPC rpc (NewDir (), true);
+	const std::string hash (40, 'A'), tracker = "http://" + A + "/a";
+	// adds a link, returns name and announce, and removes it
+	auto add = [&rpc](std::string_view link) -> std::string
+		{
+			if (!rpc.Ok ("torrent-add", json::serialize (json::object {{ "filename", link }}))) return "refused";
+			auto torrents = rpc.tunnel->GetTorrents ();
+			if (torrents.size () != 1) return "none";
+			auto s = std::string (torrents.front ()->GetName ()) + " " + std::string (torrents.front ()->GetAnnounce ());
+			CHECK (rpc.Ok ("torrent-remove", R"({"ids":[1]})"));
+			return s;
+		};
+	const std::string xt = "magnet:?xt=urn:btih:" + std::string (40, 'a'), all = "My file " + tracker;
+	// spaces in the name
+	CHECK (add (xt + "&dn=My file&tr=" + tracker) == all);
+	CHECK (add (xt + "&dn=My%20file&tr=" + tracker) == all);
+	CHECK (add (xt + "&dn=My+file&tr=" + tracker) == all);
+	CHECK (add (xt + "&dn=1%2B1+is%2b2&tr=" + tracker) == "1+1 is+2 " + tracker);
+	CHECK (add (xt + "&tr=" + tracker + "+b") == hash + " " + tracker + "+b"); // only in the name
+	// copied from the source of a web page
+	CHECK (add (xt + "&amp;dn=My%20file&amp;tr=" + tracker) == all);
+	CHECK (add (xt + "&amp;tr=" + tracker + "&dn=Tom&amp;Jerry") == "Tom " + tracker);
+	// upper case, e.g. from QR codes
+	CHECK (add ("MAGNET:?XT=URN:BTIH:" + hash + "&DN=My%20file&TR=" + tracker) == all);
+	// no usable name
+	for (std::string_view dn: { "", "&dn=", "&dn=.", "&dn=..", "&dn=a%0Ab" })
+		CHECK (add (xt + std::string (dn)) == hash + " ");
+	CHECK (add ("magnet:?dn=My file") == "refused" && add ("magnet:") == "refused" && add ("") == "refused");
+}
+
+// "Copy magnet" gives a link which can be added again
+static void MagnetLinkIsCopied ()
+{
+	RPC rpc (NewDir (), true);
+	const std::string hash (40, 'A');
+	auto copy = [&rpc](std::string_view name, std::string_view announce) -> std::string
+		{
+			Torrent::InfoHash infoHash; infoHash.fill (0xaa);
+			rpc.tunnel->AddMagnet (infoHash, name, announce, true);
+			auto response = rpc.Call ("torrent-get", R"({"fields":["magnetLink"]})");
+			CHECK (response.at ("result") == "success"); // one torrent can't hide the others
+			std::string link (response.at ("arguments").at ("torrents").as_array ().at (0).at ("magnetLink").as_string ());
+			CHECK (rpc.Ok ("torrent-remove", R"({"ids":[1]})"));
+			CHECK (rpc.Ok ("torrent-add", json::serialize (json::object {{ "filename", link }})));
+			auto torrent = rpc.tunnel->GetTorrents ().front ();
+			CHECK (torrent->GetName () == name && torrent->GetAnnounce () == announce);
+			CHECK (rpc.Ok ("torrent-remove", R"({"ids":[1]})"));
+			return link;
+		};
+	const std::string xt = "magnet:?xt=urn:btih:" + hash, tracker = "http://" + A + "/a";
+	CHECK (copy ("My file", "") == xt + "&dn=My%20file");
+	CHECK (copy ("1+1 & 100% ä", "") == xt + "&dn=1%2B1%20%26%20100%25%20%C3%A4");
+	copy ("a", tracker);
+	copy ("a", tracker + "?x=1&y=%20+z");
+	copy ("a", tracker + " b"); // not a valid URL
+	copy ("a", "http://[");
+}
+
 static void RPCTransmission ()
 {
 	auto dir = NewDir ();
@@ -1165,6 +1226,8 @@ int main ()
 	OwnTracker ();
 	PrivateTracker ();
 	RPCSettings ();
+	MagnetLinks ();
+	MagnetLinkIsCopied ();
 	RPCTransmission ();
 	RPCWithoutPassword ();
 	MissingDataDirectory ();
