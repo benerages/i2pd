@@ -181,9 +181,14 @@ namespace torrents
 				dgramDest->ResetRawReceiver ();
 		}
 		StopVerification ();
-		for (auto it: m_Torrents)
+		std::map<Torrent::InfoHash, std::shared_ptr<Torrent> > torrents;
+		{
+			std::lock_guard<std::mutex> l(m_TorrentsMutex);
+			torrents.swap (m_Torrents); // info of a magnet might still arrive
+			m_TorrentsByID.clear ();
+		}
+		for (const auto& it: torrents)
 			StopTorrent (it.second);
-		m_Torrents.clear ();
 		m_DiskIOService.Stop ();
 		i2p::client::I2PService::ClearHandlers (); // close connections
 		i2p::client::I2PService::Stop ();
@@ -740,7 +745,13 @@ namespace torrents
 		std::string name (torrent->GetName ());
 		bool isNew = torrentFilePath.empty () || !IsOwnTorrentFile (torrentFilePath, *torrent);
 		if (!isNew) name = torrentFilePath.stem ().string ();
-		if ((isNew && (IsOwnFileName (name) || IsUniqueName (name) || name.size () > MAX_UNIQUE_NAME_LENGTH)) || IsNameUsed (name, *torrent, isNew))
+		auto isOnDisk = [&]() // another file, e.g. a damaged one which isn't loaded
+			{
+				auto path = m_TorrentsDir/std::filesystem::path (name + ".torrent");
+				std::error_code ec;
+				return isNew && !torrentFilePath.empty () && std::filesystem::exists (path, ec) && !std::filesystem::equivalent (path, torrentFilePath, ec);
+			};
+		if (isOnDisk () || (isNew && (IsOwnFileName (name) || IsUniqueName (name) || name.size () > MAX_UNIQUE_NAME_LENGTH)) || IsNameUsed (name, *torrent, isNew))
 		{
 			name = GetUniqueName (*torrent);
 			if (IsNameUsed (name, *torrent, isNew)) name = torrent->GetInfoHash ().ToHexString ();

@@ -1156,9 +1156,14 @@ static void FilesPutByHand ()
 	put ("2.torrent", "movie [0123456789ABCDEF].mkv", 'a');
 	put ("3.torrent", "x", 'a');
 	put ("4.torrent", "free", 'a');
+	put ("5.torrent", "damaged", 'a');
+	std::ofstream (data / "damaged.torrent") << "d4:inf";
 	{
 		Running r (dir);
-		CHECK (r.tunnel->GetTorrents ().size () == 5);
+		CHECK (r.tunnel->GetTorrents ().size () == 6);
+		CHECK (r.PathOf ("damaged", 'a').starts_with ("damaged [") && !fs::exists (data / "5.torrent"));
+		r.Remove ("damaged", 'a', false);
+		CHECK (Read (data / "damaged.torrent") == "d4:inf");
 		CHECK (r.PathOf ("evil.torrent", 'a').starts_with ("evil.torrent ["));
 		CHECK (r.PathOf ("movie [0123456789ABCDEF].mkv", 'a').starts_with ("movie [0123456789ABCDEF] ["));
 		CHECK (r.PathOf ("x.torrent", 'x') == "x.torrent" && r.PathOf ("x", 'a').starts_with ("x ["));
