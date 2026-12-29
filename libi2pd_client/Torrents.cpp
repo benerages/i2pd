@@ -572,7 +572,16 @@ namespace torrents
 		}
 		if (!m_Blocks->IsBlockAvailable (blockIndex))
 		{
-			if (!m_Data) NewDataBuffer ();
+			if (!m_Data)
+			{
+				if (m_Blocks->IsBlockRequested (blockIndex))
+					NewDataBuffer ();
+				else
+				{
+					LogPrint (eLogWarning, "Torrents: Unsolicited piece block ", blockIndex);
+					return false;
+				}
+			}
 			memcpy (m_Data + offset, block, len);
 			if (m_Blocks->BlockReceived (blockIndex))
 			{
@@ -1282,8 +1291,11 @@ namespace torrents
 				if (!it.IsComplete ())
 				{
 					if (conn->IsPieceAvailable (ind) && (!skipRequested || !it.IsRequested ()))
+					{
 						// finish already started pieces first, otherwise their buffers pile up in memory
 						sortedByNumPeers.emplace (ind, it.HasData () ? 0 : it.GetNumPeers () + 1, rng ());
+						if (sortedByNumPeers.size () > MAX_NUM_PIECES_TO_SELECT_FROM) break; // if too many pieces in torrent
+					}
 					numIncompletedPieces++;
 				}
 				ind++;
@@ -2029,7 +2041,16 @@ namespace torrents
 			{
 				ForgetRequests (); // if we need to send keep-alive, all pending requests are invalid now
 				bool requested = false;
-				if (!m_Torrent->IsComplete () && m_Torrent->HasIncompletePieces (m_RemoteBitfield))
+				if (m_Torrent->IsComplete ())
+				{
+					if (!m_IsRemoteInterested)
+					{
+						LogPrint (eLogInfo, "Torrent: Remote peer is not interested in complete torrent");
+						Close ();
+						return;
+					}
+				}
+				else if (m_Torrent->HasIncompletePieces (m_RemoteBitfield))
 				{
 					 // try to request if we still have blocks to request
 					if (!m_IsChoked)
