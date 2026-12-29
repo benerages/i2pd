@@ -139,10 +139,15 @@ namespace torrents
 			std::shared_ptr<Torrent> FindTorrentByID (int id) const;
 			std::vector<int> GetTorrentIDs () const;
 			std::list<std::shared_ptr<Torrent> > GetTorrents () const;
-			std::pair<std::shared_ptr<Torrent>, int> AddTorrent (std::string_view torrentFileContent,
-				std::optional<bool> paused = {}); // retrun (torrent, id). Without paused settings decide
-			std::pair<std::shared_ptr<Torrent>, int> AddMagnet (std::string_view magnet, std::optional<bool> paused = {}); // return (torrent, id)
-			std::pair<std::shared_ptr<Torrent>, int> AddInfoHash (const Torrent::InfoHash& infoHash, std::optional<bool> paused = {});
+			struct AddedTorrent
+			{
+				std::shared_ptr<Torrent> torrent; // nullptr if it's not valid
+				int id = 0;
+				bool isNew = false; // false if it was there already
+			};
+			AddedTorrent AddTorrent (std::string_view torrentFileContent, std::optional<bool> paused = {}); // without paused settings decide
+			AddedTorrent AddMagnet (std::string_view magnet, std::optional<bool> paused = {});
+			AddedTorrent AddInfoHash (const Torrent::InfoHash& infoHash, std::optional<bool> paused = {});
 			void UpdateTorrentInfo (std::shared_ptr<Torrent> torrent); // magnet
 			bool RemoveTorrent (int id, bool deleteFiles);
 			void RemoveTorrents (const std::vector<int>& ids, bool deleteFiles); // all if empty
@@ -172,13 +177,19 @@ namespace torrents
 
 
 			void Accept ();
-			void ReadTorrentFile (const std::filesystem::path& torrentFilePath);
+			void ReadTorrentFiles ();
+			void ReadTorrentFile (const std::filesystem::path& torrentFilePath) { AddTorrentFile (torrentFilePath, LoadTorrentFile (torrentFilePath)); }
+			std::shared_ptr<Torrent> LoadTorrentFile (const std::filesystem::path& torrentFilePath) const; // nullptr if it's not valid
+			void AddTorrentFile (const std::filesystem::path& torrentFilePath, std::shared_ptr<Torrent> torrent);
 			void SaveTorrentFile (std::shared_ptr<Torrent> torrent);
 			void InitTorrentFiles (std::shared_ptr<Torrent> torrent);
 			void SaveMagnetFile (std::shared_ptr<Torrent> torrent);
 			void ReadMagnetFile (const std::filesystem::path& magnetFilePath);
-			std::pair<std::shared_ptr<Torrent>, int> AddMagnet (const Torrent::InfoHash& infoHash, std::string_view name, std::string_view announce, bool stopped);
-			std::pair<int, bool> InsertTorrent (std::shared_ptr<Torrent> torrent); // returns id > 0 if success and 0 if failed, true if innserted
+			AddedTorrent AddMagnet (const Torrent::InfoHash& infoHash, std::string_view name, std::string_view announce, bool stopped);
+			AddedTorrent InsertTorrent (std::shared_ptr<Torrent> torrent, const std::filesystem::path& torrentFilePath = {}); // or the one that is there already
+			void SetTorrentPath (std::shared_ptr<Torrent> torrent, const std::filesystem::path& torrentFilePath = {}); // empty for a new one, m_TorrentsMutex must be locked
+			bool IsNameUsed (const std::string& name, const Torrent& torrent, bool isNew) const; // by files of another one, m_TorrentsMutex must be locked
+			void PostToDisk (std::function<void ()> handler); // after files of torrents removed so far are deleted
 			void RemoveTorrent (std::shared_ptr<Torrent> torrent, bool deleteFiles, size_t numTorrents = 1);
 			int FindTorrentID (std::shared_ptr<Torrent> torrent) const; // 0 if not found
 			void CompleteTorrent (std::shared_ptr<Torrent> torrent);
@@ -196,6 +207,7 @@ namespace torrents
 			bool IsStoppedWhenAdded (std::optional<bool> paused) const;
 			void TorrentAdded (std::shared_ptr<Torrent> torrent, bool isPaused); // by somebody, not at start
 			bool IsFlagSet (std::string_view key, bool defaultValue) const { return m_Settings ? m_Settings->GetFlag (key) : defaultValue; }
+			void MagnetAdded (std::shared_ptr<Torrent> torrent, bool isPaused);
 			void HandleStartupTimer (const boost::system::error_code& ecode);
 			int FindTracker (const i2p::http::URL& url) const; // -1 if not found, m_TrackersMutex must be locked
 			void ApplyTrackers ();

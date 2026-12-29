@@ -132,7 +132,9 @@ struct Swarm
 			for (size_t i = 0; i < numBlocks/4; i++) f << content;
 		}
 		auto torrent = tunnel->AddTorrent ("d4:infod6:lengthi" + std::to_string (numBlocks*BLOCK) + "e4:name" + std::to_string (name.size ()) + ":" + name +
-			"12:piece lengthi" + std::to_string (4*BLOCK) + "e6:pieces" + std::to_string (hashes.size ()) + ":" + hashes + more + "ee").first;
+			"12:piece lengthi" + std::to_string (4*BLOCK) + "e6:pieces" + std::to_string (hashes.size ()) + ":" + hashes + more + "ee").torrent;
+		service.restart ();
+		service.poll (); // posts to the disk thread
 		Sync ();
 		CHECK (torrent && torrent->IsComplete () == complete);
 		return torrent;
@@ -300,6 +302,51 @@ static void DownloadLimit ()
 	s.Run (2000ms);
 	s.Sync ();
 	for (size_t i = 0; i < torrent->GetNumPieces (); i++) CHECK (torrent->GetPiece (i).IsComplete ());
+}
+
+// what we asked for is welcome even if it's late, everything else must not take memory
+static void LateBlocks ()
+{
+	Swarm s;
+	auto torrent = s.Add ("l", 400, false);
+	auto p = s.Connect (torrent);
+	std::vector<std::pair<uint32_t, uint32_t> > requested;
+	s.onRequest = [&](Swarm::Peer&, uint32_t index, uint32_t offset, uint32_t) { requested.emplace_back (index, offset); };
+	s.Message (p, eMessageTypeHaveAll);
+	s.Message (p, eMessageTypeUnchoke);
+	s.Run (0ms);
+	CHECK (requested.size () > 1);
+	auto send = [&](uint32_t index, uint32_t offset)
+		{
+			std::vector<uint8_t> msg (8 + BLOCK, 'l');
+			htobe32buf (msg.data (), index); htobe32buf (msg.data () + 4, offset);
+			s.peers[p].conn->HandlePieceMsg (msg.data (), msg.size ());
+		};
+	for (size_t i = 0; i < torrent->GetNumPieces (); i++) torrent->GetPiece (i).Reset (); // inactive for too long
+	auto [index, offset] = requested.front ();
+	CHECK (!torrent->GetPiece (index).IsRequested () && !torrent->GetPiece (index).HasData ());
+	send (index, offset);
+	CHECK (torrent->GetPiece (index).IsAvailable (offset/BLOCK));
+	// never asked for
+	uint32_t other = 0;
+	while (std::any_of (requested.begin (), requested.end (), [&](const auto& it) { return it.first == other; }) || torrent->GetPiece (other).IsRequested ()) other++;
+	send (other, 0);
+	CHECK (!torrent->GetPiece (other).IsAvailable (0) && !torrent->GetPiece (other).HasData ());
+}
+
+// pieces which are started already come first in big torrents too
+static void ManyPieces ()
+{
+	Swarm s;
+	auto torrent = s.Add ("p", 4*(MAX_NUM_PIECES_TO_SELECT_FROM + 2000), false);
+	auto p = s.Connect (torrent);
+	s.peers[p].conn->m_RemoteBitfield.resize (torrent->GetNumPieces (), true);
+	std::string block (BLOCK, 'p');
+	auto last = torrent->GetNumPieces () - 1;
+	CHECK (torrent->GetPiece (last).GetNextBlockToRequest ().second == BLOCK);
+	CHECK (torrent->GetPiece (last).BlockReceived ((const uint8_t *)block.data (), BLOCK, 0, true));
+	auto [index, offset, len] = torrent->GetNextBlockToRequest (s.peers[p].conn, true);
+	CHECK (index == last && offset == BLOCK && len == BLOCK);
 }
 
 static void UploadSlots ()
@@ -579,7 +626,7 @@ static void NoLookups ()
 		auto host = schema + ".evil.i2p";
 		auto announce = schema + "://" + host + "/a";
 		auto torrent = s.tunnel->AddTorrent ("d8:announce" + std::to_string (announce.size ()) + ":" + announce + "4:infod6:lengthi4e4:name4:" + schema.substr (0, 3) + "x" +
-			"12:piece lengthi16384e6:pieces20:" + std::string (20, schema[0]) + "ee", true).first;
+			"12:piece lengthi16384e6:pieces20:" + std::string (20, schema[0]) + "ee", true).torrent;
 		CHECK (torrent && torrent->IsStopped ());
 		s.Sync ();
 		s.tunnel->m_PrivateTrackers.assign (1, i2p::http::URL ("http://private." + host + "/a"));
@@ -761,6 +808,8 @@ int main ()
 	Limiter ();
 	UploadLimit ();
 	DownloadLimit ();
+	LateBlocks ();
+	ManyPieces ();
 	UploadSlots ();
 	Accounting ();
 	PrivateTorrent ();

@@ -232,7 +232,7 @@ namespace torrents
 			size_t GetNumPeers () const { return m_NumPeers; }
 			void SetNumPeers (size_t numPeers) { m_NumPeers = numPeers; }
 
-			bool BlockReceived (const uint8_t * block, size_t len, size_t offset);
+			bool BlockReceived (const uint8_t * block, size_t len, size_t offset, bool isRequested); // by this peer's connection
 			void SetPaddingBlock (size_t offset);
 			void BlockRequestRejected (size_t offset);
 			bool Dump (PieceFileFragment&& fragment);

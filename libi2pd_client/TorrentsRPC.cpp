@@ -389,7 +389,7 @@ namespace torrents
 		if (!m_Tunnel->CanAddTorrents ())
 			return ErrorResponse (GetTag (jsonRequest), "data directory is not available");
 		auto arguments = jsonRequest.at ("arguments").as_object ();
-		std::shared_ptr<Torrent> torrent; int id = 0;
+		TorrentsTunnel::AddedTorrent added;
 		std::optional<bool> paused;
 		if (auto value = arguments.if_contains ("paused"))
 		{
@@ -407,7 +407,7 @@ namespace torrents
 			torrentFileContent.resize (boost::beast::detail::base64::decoded_size (b64torrent.size ()));
 			auto decoded = boost::beast::detail::base64::decode (torrentFileContent.data (), b64torrent.data (), b64torrent.size ());
 			torrentFileContent.resize (decoded.first);
-			std::tie (torrent, id) = m_Tunnel->AddTorrent (torrentFileContent, paused);
+			added = m_Tunnel->AddTorrent (torrentFileContent, paused);
 		}
 		else if (arguments.contains ("filename"))
 		{
@@ -428,19 +428,20 @@ namespace torrents
 				}
 			}
 			if (isInfoHash)
-				std::tie (torrent, id) = m_Tunnel->AddInfoHash (infoHash, paused);
+				added = m_Tunnel->AddInfoHash (infoHash, paused);
 			else
-				std::tie (torrent, id) = m_Tunnel->AddMagnet (filename, paused);
+				added = m_Tunnel->AddMagnet (filename, paused);
 		}
-		if (torrent)
+		if (added.torrent)
 		{
+			const auto& torrent = added.torrent;
 			boost::json::object response, torrentInfo;
 			std::string hexHash;
 			boost::algorithm::hex (torrent->GetInfoHash ().begin(), torrent->GetInfoHash ().end(), std::back_inserter(hexHash));
-			torrentInfo["id"] = id;
+			torrentInfo["id"] = added.id;
 			torrentInfo["hashString"] = hexHash;
 			torrentInfo["name"] = torrent->GetName ();
-			if (id)
+			if (added.isNew)
 			{
 				response["torrent-added"] = torrentInfo;
 				LogPrint (eLogDebug, "TorrentsRPC: torrent added ", torrentInfo["name"].as_string ());

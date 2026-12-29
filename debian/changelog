@@ -1,3 +1,22 @@
+i2pd (3.0.0+git20261229-1+deb13u18) trixie; urgency=medium
+
+  * Torrents: torrents with the same name shared their files, removing one with
+    its files deleted those of the other one too. The second one is saved as
+    "name [part of the info hash]" now, nothing changes for existing ones
+  * Torrents: content named *.torrent or *.magnet was loaded as another torrent
+    at the next start. Whoever made it could add torrents
+  * Torrents: a torrent added right after another one with the same name was
+    removed could lose its files
+  * Torrents: adding a torrent which is in the list already says so
+  * Merge upstream up to b8abc5a5: a stream was used after it was deleted if
+    its peer sent an invalid packet, routers found while exploring are requested
+    through tunnels too, tunnels of old proxies are closed after reload, complete
+    torrents disconnect from peers which are not interested
+  * Torrents: unsolicited data doesn't take memory. Unlike upstream late blocks
+    of slow peers are kept, and started pieces come first in big torrents too
+
+ -- benerages <97194040+benerages@users.noreply.github.com>  Tue, 29 Dec 2026 15:00:00 +0000
+
 i2pd (3.0.0+git20261226-1+deb13u17) trixie; urgency=medium
 
   * Torrents web: magnet links with spaces or "&" in the name are added whole.

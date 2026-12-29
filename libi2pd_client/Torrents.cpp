@@ -560,7 +560,7 @@ namespace torrents
 			m_LastActivityTimestamp = i2p::util::GetMonotonicSeconds ();
 	}
 
-	bool Piece::BlockReceived (const uint8_t * block, size_t len, size_t offset)
+	bool Piece::BlockReceived (const uint8_t * block, size_t len, size_t offset, bool isRequested)
 	{
 		if (!m_Blocks || !len || len > REQUEST_BLOCK_SIZE || offset > m_Size || offset + len > m_Size ||
 			(len < REQUEST_BLOCK_SIZE && offset + len != m_Size)) return false;
@@ -574,7 +574,8 @@ namespace torrents
 		{
 			if (!m_Data)
 			{
-				if (m_Blocks->IsBlockRequested (blockIndex))
+				// requests of a piece are forgotten after PIECE_INACTIVITY_TIMEOUT, but a slow peer might need longer
+				if (isRequested || m_Blocks->IsBlockRequested (blockIndex))
 					NewDataBuffer ();
 				else
 				{
@@ -1293,8 +1294,10 @@ namespace torrents
 					if (conn->IsPieceAvailable (ind) && (!skipRequested || !it.IsRequested ()))
 					{
 						// finish already started pieces first, otherwise their buffers pile up in memory
-						sortedByNumPeers.emplace (ind, it.HasData () ? 0 : it.GetNumPeers () + 1, rng ());
-						if (sortedByNumPeers.size () > MAX_NUM_PIECES_TO_SELECT_FROM) break; // if too many pieces in torrent
+						if (it.HasData ())
+							sortedByNumPeers.emplace (ind, 0, rng ());
+						else if (sortedByNumPeers.size () < MAX_NUM_PIECES_TO_SELECT_FROM) // if too many pieces in torrent
+							sortedByNumPeers.emplace (ind, it.GetNumPeers () + 1, rng ());
 					}
 					numIncompletedPieces++;
 				}
@@ -2504,13 +2507,14 @@ namespace torrents
 		uint32_t index = bufbe32toh (buf);
 		uint32_t offset = bufbe32toh (buf + 4);
 		len -= 8;
-		if (!m_PaidBlocks.erase ({ index, offset }))
+		bool isRequested = m_PaidBlocks.erase ({ index, offset });
+		if (!isRequested)
 			GetLimits ().ChargeDownload (len);
 		if (!m_IsInterested) return;
 		if (len && index < m_Torrent->GetNumPieces () && !m_Torrent->IsStopped ())
 		{
 			Piece& piece = m_Torrent->GetPiece (index);
-			if (piece.BlockReceived (buf + 8, len, offset) && piece.IsComplete ())
+			if (piece.BlockReceived (buf + 8, len, offset, isRequested) && piece.IsComplete ())
 			{
 				if (piece.VerifyHash ())
 				{
