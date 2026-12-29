@@ -236,7 +236,7 @@ test("says if a torrent is in the list already", async () => {
     await list({}, async page => {
         await page.route("**/rpc", (route, request) => {
             const { method, arguments: a } = request.postDataJSON();
-            return method === "torrent-add" && [known, known2].includes(a.filename)
+            return method === "torrent-add" && ([known, known2].includes(a.filename) || a.metainfo)
                 ? route.fulfill({ json: { result: "success", arguments: { "torrent-duplicate": { id: 1, name: "alpha", hashString: a.filename } } } }) : route.fallback();
         });
         const add = async (text, message) => {
@@ -250,6 +250,10 @@ test("says if a torrent is in the list already", async () => {
         assert.doesNotMatch(await page.textContent("#toast-stack"), /added/);
         await add(`${known}\n${known2}`, "2 torrents are in the list already");
         await add(`${known}\n${"a".repeat(40)}`, "Torrent added");
+        await page.waitForFunction(() => !document.querySelector("#toast-stack > *"), null, { timeout: 15000 });
+        await page.setInputFiles("#file-input", [{ name: "x.torrent", mimeType: "application/x-bittorrent", buffer: Buffer.from("d4:infoe") }]);
+        await page.waitForSelector("#toast-stack > *");
+        assert.match(await page.textContent("#toast-stack"), /^Torrent is in the list already$/);
         assert.equal(await page.$$eval(".torrent-row", r => r.length), 4);
     });
 });

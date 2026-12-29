@@ -185,10 +185,13 @@ namespace torrents
 			void InitTorrentFiles (std::shared_ptr<Torrent> torrent);
 			void SaveMagnetFile (std::shared_ptr<Torrent> torrent);
 			void ReadMagnetFile (const std::filesystem::path& magnetFilePath);
-			AddedTorrent AddMagnet (const Torrent::InfoHash& infoHash, std::string_view name, std::string_view announce, bool stopped);
-			AddedTorrent InsertTorrent (std::shared_ptr<Torrent> torrent, const std::filesystem::path& torrentFilePath = {}); // or the one that is there already
+			AddedTorrent AddMagnet (const Torrent::InfoHash& infoHash, std::string_view name, std::string_view announce, bool stopped, bool save = false);
+			AddedTorrent InsertTorrent (std::shared_ptr<Torrent> torrent, const std::filesystem::path& torrentFilePath = {},
+				std::function<void ()> save = nullptr); // in disk thread if it's new. Returns the one that is there already otherwise
 			void SetTorrentPath (std::shared_ptr<Torrent> torrent, const std::filesystem::path& torrentFilePath = {}); // empty for a new one, m_TorrentsMutex must be locked
 			bool IsNameUsed (const std::string& name, const Torrent& torrent, bool isNew) const; // by files of another one, m_TorrentsMutex must be locked
+			bool IsContent (const std::filesystem::path& path) const; // of a torrent
+			void PostToService (std::function<void ()> handler); // does nothing if we are deleted meanwhile
 			void PostToDisk (std::function<void ()> handler); // after files of torrents removed so far are deleted
 			void RemoveTorrent (std::shared_ptr<Torrent> torrent, bool deleteFiles, size_t numTorrents = 1);
 			int FindTorrentID (std::shared_ptr<Torrent> torrent) const; // 0 if not found
@@ -207,7 +210,6 @@ namespace torrents
 			bool IsStoppedWhenAdded (std::optional<bool> paused) const;
 			void TorrentAdded (std::shared_ptr<Torrent> torrent, bool isPaused); // by somebody, not at start
 			bool IsFlagSet (std::string_view key, bool defaultValue) const { return m_Settings ? m_Settings->GetFlag (key) : defaultValue; }
-			void MagnetAdded (std::shared_ptr<Torrent> torrent, bool isPaused);
 			void HandleStartupTimer (const boost::system::error_code& ecode);
 			int FindTracker (const i2p::http::URL& url) const; // -1 if not found, m_TrackersMutex must be locked
 			void ApplyTrackers ();

@@ -1142,6 +1142,112 @@ static void SameNamesInDataDirectory ()
 	CHECK (r.tunnel->GetTorrents ().size () == 1 && r.PathOf ("c", 'a') == a);
 }
 
+// names on disk are safe there as well, and removed ones don't come back
+static void FilesPutByHand ()
+{
+	auto dir = NewDir (), data = dir / "downloads";
+	auto put = [&](const std::string& file, const std::string& name, char piece)
+		{ std::ofstream (data / file) << "d4:info" + Running::Info (name, piece) + "e"; };
+	// from earlier versions, together with its content
+	auto content = "d4:info" + Running::Info ("evil", 'e') + "e";
+	std::ofstream (data / "x.torrent") << content;
+	std::ofstream (data / "x.torrent.torrent") << "d4:infod6:lengthi" + std::to_string (content.size ()) + "e4:name9:x.torrent12:piece lengthi16384e6:pieces20:" + std::string (20, 'x') + "ee";
+	put ("1.torrent", "evil.torrent", 'a');
+	put ("2.torrent", "movie [0123456789ABCDEF].mkv", 'a');
+	put ("3.torrent", "x", 'a');
+	put ("4.torrent", "free", 'a');
+	{
+		Running r (dir);
+		CHECK (r.tunnel->GetTorrents ().size () == 5);
+		CHECK (r.PathOf ("evil.torrent", 'a').starts_with ("evil.torrent ["));
+		CHECK (r.PathOf ("movie [0123456789ABCDEF].mkv", 'a').starts_with ("movie [0123456789ABCDEF] ["));
+		CHECK (r.PathOf ("x.torrent", 'x') == "x.torrent" && r.PathOf ("x", 'a').starts_with ("x ["));
+		CHECK (r.PathOf ("free", 'a') == "free" && fs::exists (data / "free.torrent") && !fs::exists (data / "4.torrent"));
+		r.Remove ("x", 'a', false);
+		CHECK (Read (data / "x.torrent") == content);
+		r.Remove ("free", 'a', false);
+	}
+	put ("0.torrent", "evil.torrent", 'b'); // comes first
+	std::string path;
+	{
+		Running r (dir);
+		CHECK (r.tunnel->GetTorrents ().size () == 4 && !r.Find ("free", 'a') && !r.Find ("x", 'a'));
+		path = r.PathOf ("evil.torrent", 'a');
+	}
+	Running r (dir);
+	CHECK (r.PathOf ("evil.torrent", 'a') == path && r.PathOf ("evil.torrent", 'b') != path);
+}
+
+static void MagnetFiles ()
+{
+	auto dir = NewDir (), data = dir / "downloads";
+	std::string hash (40, 'a'), magnet = "dn=evil\ntr=http://evil.i2p/a\n";
+	std::ofstream (data / (hash + ".magnet")) << magnet; // content of a torrent from earlier versions
+	std::ofstream (data / (hash + ".magnet.torrent")) << "d4:infod6:lengthi" + std::to_string (magnet.size ()) + "e4:name47:" + hash +
+		".magnet12:piece lengthi16384e6:pieces20:" + std::string (20, 'm') + "ee";
+	for (const auto& name: { std::string ("deadbeef"), std::string (40, 'b') + "cc", std::string (40, 'z') })
+		std::ofstream (data / (name + ".magnet")) << magnet;
+	std::ofstream (data / (std::string (40, 'c') + ".magnet")) << "dn=good\n";
+	Running r (dir);
+	CHECK (r.tunnel->GetTorrents ().size () == 2 && r.Find (hash + ".magnet", 'm'));
+}
+
+// somebody has the name on disk which would be ours
+static void UniqueNameIsUsed ()
+{
+	auto dir = NewDir (), data = dir / "downloads";
+	auto info = Running::Info ("movie.mkv", 'b');
+	Torrent::InfoHash infoHash;
+	SHA1 ((const uint8_t *)info.data (), info.size (), infoHash.data ());
+	auto hash = infoHash.ToHexString (), used = "movie [" + hash.substr (0, 16) + "].mkv";
+	std::ofstream (data / (used + ".torrent")) << "d4:info" + Running::Info (used, 'u') + "e";
+	{
+		Running r (dir);
+		r.AddInfo (r.Info ("movie.mkv", 'a'));
+		r.AddInfo (info);
+		CHECK (r.PathOf (used, 'u') == used && r.PathOf ("movie.mkv", 'b') == hash);
+	}
+	Running r (dir);
+	CHECK (r.PathOf (used, 'u') == used && r.PathOf ("movie.mkv", 'b') == hash && r.PathOf ("movie.mkv", 'a') == "movie.mkv");
+}
+
+// a magnet's info arrives at the same time as it's removed
+static void InfoOfRemoved ()
+{
+	Running r (NewDir ());
+	auto info = r.Info ("m", 'b');
+	Torrent::InfoHash infoHash;
+	SHA1 ((const uint8_t *)info.data (), info.size (), infoHash.data ());
+	auto torrent = r.tunnel->AddInfoHash (infoHash).torrent;
+	r.Sync ();
+	r.InService ([&]()
+		{
+			r.tunnel->RemoveTorrent (r.tunnel->FindTorrentID (torrent), true);
+			torrent->m_Info.assign (info.begin (), info.end ());
+			r.tunnel->UpdateTorrentInfo (torrent);
+		});
+	r.Sync ();
+	CHECK (fs::is_empty (r.tunnel->GetTorrentsDir ()));
+}
+
+// paths are known at once, not when the disk thread has time
+static void PathsOfFiles ()
+{
+	Running r (NewDir ());
+	std::promise<void> done;
+	boost::asio::post (r.tunnel->GetDiskIOService (), [&done]() { done.get_future ().wait (); });
+	r.tunnel->AddTorrent ("d4:info" + r.Info ("folder", 'a', true) + "e");
+	std::string name (240, 'n');
+	name += "123456789"; // name.torrent is too long
+	r.tunnel->AddTorrent ("d4:info" + r.Info (name, 'a') + "e");
+	auto torrents = r.Call ("torrent-get", R"({"fields":["name","files"]})").at ("arguments").at ("torrents").as_array ();
+	done.set_value ();
+	for (const auto& it: torrents)
+		CHECK (it.at ("name").as_string () == std::string_view (name) || it.at ("files").at (0).at ("name") == "folder/f");
+	r.Sync ();
+	CHECK (r.PathOf (name, 'a').size () == 40 && fs::exists (r.tunnel->GetTorrentsDir () / (r.PathOf (name, 'a') + ".torrent")));
+}
+
 // what is removed must not take away what is added right after it
 static void RemovedAndAdded ()
 {
@@ -1468,6 +1574,11 @@ int main ()
 	SameNameOfMagnet ();
 	NamesOfOwnFiles ();
 	SameNamesInDataDirectory ();
+	FilesPutByHand ();
+	MagnetFiles ();
+	UniqueNameIsUsed ();
+	InfoOfRemoved ();
+	PathsOfFiles ();
 	RemovedAndAdded ();
 	Duplicates ();
 	StoppedByHand ();

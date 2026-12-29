@@ -773,6 +773,22 @@ static void AnnouncedLater ()
 }
 
 // the tunnel is deleted at shutdown, but the destination works a bit longer
+// what waits for the service thread must not use a deleted tunnel
+static void DeletedWhileWaiting ()
+{
+	Swarm s;
+	auto tunnel = std::make_shared<TorrentsTunnel> ("deleted", s.dest, g_Dir.string (), "", false);
+	auto id = tunnel->AddInfoHash (Torrent::InfoHash {}).id;
+	tunnel->AddTorrent ("d4:infod6:lengthi4e4:name7:deleted12:piece lengthi16384e6:pieces20:" + std::string (20, 'd') + "ee");
+	tunnel->StopTorrent (id);
+	tunnel->StartTorrent (id);
+	tunnel->RemoveTorrent (id, false);
+	tunnel->RemoveTorrents ({}, false);
+	tunnel.reset ();
+	s.Run (0ms);
+	CHECK (!fs::exists (g_Dir / "deleted.torrent"));
+}
+
 static void TrackerAfterStop ()
 {
 	Swarm s;
@@ -816,6 +832,7 @@ int main ()
 	PrivateLater ();
 	NoLookups ();
 	AnnouncedLater ();
+	DeletedWhileWaiting ();
 	TrackerAfterStop ();
 	fs::remove_all (g_Dir);
 	return 0;

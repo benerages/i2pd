@@ -134,7 +134,7 @@ namespace torrents
 			ReadTorrentFiles ();
 			// .magnet files after
 			for (const auto& it: std::filesystem::directory_iterator (m_TorrentsDir))
-				if (std::filesystem::is_regular_file (it.status()) && it.path ().extension () == ".magnet")
+				if (std::filesystem::is_regular_file (it.status()) && it.path ().extension () == ".magnet" && !IsContent (it.path ()))
 					ReadMagnetFile (it.path ());
 			if (m_WaitingTorrents.empty ())
 				m_StartupTime = 0; // nothing to delay
@@ -247,32 +247,50 @@ namespace torrents
 		return std::regex_search (name, hash);
 	}
 
+	// named by us. Otherwise somebody has put it there
+	static bool IsOwnTorrentFile (const std::filesystem::path& torrentFilePath, const Torrent& torrent)
+	{
+		auto stem = torrentFilePath.stem ();
+		return stem == std::filesystem::path (torrent.GetName ()) || stem == std::filesystem::path (GetUniqueName (torrent)) ||
+			stem == std::filesystem::path (torrent.GetInfoHash ().ToHexString ());
+	}
+
 	void TorrentsTunnel::ReadTorrentFiles ()
 	{
-		std::map<std::filesystem::path, std::shared_ptr<Torrent> > torrents; // same order each time
+		std::set<std::filesystem::path> paths; // same order each time
 		for (const auto& it: std::filesystem::directory_iterator (m_TorrentsDir))
 			if (std::filesystem::is_regular_file (it.status()) && it.path ().extension () == ".torrent")
-				torrents.emplace (it.path (), LoadTorrentFile (it.path ()));
-		// content of another torrent from earlier versions, whoever made it must not add torrents
-		std::list<std::filesystem::path> contents;
-		for (const auto& [path, torrent]: torrents)
+				paths.insert (it.path ());
+		std::map<std::filesystem::path, std::shared_ptr<Torrent> > torrents;
+		for (auto it = paths.rbegin (); it != paths.rend (); it++) // x.torrent.torrent before x.torrent
 		{
-			auto torrentFilePath = path; torrentFilePath += ".torrent";
-			auto it = torrents.find (torrentFilePath);
-			if (it == torrents.end () || !it->second || !it->second->IsSingleFile () || path.filename () != std::filesystem::path (it->second->GetName ())) continue;
-			std::error_code ec;
-			if (std::filesystem::file_size (path, ec) == it->second->GetLength () && !ec)
+			// content of another torrent from earlier versions, whoever made it must not add torrents
+			auto torrentFilePath = *it; torrentFilePath += ".torrent";
+			auto it1 = torrents.find (torrentFilePath);
+			if (it1 != torrents.end () && it1->second->IsSingleFile () && it->filename () == std::filesystem::path (it1->second->GetName ()))
 			{
-				LogPrint (eLogInfo, "TorrentsTunnel: ", path, " is content of another torrent. Skipped");
-				contents.push_back (path);
+				std::error_code ec;
+				if (std::filesystem::file_size (*it, ec) == it1->second->GetLength () && !ec)
+				{
+					LogPrint (eLogInfo, "TorrentsTunnel: ", *it, " is content of another torrent. Skipped");
+					continue;
+				}
 			}
+			auto torrent = LoadTorrentFile (*it);
+			if (torrent) torrents.emplace (*it, torrent);
 		}
-		for (const auto& it: contents) torrents.erase (it);
-		// files we have named first, their data is there
+		// our own files first, their data is there
 		for (bool isOwn: { true, false })
 			for (const auto& [path, torrent]: torrents)
-				if (torrent && (path.stem () == std::filesystem::path (torrent->GetName ()) || path.stem () == std::filesystem::path (GetUniqueName (*torrent))) == isOwn)
+				if (IsOwnTorrentFile (path, *torrent) == isOwn)
 					AddTorrentFile (path, torrent);
+	}
+
+	bool TorrentsTunnel::IsContent (const std::filesystem::path& path) const
+	{
+		std::lock_guard<std::mutex> l(m_TorrentsMutex);
+		return std::any_of (m_Torrents.begin (), m_Torrents.end (), [&path](const auto& it)
+			{ return it.second->IsSingleFile () && it.second->GetFullPath () == path; });
 	}
 
 	std::shared_ptr<Torrent> TorrentsTunnel::LoadTorrentFile (const std::filesystem::path& torrentFilePath) const
@@ -314,15 +332,15 @@ namespace torrents
 			LogPrint (eLogInfo, "TorrentsTunnel: Torrent of ", torrentFilePath, " is there already. Skipped");
 			return;
 		}
-		auto uniqueName = std::filesystem::path (GetUniqueName (*torrent));
-		if (torrent->GetFullPath ().filename () == uniqueName && torrentFilePath.stem () != uniqueName)
+		auto newPath = torrent->GetFullPath (); newPath += ".torrent";
+		if (newPath != torrentFilePath)
 		{
-			// name is used by another one. Keep this path, whatever happens to the other one
-			auto newPath = torrent->GetFullPath (); newPath += ".torrent";
+			// put there by hand. Named like all others it keeps its path, and is deleted together with the torrent
 			std::error_code ec;
-			std::filesystem::rename (torrentFilePath, newPath, ec);
+			if (!std::filesystem::exists (newPath, ec) && !ec)
+				std::filesystem::rename (torrentFilePath, newPath, ec);
 			if (ec)
-				LogPrint (eLogError, "TorrentsTunnel: Can't rename ", torrentFilePath, " : ", ec.message ());
+				LogPrint (eLogWarning, "TorrentsTunnel: Can't rename ", torrentFilePath, " : ", ec.message ());
 		}
 		InitTorrentFiles (torrent);
 	}
@@ -348,10 +366,6 @@ namespace torrents
 		bool completed = true;
 		for (auto it: torrent->GetFiles ())
 		{
-			if (torrent->IsSingleFile ())
-				it->SetFullPath (torrent->GetFullPath ());
-			else
-				it->UpdateFullPath (torrent->GetFullPath ());
 			if (!it->IsPadding () && it->GetFileLength () && !std::filesystem::exists (it->GetFullFilePath ()))
 				completed = false;
 		}
@@ -416,8 +430,13 @@ namespace torrents
 	void TorrentsTunnel::ReadMagnetFile (const std::filesystem::path& magnetFilePath)
 	{
 		if (magnetFilePath.extension () != ".magnet" || !std::filesystem::exists (magnetFilePath)) return;
-		auto hexStr = magnetFilePath.stem ().string ().substr (0, 40);
+		auto hexStr = magnetFilePath.stem ().string ();
 		Torrent::InfoHash infoHash;
+		if (hexStr.size () != infoHash.size ()*2)
+		{
+			LogPrint (eLogInfo, "TorrentsTunnel: No info hash in filename ", magnetFilePath);
+			return;
+		}
 		try
 		{
 			boost::algorithm::unhex (hexStr.begin(), hexStr.end(), infoHash.begin());
@@ -490,7 +509,7 @@ namespace torrents
 				torrent->SaveTorrentResumeFile ();
 				LogPrint (eLogInfo, "TorrentsTunnel: Download complete ", torrent->GetFullPath ());
 
-				boost::asio::post (GetService (), [this, torrent]()
+				PostToService ([this, torrent]()
 					{
 						// inform trackers that we are done
 						if (!torrent->IsStopped ()) Announce (torrent, eTrackerAnnounceEventCompleted);
@@ -555,16 +574,12 @@ namespace torrents
 		}
 		bool stopped = IsStoppedWhenAdded (paused);
 		if (stopped) torrent->SetStopped (true);
-		auto added = InsertTorrent (torrent);
-		if (added.isNew)
-		{
-			PostToDisk ([this, torrent]()
-				{
-					SaveTorrentFile (torrent);
-					InitTorrentFiles (torrent);
-				});
-			TorrentAdded (torrent, stopped && paused);
-		}
+		auto added = InsertTorrent (torrent, {}, [this, torrent]()
+			{
+				SaveTorrentFile (torrent);
+				InitTorrentFiles (torrent);
+			});
+		if (added.isNew) TorrentAdded (torrent, stopped && paused);
 		return added;
 	}
 
@@ -655,8 +670,8 @@ namespace torrents
 			if (isInfoHashFound)
 			{
 				bool stopped = IsStoppedWhenAdded (paused);
-				auto added = AddMagnet (infoHash, name, announce, stopped);
-				if (added.isNew) MagnetAdded (added.torrent, stopped && paused);
+				auto added = AddMagnet (infoHash, name, announce, stopped, true);
+				if (added.isNew) TorrentAdded (added.torrent, stopped && paused);
 				return added;
 			}
 		}
@@ -664,43 +679,46 @@ namespace torrents
 	}
 
 	TorrentsTunnel::AddedTorrent TorrentsTunnel::AddMagnet (
-		const Torrent::InfoHash& infoHash, std::string_view name, std::string_view announce, bool stopped)
+		const Torrent::InfoHash& infoHash, std::string_view name, std::string_view announce, bool stopped, bool save)
 	{
 		auto torrent = std::make_shared<Torrent> (infoHash);
 		if (!announce.empty ()) torrent->SetAnnounce (announce);
 		torrent->SetName (name); // until we get the info
 		if (torrent->GetName ().empty ()) torrent->SetName (infoHash.ToHexString ()); // no name or not a usable one
 		if (stopped) torrent->SetStopped (true);
-		return InsertTorrent (torrent);
-	}
-
-	void TorrentsTunnel::MagnetAdded (std::shared_ptr<Torrent> torrent, bool isPaused)
-	{
-		TorrentAdded (torrent, isPaused);
-		PostToDisk ([this, torrent]()
-			{
-				SaveMagnetFile (torrent);
-			});
+		if (!save) return InsertTorrent (torrent);
+		return InsertTorrent (torrent, {}, [this, torrent]() { SaveMagnetFile (torrent); });
 	}
 
 	void TorrentsTunnel::PostToDisk (std::function<void ()> handler)
 	{
 		// files of removed torrents are deleted the same way
-		boost::asio::post (GetService (), [this, handler = std::move (handler)]() mutable
+		PostToService ([this, handler = std::move (handler)]()
 			{
-				boost::asio::post (GetDiskIOService (), std::move (handler));
+				boost::asio::post (GetDiskIOService (), handler);
+			});
+	}
+
+	void TorrentsTunnel::PostToService (std::function<void ()> handler)
+	{
+		// the thread belongs to the destination and goes on after we are stopped and deleted
+		boost::asio::post (GetService (), [tunnel = weak_from_this (), handler = std::move (handler)]()
+			{
+				auto s = tunnel.lock ();
+				if (s) handler ();
 			});
 	}
 
 	TorrentsTunnel::AddedTorrent TorrentsTunnel::AddInfoHash (const Torrent::InfoHash& infoHash, std::optional<bool> paused)
 	{
 		bool stopped = IsStoppedWhenAdded (paused);
-		auto added = AddMagnet (infoHash, infoHash.ToHexString (), "", stopped);
-		if (added.isNew) MagnetAdded (added.torrent, stopped && paused);
+		auto added = AddMagnet (infoHash, infoHash.ToHexString (), "", stopped, true);
+		if (added.isNew) TorrentAdded (added.torrent, stopped && paused);
 		return added;
 	}
 
-	TorrentsTunnel::AddedTorrent TorrentsTunnel::InsertTorrent (std::shared_ptr<Torrent> torrent, const std::filesystem::path& torrentFilePath)
+	TorrentsTunnel::AddedTorrent TorrentsTunnel::InsertTorrent (std::shared_ptr<Torrent> torrent,
+		const std::filesystem::path& torrentFilePath, std::function<void ()> save)
 	{
 		if (!torrent) return {};
 		std::lock_guard<std::mutex> l(m_TorrentsMutex);
@@ -713,16 +731,28 @@ namespace torrents
 		if (torrent->IsValid ()) SetTorrentPath (torrent, torrentFilePath); // otherwise a magnet, see UpdateTorrentInfo
 		if (!torrent->GetAnnounce ().empty ())
 			torrent->SetAnnounceTrackerID (AddTracker (torrent->GetAnnounce (), false)); // add announce to trackers
+		if (save) PostToDisk (std::move (save)); // locked, because it might be removed right after that
 		return { torrent, id, true };
 	}
 
 	void TorrentsTunnel::SetTorrentPath (std::shared_ptr<Torrent> torrent, const std::filesystem::path& torrentFilePath)
 	{
-		std::string name (torrent->GetName ()), uniqueName = GetUniqueName (*torrent);
-		bool isNew = torrentFilePath.empty ();
-		if ((isNew ? IsOwnFileName (name) || IsUniqueName (name) : torrentFilePath.stem () == std::filesystem::path (uniqueName)) || IsNameUsed (name, *torrent, isNew))
-			name = uniqueName;
+		std::string name (torrent->GetName ());
+		bool isNew = torrentFilePath.empty () || !IsOwnTorrentFile (torrentFilePath, *torrent);
+		if (!isNew) name = torrentFilePath.stem ().string ();
+		if ((isNew && (IsOwnFileName (name) || IsUniqueName (name) || name.size () > MAX_UNIQUE_NAME_LENGTH)) || IsNameUsed (name, *torrent, isNew))
+		{
+			name = GetUniqueName (*torrent);
+			if (IsNameUsed (name, *torrent, isNew)) name = torrent->GetInfoHash ().ToHexString ();
+		}
 		torrent->SetFullPath (m_TorrentsDir/std::filesystem::path (name));
+		for (auto it: torrent->GetFiles ())
+		{
+			if (torrent->IsSingleFile ())
+				it->SetFullPath (torrent->GetFullPath ());
+			else
+				it->UpdateFullPath (torrent->GetFullPath ());
+		}
 	}
 
 	bool TorrentsTunnel::IsNameUsed (const std::string& name, const Torrent& torrent, bool isNew) const
@@ -755,7 +785,7 @@ namespace torrents
 			if (!torrent) return false;
 			m_Torrents.erase (torrent->GetInfoHash ());
 			// locked, because its name is free now. See PostToDisk
-			boost::asio::post (GetService (), [this, torrent, deleteFiles]()
+			PostToService ([this, torrent, deleteFiles]()
 				{
 					RemoveTorrent (torrent, deleteFiles);
 				});
@@ -774,7 +804,7 @@ namespace torrents
 				auto torrent = it.second.lock ();
 				return !torrent || std::find (torrentsToRemove.begin (), torrentsToRemove.end (), torrent) != torrentsToRemove.end ();
 			});
-		boost::asio::post (GetService (), [this, torrentsToRemove = std::move (torrentsToRemove), deleteFiles]()
+		PostToService ([this, torrentsToRemove = std::move (torrentsToRemove), deleteFiles]()
 		{
 			for (auto it: torrentsToRemove)
 				RemoveTorrent (it, deleteFiles, torrentsToRemove.size ());
@@ -882,7 +912,7 @@ namespace torrents
 			torrent = it->second.lock ();
 			if (!torrent) return false;
 		}
-		boost::asio::post (GetService (), [this, torrent]()
+		PostToService ([this, torrent]()
 			{
 				CancelVerification (torrent);
 				StopTorrent (torrent);
@@ -915,7 +945,7 @@ namespace torrents
 	void TorrentsTunnel::StopTorrents (const std::vector<int>& ids)
 	{
 		auto torrentsToStop = FindTorrents (ids);
-		boost::asio::post (GetService (), [this, torrentsToStop = std::move (torrentsToStop)]()
+		PostToService ([this, torrentsToStop = std::move (torrentsToStop)]()
 		{
 			for (auto it: torrentsToStop)
 			{
@@ -936,7 +966,7 @@ namespace torrents
 			torrent = it->second.lock ();
 			if (!torrent) return false;
 		}
-		boost::asio::post (GetService (), [this, torrent]()
+		PostToService ([this, torrent]()
 			{
 				SetStoppedByHand ({ torrent }, false);
 				StartTorrent (torrent);
@@ -972,7 +1002,7 @@ namespace torrents
 
 	void TorrentsTunnel::TorrentAdded (std::shared_ptr<Torrent> torrent, bool isPaused)
 	{
-		boost::asio::post (GetService (), [this, torrent, isPaused]
+		PostToService ([this, torrent, isPaused]
 			{
 				// not started because of settings only is the same as at start of i2pd
 				SetStoppedByHand ({ torrent }, isPaused || (torrent->IsStopped () && IsFlagSet (KEY_AUTO_START, true)));
@@ -1036,7 +1066,7 @@ namespace torrents
 	void TorrentsTunnel::StartTorrents (const std::vector<int>& ids)
 	{
 		auto torrentsToStart = FindTorrents (ids);
-		boost::asio::post (GetService (), [this, torrentsToStart = std::move (torrentsToStart)]()
+		PostToService ([this, torrentsToStart = std::move (torrentsToStart)]()
 		{
 			SetStoppedByHand (torrentsToStart, false);
 			for (auto it: torrentsToStart)
@@ -1061,7 +1091,7 @@ namespace torrents
 			torrent = it->second.lock ();
 			if (!torrent) return false;
 		}
-		boost::asio::post (GetService (), [this, torrent, numTorrents]()
+		PostToService ([this, torrent, numTorrents]()
 		{
 			{
 				std::lock_guard<std::mutex> l(m_VerificationMutex);
@@ -1084,7 +1114,7 @@ namespace torrents
 			torrent = it->second.lock ();
 		}
 		if (!torrent || torrent->IsStopped ()) return false;
-		boost::asio::post (GetService (), [this, torrent]()
+		PostToService ([this, torrent]()
 			{
 				if (!torrent->IsStopped ()) Announce (torrent, eTrackerAnnounceEventNone);
 			});
@@ -1094,7 +1124,7 @@ namespace torrents
 	void TorrentsTunnel::ReannounceTorrents (const std::vector<int>& ids)
 	{
 		auto torrentsToReannounce = FindTorrents (ids);
-		boost::asio::post (GetService (), [this, torrentsToReannounce = std::move (torrentsToReannounce)]()
+		PostToService ([this, torrentsToReannounce = std::move (torrentsToReannounce)]()
 		{
 			for (auto it: torrentsToReannounce)
 				if (!it->IsStopped ()) Announce (it, eTrackerAnnounceEventNone, torrentsToReannounce.size ());
@@ -1110,14 +1140,12 @@ namespace torrents
 			LogPrint (eLogError, "TorrentsTunnel: Rejecting invalid torrent metadata");
 			return;
 		}
-		{
-			std::lock_guard<std::mutex> l(m_TorrentsMutex);
-			auto it = m_Torrents.find (torrent->GetInfoHash ());
-			if (it == m_Torrents.end () || it->second != torrent) return; // removed meanwhile, its files are deleted before ours
-			SetTorrentPath (torrent);
-		}
 		if (torrent->IsPrivate ()) PrivateChanged (torrent); // we didn't know that
-		PostToDisk ([this, torrent]()
+		std::lock_guard<std::mutex> l(m_TorrentsMutex);
+		auto it = m_Torrents.find (torrent->GetInfoHash ());
+		if (it == m_Torrents.end () || it->second != torrent) return; // removed meanwhile
+		SetTorrentPath (torrent);
+		PostToDisk ([this, torrent]() // locked, because it might be removed right after that
 			{
 				SaveTorrentFile (torrent);
 				InitTorrentFiles (torrent);
@@ -1779,7 +1807,7 @@ namespace torrents
 
 	void TorrentsTunnel::SendDHTPingQuery (const i2p::data::IdentHash& toIdent, uint16_t toPort)
 	{
-		boost::asio::post (GetService (), [this, toIdent, toPort]()
+		PostToService ([this, toIdent, toPort]()
 			{
 				if (m_DHT) m_DHT->SendPingQuery (toIdent, toPort);
 			});
@@ -1924,7 +1952,7 @@ namespace torrents
 			StopDHT ();
 		if (m_Settings->AreTrackersChanged () || m_AreTrackersFromSettings)
 			ApplyTrackers ();
-		boost::asio::post (GetService (), [this, tunnel = weak_from_this ()]()
+		PostToService ([this, tunnel = weak_from_this ()]()
 			{
 				auto s = tunnel.lock ();
 				if (!s) return;
@@ -1933,7 +1961,7 @@ namespace torrents
 			});
 		bool areFilesReadable = m_Settings->GetFlag (KEY_FILES_READABLE);
 		if (m_AreFilesReadable.exchange (areFilesReadable) != areFilesReadable) // otherwise permissions are not our business
-			boost::asio::post (GetService (), [this, tunnel = weak_from_this ()]() // files of a magnet are set there
+			PostToService ([this, tunnel = weak_from_this ()]() // files of a magnet are set there
 				{
 					auto s = tunnel.lock ();
 					if (!s) return;
@@ -1964,7 +1992,7 @@ namespace torrents
 
 	void TorrentsTunnel::StartDHT ()
 	{
-		boost::asio::post (GetService (), [this, tunnel = weak_from_this ()]()
+		PostToService ([this, tunnel = weak_from_this ()]()
 		{
 			auto s = tunnel.lock ();
 			if (s && !m_DHT && !m_IsStopped)
@@ -1978,7 +2006,7 @@ namespace torrents
 
 	void TorrentsTunnel::StopDHT ()
 	{
-		boost::asio::post (GetService (), [this, tunnel = weak_from_this ()]()
+		PostToService ([this, tunnel = weak_from_this ()]()
 		{
 			auto s = tunnel.lock ();
 			if (s && m_DHT)
