@@ -84,6 +84,10 @@ set(test-reseed-cancel_SRCS
   test-reseed-cancel.cpp
 )
 
+set(test-streaming_SRCS
+  test-streaming.cpp
+)
+
 set(test-torrent-files_SRCS
   test-torrent-files.cpp
 )
@@ -116,6 +120,7 @@ add_executable(test-aes ${test-aes_SRCS})
 add_executable(test-http-client-address ${test-http-client-address_SRCS})
 add_executable(test-ntcp2-routerinfo ${test-ntcp2-routerinfo_SRCS})
 add_executable(test-reseed-cancel ${test-reseed-cancel_SRCS})
+add_executable(test-streaming ${test-streaming_SRCS})
 add_executable(test-torrent-files ${test-torrent-files_SRCS})
 target_include_directories(test-torrent-files PRIVATE ../libi2pd_client)
 add_executable(test-torrents-verify ${test-torrents-verify_SRCS})
@@ -128,6 +133,7 @@ target_compile_options(test-torrents-verify PRIVATE -fno-access-control)
 target_compile_options(test-torrents-settings PRIVATE -fno-access-control)
 target_compile_options(test-torrents-limits PRIVATE -fno-access-control)
 target_compile_options(test-ntcp2-routerinfo PRIVATE -fno-access-control)
+target_compile_options(test-streaming PRIVATE -fno-access-control)
 
 set(LIBS
   libi2pd
@@ -156,6 +162,7 @@ target_link_libraries(test-aes ${LIBS})
 target_link_libraries(test-http-client-address ${LIBS})
 target_link_libraries(test-ntcp2-routerinfo ${LIBS})
 target_link_libraries(test-reseed-cancel ${LIBS})
+target_link_libraries(test-streaming ${LIBS})
 target_link_libraries(test-torrent-files libi2pdclient libi2pdlang ${LIBS})
 target_link_libraries(test-torrents-verify libi2pdclient libi2pdlang ${LIBS})
 target_link_libraries(test-torrents-settings libi2pdclient libi2pdlang ${LIBS})
@@ -177,6 +184,7 @@ add_test(test-aes ${TEST_PATH}/test-aes)
 add_test(test-http-client-address ${TEST_PATH}/test-http-client-address)
 add_test(test-ntcp2-routerinfo ${TEST_PATH}/test-ntcp2-routerinfo)
 add_test(test-reseed-cancel ${TEST_PATH}/test-reseed-cancel)
+add_test(test-streaming ${TEST_PATH}/test-streaming)
 add_test(test-torrent-files ${TEST_PATH}/test-torrent-files)
 add_test(test-torrents-verify ${TEST_PATH}/test-torrents-verify)
 add_test(test-torrents-settings ${TEST_PATH}/test-torrents-settings)

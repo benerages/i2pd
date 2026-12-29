@@ -231,6 +231,33 @@ test("add magnet links and info hashes", async () => {
     });
 });
 
+test("says if a torrent is in the list already", async () => {
+    const known = "d".repeat(40), known2 = "e".repeat(40);
+    await list({}, async page => {
+        await page.route("**/rpc", (route, request) => {
+            const { method, arguments: a } = request.postDataJSON();
+            return method === "torrent-add" && ([known, known2].includes(a.filename) || a.metainfo)
+                ? route.fulfill({ json: { result: "success", arguments: { "torrent-duplicate": { id: 1, name: "alpha", hashString: a.filename } } } }) : route.fallback();
+        });
+        const add = async (text, message) => {
+            await page.click("#btn-add");
+            await page.fill("#magnet-input", text);
+            await page.click("#add-submit");
+            await page.waitForFunction(m => [...document.querySelectorAll("#toast-stack > *")].some(t => t.textContent.includes(m)), message);
+            await page.waitForSelector("#add-panel", { state: "hidden" });
+        };
+        await add(known, "Torrent is in the list already");
+        assert.doesNotMatch(await page.textContent("#toast-stack"), /added/);
+        await add(`${known}\n${known2}`, "2 torrents are in the list already");
+        await add(`${known}\n${"a".repeat(40)}`, "Torrent added");
+        await page.waitForFunction(() => !document.querySelector("#toast-stack > *"), null, { timeout: 15000 });
+        await page.setInputFiles("#file-input", [{ name: "x.torrent", mimeType: "application/x-bittorrent", buffer: Buffer.from("d4:infoe") }]);
+        await page.waitForSelector("#toast-stack > *");
+        assert.match(await page.textContent("#toast-stack"), /^Torrent is in the list already$/);
+        assert.equal(await page.$$eval(".torrent-row", r => r.length), 4);
+    });
+});
+
 test("magnet links with spaces in the name stay in one piece", async () => {
     const xt = c => `magnet:?xt=urn:btih:${c.repeat(40)}`, tr = "&tr=http://tracker2.postman.i2p/announce.php";
     const add = async text => {

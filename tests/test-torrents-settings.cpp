@@ -577,7 +577,7 @@ static void OwnTracker ()
 			for (auto& it: tunnel.m_Trackers)
 				std::get<3>(it) = std::numeric_limits<uint64_t>::max (); // connection is pending, nothing is sent
 		});
-	auto torrent = tunnel.AddTorrent (TorrentFileWith ("udp://" + A + ":6969/")).first;
+	auto torrent = tunnel.AddTorrent (TorrentFileWith ("udp://" + A + ":6969/")).torrent;
 	CHECK (torrent && torrent->GetAnnounceTrackerID () == own);
 	auto request = [&](int id) { return inService ([&, id]() { return tunnel.RequestTracker (id, torrent, eTrackerAnnounceEventNone); }); };
 	auto numTrackers = [&rpc]()
@@ -627,7 +627,7 @@ static void PrivateTracker ()
 	CHECK (Make (dir).GetTrackers ()[0].isPrivate && !Make (dir).GetTrackers ()[0].open && !Make (dir).GetTrackers ()[1].isPrivate);
 	CHECK (t.settings->Get ().at ("values").at ("trackers").at (0).at ("type") == "private");
 	CHECK (t.Common () == (std::set<std::string> { "http://" + B + "/announce" }));
-	auto torrent = t.tunnel->AddTorrent (TorrentFileWith ("http://" + A + "/announce")).first;
+	auto torrent = t.tunnel->AddTorrent (TorrentFileWith ("http://" + A + "/announce")).torrent;
 	auto used = [&]()
 		{
 			std::string ids;
@@ -646,7 +646,7 @@ static void PrivateTracker ()
 	// names are the same in upper case
 	Tunnel other (NewDir ());
 	other.Set (Tracker ("http://tracker.i2p/a", "", "T", "private"));
-	auto upper = other.tunnel->AddTorrent (TorrentFileWith ("http://Tracker.I2P/a")).first;
+	auto upper = other.tunnel->AddTorrent (TorrentFileWith ("http://Tracker.I2P/a")).torrent;
 	CHECK (upper && other.tunnel->IsPrivate (*upper));
 	CHECK (other.tunnel->AddTracker ("http://tracker.i2p/a", false) == other.tunnel->AddTracker ("http://Tracker.i2p/a", false));
 	int id = other.tunnel->AddTracker ("http://tracker.i2p/a", false);
@@ -968,15 +968,42 @@ struct Running: public RPC
 			boost::asio::post (tunnel->GetDiskIOService (), boost::asio::use_future ([]() {})).get ();
 		}
 	}
-	int Add (const std::string& name, std::string_view more = "")
+	static std::string Info (const std::string& name, char piece, bool isFolder = false)
 	{
-		std::string content = "d4:infod6:lengthi16384e4:name" + std::to_string (name.size ()) + ":" + name +
-			"12:piece lengthi16384e6:pieces20:" + std::string (20, name[0]) + "ee", base64 (4*content.size (), 0);
+		return std::string ("d") + (isFolder ? "5:filesld6:lengthi16384e4:pathl1:feee" : "6:lengthi16384e") + "4:name" + std::to_string (name.size ()) + ":" + name +
+			"12:piece lengthi16384e6:pieces20:" + std::string (20, piece) + "e";
+	}
+	json::object AddInfo (const std::string& info, std::string_view more = "")
+	{
+		std::string content = "d4:info" + info + "e", base64 (4*content.size (), 0);
 		base64.resize (boost::beast::detail::base64::encode (base64.data (), content.data (), content.size ()));
 		auto response = Call ("torrent-add", "{\"metainfo\":\"" + base64 + "\"" + std::string (more) + "}");
 		CHECK (response.at ("result") == "success");
 		Sync ();
-		return response.at ("arguments").at ("torrent-added").at ("id").as_int64 ();
+		return response.at ("arguments").as_object ();
+	}
+	int Add (const std::string& name, std::string_view more = "")
+	{
+		return AddInfo (Info (name, name[0]), more).at ("torrent-added").at ("id").as_int64 ();
+	}
+	std::shared_ptr<Torrent> Find (const std::string& name, char piece)
+	{
+		for (const auto& it: tunnel->GetTorrents ())
+			if (it->GetName () == name && std::string ((const char *)it->GetInfo ().data (), it->GetInfo ().size ()).find (std::string (20, piece)) != std::string::npos)
+				return it;
+		return nullptr;
+	}
+	std::string PathOf (const std::string& name, char piece) // in the data directory
+	{
+		auto torrent = Find (name, piece);
+		if (!torrent) return "not found";
+		return torrent->GetFullPath ().lexically_relative (tunnel->GetTorrentsDir ()).string ();
+	}
+	void Remove (const std::string& name, char piece, bool withFiles)
+	{
+		CHECK (Ok ("torrent-remove", "{\"ids\":[" + std::to_string (tunnel->FindTorrentID (Find (name, piece))) +
+			"],\"delete-local-data\":" + (withFiles ? "true" : "false") + "}"));
+		Sync ();
 	}
 	void Do (std::string_view method, const std::string& name)
 	{
@@ -995,6 +1022,275 @@ struct Running: public RPC
 		return all;
 	}
 };
+
+// torrents never share files, whatever their names are
+static void SameNames ()
+{
+	auto dir = NewDir (), data = dir / "downloads";
+	auto create = [&](const std::string& name) { fs::create_directories ((data / name).parent_path ()); std::ofstream (data / name) << "data"; };
+	std::string b, f;
+	{
+		Running r (dir);
+		r.AddInfo (r.Info ("movie.mkv", 'a'));
+		r.AddInfo (r.Info ("movie.mkv", 'b'));
+		r.AddInfo (r.Info ("season 1.2", 'e', true));
+		r.AddInfo (r.Info ("season 1.2", 'f', true));
+		CHECK (r.PathOf ("movie.mkv", 'a') == "movie.mkv" && r.PathOf ("season 1.2", 'e') == "season 1.2");
+		b = r.PathOf ("movie.mkv", 'b'); f = r.PathOf ("season 1.2", 'f');
+		CHECK (b == "movie [" + r.Find ("movie.mkv", 'b')->GetInfoHash ().ToHexString ().substr (0, 16) + "].mkv");
+		CHECK (f == "season 1.2 [" + r.Find ("season 1.2", 'f')->GetInfoHash ().ToHexString ().substr (0, 16) + "]");
+		CHECK (r.Find ("season 1.2", 'f')->GetFiles ().front ()->GetFullFilePath () == data / f / "f");
+		CHECK (r.Find ("movie.mkv", 'b')->GetFiles ().front ()->GetFullFilePath () == data / b);
+		create ("movie.mkv.part"); create (b + ".part"); create ("season 1.2/f.part"); create (f + "/f.part");
+	}
+	{
+		Running r (dir); // the same after restart
+		CHECK (r.tunnel->GetTorrents ().size () == 4);
+		CHECK (r.PathOf ("movie.mkv", 'a') == "movie.mkv" && r.PathOf ("movie.mkv", 'b') == b);
+		CHECK (r.PathOf ("season 1.2", 'e') == "season 1.2" && r.PathOf ("season 1.2", 'f') == f);
+		r.Remove ("movie.mkv", 'b', true);
+		CHECK (fs::exists (data / "movie.mkv.part") && fs::exists (data / "movie.mkv.torrent"));
+		CHECK (!fs::exists (data / (b + ".part")) && !fs::exists (data / (b + ".torrent")));
+		r.Remove ("season 1.2", 'e', true);
+		CHECK (!fs::exists (data / "season 1.2") && fs::exists (data / f / "f.part"));
+	}
+	{
+		Running r (dir); // stays there, also if the name is free now
+		CHECK (r.tunnel->GetTorrents ().size () == 2 && r.PathOf ("season 1.2", 'f') == f);
+	}
+}
+
+// the name of a magnet link's torrent comes from its peers
+static void SameNameOfMagnet ()
+{
+	Running r (NewDir ());
+	r.AddInfo (r.Info ("m", 'a'));
+	auto info = r.Info ("m", 'b');
+	Torrent::InfoHash infoHash;
+	SHA1 ((const uint8_t *)info.data (), info.size (), infoHash.data ());
+	auto torrent = r.tunnel->AddInfoHash (infoHash).torrent;
+	r.Sync ();
+	r.InService ([&]()
+		{
+			torrent->m_Info.assign (info.begin (), info.end ());
+			r.tunnel->UpdateTorrentInfo (torrent);
+		});
+	r.Sync ();
+	CHECK (r.PathOf ("m", 'a') == "m" && r.PathOf ("m", 'b') == "m [" + infoHash.ToHexString ().substr (0, 16) + "]");
+	CHECK (fs::exists (r.tunnel->GetTorrentsDir () / "m.torrent") && fs::exists (r.tunnel->GetTorrentsDir () / (r.PathOf ("m", 'b') + ".torrent")));
+}
+
+// i2pd's own files are next to the content
+static void NamesOfOwnFiles ()
+{
+	auto dir = NewDir (), data = dir / "downloads";
+	{
+		Running r (dir);
+		for (std::string name: { "x.torrent", "x.TORRENT", "x.magnet", "x.resume", "x.part" })
+		{
+			r.AddInfo (r.Info (name, 'a'));
+			auto hash = r.Find (name, 'a')->GetInfoHash ().ToHexString ().substr (0, 16);
+			CHECK (r.PathOf (name, 'a') == name + " [" + hash + "]");
+			std::ofstream (data / r.PathOf (name, 'a')) << "d4:info" + r.Info ("evil", 'e') + "e";
+		}
+		r.AddInfo (r.Info ("x", 'a'));
+		CHECK (r.PathOf ("x", 'a') == "x");
+		// name which another one could get
+		r.AddInfo (r.Info ("x [0123456789ABCDEF].mkv", 'a'));
+		CHECK (r.PathOf ("x [0123456789ABCDEF].mkv", 'a').size () == 43);
+		// too long with the hash
+		std::string name (240, 'l');
+		r.AddInfo (r.Info (name, 'a')); r.AddInfo (r.Info (name, 'b'));
+		CHECK (r.PathOf (name, 'a') == name && r.PathOf (name, 'b') == r.Find (name, 'b')->GetInfoHash ().ToHexString ());
+	}
+	{
+		Running r (dir);
+		CHECK (r.PathOf (std::string (240, 'l'), 'b').size () == 40);
+		CHECK (r.tunnel->GetTorrents ().size () == 9 && !r.Find ("evil", 'e'));
+	}
+	// from earlier versions
+	auto dir1 = NewDir (); data = dir1 / "downloads";
+	auto content = "d4:info" + Running::Info ("evil", 'e') + "e";
+	auto length = std::to_string (content.size ());
+	std::ofstream (data / "y.torrent") << content;
+	std::ofstream (data / "y.torrent.torrent") << "d4:infod6:lengthi" + length + "e4:name9:y.torrent12:piece lengthi16384e6:pieces20:" + std::string (20, 'y') + "ee";
+	{
+		Running r (dir1);
+		CHECK (r.tunnel->GetTorrents ().size () == 1 && r.PathOf ("y.torrent", 'y') == "y.torrent"); // its data is there
+		r.AddInfo (r.Info ("y", 'z'));
+		CHECK (r.PathOf ("y", 'z').starts_with ("y ["));
+		CHECK (Read (data / "y.torrent") == content);
+	}
+}
+
+// put there by hand, with any name
+static void SameNamesInDataDirectory ()
+{
+	auto dir = NewDir (), data = dir / "downloads";
+	for (char it: { 'a', 'b', 'c' })
+		std::ofstream (data / (std::string (1, it) + ".torrent")) << "d4:info" + Running::Info ("c", it) + "e";
+	std::string a;
+	{
+		Running r (dir);
+		CHECK (r.tunnel->GetTorrents ().size () == 3 && r.PathOf ("c", 'c') == "c"); // its file is named like that
+		a = r.PathOf ("c", 'a');
+		CHECK (a.starts_with ("c [") && r.PathOf ("c", 'b').starts_with ("c [") && r.PathOf ("c", 'b') != a);
+		r.Remove ("c", 'c', false);
+		r.Remove ("c", 'b', false);
+	}
+	Running r (dir);
+	CHECK (r.tunnel->GetTorrents ().size () == 1 && r.PathOf ("c", 'a') == a);
+}
+
+// names on disk are safe there as well, and removed ones don't come back
+static void FilesPutByHand ()
+{
+	auto dir = NewDir (), data = dir / "downloads";
+	auto put = [&](const std::string& file, const std::string& name, char piece)
+		{ std::ofstream (data / file) << "d4:info" + Running::Info (name, piece) + "e"; };
+	// from earlier versions, together with its content
+	auto content = "d4:info" + Running::Info ("evil", 'e') + "e";
+	std::ofstream (data / "x.torrent") << content;
+	std::ofstream (data / "x.torrent.torrent") << "d4:infod6:lengthi" + std::to_string (content.size ()) + "e4:name9:x.torrent12:piece lengthi16384e6:pieces20:" + std::string (20, 'x') + "ee";
+	put ("1.torrent", "evil.torrent", 'a');
+	put ("2.torrent", "movie [0123456789ABCDEF].mkv", 'a');
+	put ("3.torrent", "x", 'a');
+	put ("4.torrent", "free", 'a');
+	put ("5.torrent", "damaged", 'a');
+	std::ofstream (data / "damaged.torrent") << "d4:inf";
+	{
+		Running r (dir);
+		CHECK (r.tunnel->GetTorrents ().size () == 6);
+		CHECK (r.PathOf ("damaged", 'a').starts_with ("damaged [") && !fs::exists (data / "5.torrent"));
+		r.Remove ("damaged", 'a', false);
+		CHECK (Read (data / "damaged.torrent") == "d4:inf");
+		CHECK (r.PathOf ("evil.torrent", 'a').starts_with ("evil.torrent ["));
+		CHECK (r.PathOf ("movie [0123456789ABCDEF].mkv", 'a').starts_with ("movie [0123456789ABCDEF] ["));
+		CHECK (r.PathOf ("x.torrent", 'x') == "x.torrent" && r.PathOf ("x", 'a').starts_with ("x ["));
+		CHECK (r.PathOf ("free", 'a') == "free" && fs::exists (data / "free.torrent") && !fs::exists (data / "4.torrent"));
+		r.Remove ("x", 'a', false);
+		CHECK (Read (data / "x.torrent") == content);
+		r.Remove ("free", 'a', false);
+	}
+	put ("0.torrent", "evil.torrent", 'b'); // comes first
+	std::string path;
+	{
+		Running r (dir);
+		CHECK (r.tunnel->GetTorrents ().size () == 4 && !r.Find ("free", 'a') && !r.Find ("x", 'a'));
+		path = r.PathOf ("evil.torrent", 'a');
+	}
+	Running r (dir);
+	CHECK (r.PathOf ("evil.torrent", 'a') == path && r.PathOf ("evil.torrent", 'b') != path);
+}
+
+static void MagnetFiles ()
+{
+	auto dir = NewDir (), data = dir / "downloads";
+	std::string hash (40, 'a'), magnet = "dn=evil\ntr=http://evil.i2p/a\n";
+	std::ofstream (data / (hash + ".magnet")) << magnet; // content of a torrent from earlier versions
+	std::ofstream (data / (hash + ".magnet.torrent")) << "d4:infod6:lengthi" + std::to_string (magnet.size ()) + "e4:name47:" + hash +
+		".magnet12:piece lengthi16384e6:pieces20:" + std::string (20, 'm') + "ee";
+	for (const auto& name: { std::string ("deadbeef"), std::string (40, 'b') + "cc", std::string (40, 'z') })
+		std::ofstream (data / (name + ".magnet")) << magnet;
+	std::ofstream (data / (std::string (40, 'c') + ".magnet")) << "dn=good\n";
+	Running r (dir);
+	CHECK (r.tunnel->GetTorrents ().size () == 2 && r.Find (hash + ".magnet", 'm'));
+}
+
+// somebody has the name on disk which would be ours
+static void UniqueNameIsUsed ()
+{
+	auto dir = NewDir (), data = dir / "downloads";
+	auto info = Running::Info ("movie.mkv", 'b');
+	Torrent::InfoHash infoHash;
+	SHA1 ((const uint8_t *)info.data (), info.size (), infoHash.data ());
+	auto hash = infoHash.ToHexString (), used = "movie [" + hash.substr (0, 16) + "].mkv";
+	std::ofstream (data / (used + ".torrent")) << "d4:info" + Running::Info (used, 'u') + "e";
+	{
+		Running r (dir);
+		r.AddInfo (r.Info ("movie.mkv", 'a'));
+		r.AddInfo (info);
+		CHECK (r.PathOf (used, 'u') == used && r.PathOf ("movie.mkv", 'b') == hash);
+	}
+	Running r (dir);
+	CHECK (r.PathOf (used, 'u') == used && r.PathOf ("movie.mkv", 'b') == hash && r.PathOf ("movie.mkv", 'a') == "movie.mkv");
+}
+
+// a magnet's info arrives at the same time as it's removed
+static void InfoOfRemoved ()
+{
+	Running r (NewDir ());
+	auto info = r.Info ("m", 'b');
+	Torrent::InfoHash infoHash;
+	SHA1 ((const uint8_t *)info.data (), info.size (), infoHash.data ());
+	auto torrent = r.tunnel->AddInfoHash (infoHash).torrent;
+	r.Sync ();
+	r.InService ([&]()
+		{
+			r.tunnel->RemoveTorrent (r.tunnel->FindTorrentID (torrent), true);
+			torrent->m_Info.assign (info.begin (), info.end ());
+			r.tunnel->UpdateTorrentInfo (torrent);
+		});
+	r.Sync ();
+	CHECK (fs::is_empty (r.tunnel->GetTorrentsDir ()));
+}
+
+// paths are known at once, not when the disk thread has time
+static void PathsOfFiles ()
+{
+	Running r (NewDir ());
+	std::promise<void> done;
+	boost::asio::post (r.tunnel->GetDiskIOService (), [&done]() { done.get_future ().wait (); });
+	r.tunnel->AddTorrent ("d4:info" + r.Info ("folder", 'a', true) + "e");
+	std::string name (240, 'n');
+	name += "123456789"; // name.torrent is too long
+	r.tunnel->AddTorrent ("d4:info" + r.Info (name, 'a') + "e");
+	auto torrents = r.Call ("torrent-get", R"({"fields":["name","files"]})").at ("arguments").at ("torrents").as_array ();
+	done.set_value ();
+	for (const auto& it: torrents)
+		CHECK (it.at ("name").as_string () == std::string_view (name) || it.at ("files").at (0).at ("name") == "folder/f");
+	r.Sync ();
+	CHECK (r.PathOf (name, 'a').size () == 40 && fs::exists (r.tunnel->GetTorrentsDir () / (r.PathOf (name, 'a') + ".torrent")));
+}
+
+// what is removed must not take away what is added right after it
+static void RemovedAndAdded ()
+{
+	Running r (NewDir ());
+	auto data = r.tunnel->GetTorrentsDir ();
+	r.AddInfo (r.Info ("x", 'a'));
+	std::promise<void> done;
+	boost::asio::post (r.service, [&done]() { done.get_future ().wait (); });
+	r.tunnel->RemoveTorrent (r.tunnel->FindTorrentID (r.Find ("x", 'a')), true);
+	r.tunnel->AddTorrent ("d4:info" + r.Info ("x", 'b') + "e");
+	std::this_thread::sleep_for (std::chrono::milliseconds (100));
+	done.set_value ();
+	r.Sync ();
+	CHECK (r.PathOf ("x", 'b') == "x" && fs::exists (data / "x.torrent"));
+	CHECK (Read (data / "x.torrent").find (std::string (20, 'b')) != std::string::npos);
+}
+
+static void Duplicates ()
+{
+	Running r (NewDir ());
+	auto first = r.AddInfo (r.Info ("x", 'a'));
+	CHECK (first.contains ("torrent-added") && !first.contains ("torrent-duplicate"));
+	std::string hash (first.at ("torrent-added").at ("hashString").as_string ());
+	auto check = [&](const json::object& response)
+		{
+			CHECK (!response.contains ("torrent-added") && response.at ("torrent-duplicate").at ("id") == first.at ("torrent-added").at ("id"));
+			CHECK (response.at ("torrent-duplicate").at ("name") == "x");
+		};
+	check (r.AddInfo (r.Info ("x", 'a')));
+	for (const auto& link: { hash, "magnet:?xt=urn:btih:" + hash + "&dn=y" })
+	{
+		auto response = r.Call ("torrent-add", json::serialize (json::object {{ "filename", link }}));
+		CHECK (response.at ("result") == "success");
+		check (response.at ("arguments").as_object ());
+	}
+	auto other = r.Call ("torrent-add", json::serialize (json::object {{ "filename", std::string (40, 'd') }}));
+	CHECK (other.at ("arguments").as_object ().contains ("torrent-added"));
+}
 
 static void StoppedByHand ()
 {
@@ -1279,6 +1575,17 @@ int main ()
 	RPCTransmission ();
 	RPCWithoutPassword ();
 	MissingDataDirectory ();
+	SameNames ();
+	SameNameOfMagnet ();
+	NamesOfOwnFiles ();
+	SameNamesInDataDirectory ();
+	FilesPutByHand ();
+	MagnetFiles ();
+	UniqueNameIsUsed ();
+	InfoOfRemoved ();
+	PathsOfFiles ();
+	RemovedAndAdded ();
+	Duplicates ();
 	StoppedByHand ();
 	AutoStartOff ();
 	StartAddedOnly ();

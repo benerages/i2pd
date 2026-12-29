@@ -368,15 +368,17 @@
     // adds one after another, failed ones are returned with the reason
     async function addAll(items, add) {
         const failed = [];
+        let known = 0;
         for (const item of items) {
             try {
-                await add(item);
+                if ((await add(item))["torrent-duplicate"]) known++;
             } catch (err) {
                 if (err.status === 401) return failed;
                 failed.push([item, err.message]);
             }
         }
-        const added = items.length - failed.length;
+        const added = items.length - failed.length - known;
+        if (known) toast(known === 1 ? "Torrent is in the list already" : `${known} torrents are in the list already`);
         if (added) {
             toast(added === 1 ? "Torrent added" : `${added} torrents added`, "success");
             await attempt(refresh);
@@ -394,7 +396,7 @@
             const bytes = new Uint8Array(await file.arrayBuffer());
             let bin = "";
             for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-            await util.rpc.torrent.addFile(btoa(bin));
+            return util.rpc.torrent.addFile(btoa(bin));
         });
         for (const [file, reason] of failed) toast(`${file.name}: ${reason}`, "error");
         if (!failed.length && util.panel.current?.el === $("add-panel")) util.panel.close();

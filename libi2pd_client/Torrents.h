@@ -66,6 +66,7 @@ namespace torrents
 	constexpr size_t MIN_PIECE_LENGTH = 16*1024; // 16K
 	constexpr size_t MAX_PIECE_LENGTH = 256*1024*1024; // 256M
 	constexpr size_t MAX_NUM_TORRENT_PIECES = 1024*1024; // 1M
+	constexpr size_t MAX_NUM_PIECES_TO_SELECT_FROM = 10*1024;
 	constexpr size_t MAX_TORRENT_LENGTH = MAX_PIECE_LENGTH*MAX_NUM_TORRENT_PIECES; // 256T
 	constexpr size_t MAX_NUM_TORRENT_FILES = 10000;
 	constexpr int MIN_TRACKER_REQUESTS_INTERVAL = 15*1000; // in milliseconds
@@ -231,7 +232,7 @@ namespace torrents
 			size_t GetNumPeers () const { return m_NumPeers; }
 			void SetNumPeers (size_t numPeers) { m_NumPeers = numPeers; }
 
-			bool BlockReceived (const uint8_t * block, size_t len, size_t offset);
+			bool BlockReceived (const uint8_t * block, size_t len, size_t offset, bool isRequested); // by this peer's connection
 			void SetPaddingBlock (size_t offset);
 			void BlockRequestRejected (size_t offset);
 			bool Dump (PieceFileFragment&& fragment);
@@ -347,7 +348,7 @@ namespace torrents
 			size_t GetPieceLength () const { return m_PieceLength; }
 			int GetInterval (size_t trackerID) const { return (trackerID < m_TrackerStats.size ()) ? std::get<1>(m_TrackerStats[trackerID]) : MIN_TRACKER_REQUESTS_INTERVAL; }
 			void SetInterval (size_t trackerID, int interval);
-			const std::vector<uint8_t> GetInfo () const { return m_Info; }
+			const std::vector<uint8_t>& GetInfo () const { return m_Info; }
 			const InfoHash& GetInfoHash () const { return m_InfoHash; }
 			size_t GetLeft () const;
 			std::string GetHexStringInfoHash () const; // in url format

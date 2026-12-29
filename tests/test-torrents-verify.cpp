@@ -91,10 +91,11 @@ struct Fixture
 	std::pair<std::shared_ptr<Torrent>, int> AddContent (const std::string& info)
 	{
 		auto added = tunnel->AddTorrent ("d" + Str ("info") + info + "e");
-		CHECK (added.first && added.second > 0);
+		CHECK (added.torrent && added.id > 0);
+		Sync ();
 		SyncDisk (); // files are initialized in the disk I/O thread
-		CHECK (added.first->IsComplete ());
-		return added;
+		CHECK (added.torrent->IsComplete ());
+		return { added.torrent, added.id };
 	}
 
 	void SyncDisk ()
@@ -184,7 +185,7 @@ int main ()
 		std::string data (PIECE, 'r');
 		boost::asio::post (f.service, [&f, &r = r, &data]()
 		{
-			CHECK (r->GetPiece (1).BlockReceived ((const uint8_t *)data.data (), data.size (), 0));
+			CHECK (r->GetPiece (1).BlockReceived ((const uint8_t *)data.data (), data.size (), 0, true));
 			boost::asio::post (f.tunnel->GetDiskIOService (), [r]()
 			{
 				for (auto& it: r->GetPieceFileFragments (1))

@@ -2253,7 +2253,10 @@ namespace stream
 					m_LastStream = nullptr;
 			}
 			if (m_LastStream)
-				m_LastStream->HandleNextPacket (packet);
+			{
+				auto s = m_LastStream; // keep the stream alive, it can be deleted in HandleNextPacket
+				s->HandleNextPacket (packet);
+			}
 			else if (packet->IsEcho () && m_Owner->IsStreamingAnswerPings ())
 			{
 				// ping
@@ -2367,7 +2370,8 @@ namespace stream
 				if (it1 != m_IncomingStreams.end ())
 				{
 					// found
-					it1->second->HandleNextPacket (packet);
+					auto s = it1->second; // keep the stream alive, it can be deleted in HandleNextPacket
+					s->HandleNextPacket (packet);
 					return;
 				}
 				// save follow on packet
