@@ -164,6 +164,7 @@ namespace client
 
 			void CreateNewSharedLocalDestination ();
 			std::shared_ptr<ClientDestination> AddLocalDestination (std::shared_ptr<ClientDestination> localDestination); // returns the existing one if there is
+			std::shared_ptr<ClientDestination> StartExistingLocalDestination (const i2p::data::PrivateKeys& keys);
 
 #ifndef NO_TORRENTS
 			std::shared_ptr<i2p::torrents::TorrentsRPCServer> CreateTorrentsRPCServer (std::string_view address, uint16_t port);
@@ -171,6 +172,7 @@ namespace client
 
 		private:
 
+			std::mutex m_StartMutex; // one thread creates or starts a destination at a time
 			mutable std::mutex m_DestinationsMutex;
 			std::map<i2p::data::IdentHash, std::shared_ptr<ClientDestination> > m_Destinations;
 			std::shared_ptr<ClientDestination>  m_SharedLocalDestination;

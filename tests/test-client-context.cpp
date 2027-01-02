@@ -194,21 +194,23 @@ static void UDPForward ()
 // two threads want a destination with the same keys
 static void SameKeys ()
 {
-	for (int i = 0; i < 50; i++)
+	for (int i = 0; i < 500; i++)
 	{
 		boost::asio::io_context service;
 		auto keys = i2p::data::PrivateKeys::CreateRandomKeys ();
 		std::shared_ptr<ClientDestination> dest[2];
+		bool isStarted[2];
 		std::atomic<int> numReady { 0 };
 		auto create = [&](int n)
 		{
 			numReady++;
 			while (numReady < 2) {}
 			dest[n] = context.CreateNewLocalDestination (service, keys, false);
+			isStarted[n] = dest[n]->GetStreamingDestination () != nullptr;
 		};
 		std::thread t (create, 0);
 		create (1); t.join ();
-		CHECK (dest[0] == dest[1]);
+		CHECK (dest[0] == dest[1] && isStarted[0] && isStarted[1]);
 		service.stop (); // it never ran, nobody is to wait for it
 		context.DeleteLocalDestination (dest[0]);
 	}

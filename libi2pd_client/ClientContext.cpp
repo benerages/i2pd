@@ -418,13 +418,27 @@ namespace client
 
 	std::shared_ptr<ClientDestination> ClientContext::AddLocalDestination (std::shared_ptr<ClientDestination> localDestination)
 	{
+		// not m_DestinationsMutex: a destination might look for an address when it starts
+		std::lock_guard<std::mutex> l(m_StartMutex);
 		{
-			std::unique_lock<std::mutex> l(m_DestinationsMutex);
+			std::lock_guard<std::mutex> l1(m_DestinationsMutex);
 			auto [it, added] = m_Destinations.emplace (localDestination->GetIdentHash (), localDestination);
 			if (!added) return it->second; // another thread was faster
 		}
 		localDestination->Start ();
 		return localDestination;
+	}
+
+	std::shared_ptr<ClientDestination> ClientContext::StartExistingLocalDestination (const i2p::data::PrivateKeys& keys)
+	{
+		std::lock_guard<std::mutex> l(m_StartMutex);
+		auto dest = FindLocalDestination (keys.GetPublic ()->GetIdentHash ());
+		if (!dest) return nullptr;
+		LogPrint (eLogWarning, "Clients: Local destination ", m_AddressBook.ToAddress(keys.GetPublic ()->GetIdentHash ()), " exists");
+		if (keys.IsOfflineSignature ())
+			dest->UpdateOfflineSignature (keys);
+		dest->Start (); // make sure to start
+		return dest;
 	}
 
 	void ClientContext::DeleteLocalDestination (std::shared_ptr<ClientDestination> destination)
@@ -455,14 +469,7 @@ namespace client
 	std::shared_ptr<ClientDestination> ClientContext::CreateNewLocalDestination (const i2p::data::PrivateKeys& keys, bool isPublic,
 		const i2p::util::Mapping * params)
 	{
-		if (auto dest = FindLocalDestination (keys.GetPublic ()->GetIdentHash ()); dest)
-		{
-			LogPrint (eLogWarning, "Clients: Local destination ", m_AddressBook.ToAddress(keys.GetPublic ()->GetIdentHash ()), " exists");
-			if (keys.IsOfflineSignature ())
-				dest->UpdateOfflineSignature (keys);
-			dest->Start (); // make sure to start
-			return dest;
-		}
+		if (auto dest = StartExistingLocalDestination (keys); dest) return dest;
 		auto localDestination = std::make_shared<RunnableClientDestination> (keys, isPublic, params);
 		return AddLocalDestination (localDestination);
 	}
@@ -470,14 +477,7 @@ namespace client
 	std::shared_ptr<ClientDestination> ClientContext::CreateNewLocalDestination (boost::asio::io_context& service,
 		const i2p::data::PrivateKeys& keys, bool isPublic, const i2p::util::Mapping * params)
 	{
-		if (auto dest = FindLocalDestination (keys.GetPublic ()->GetIdentHash ()); dest)
-		{
-			LogPrint (eLogWarning, "Clients: Local destination ", m_AddressBook.ToAddress(keys.GetPublic ()->GetIdentHash ()), " exists");
-			if (keys.IsOfflineSignature ())
-				dest->UpdateOfflineSignature (keys);
-			dest->Start (); // make sure to start
-			return dest;
-		}
+		if (auto dest = StartExistingLocalDestination (keys); dest) return dest;
 		auto localDestination = std::make_shared<ClientDestination> (service, keys, isPublic, params);
 		return AddLocalDestination (localDestination);
 	}
