@@ -1635,6 +1635,7 @@ namespace torrents
 	{
 		if (IsRunning ())
 		{
+			m_AcceptRetry.Cancel ();
 			m_Acceptor.cancel ();
 			StopIOService ();
 		}
@@ -1870,8 +1871,13 @@ namespace torrents
 					auto session = std::make_shared<TorrentsRPCSession>(*this, std::move(socket));
 					session->ReceiveRequest ();
 				}
-				if (ecode != boost::asio::error::operation_aborted && ecode != boost::asio::error::no_descriptors)
+				if (!ecode)
 					Accept ();
+				else if (ecode != boost::asio::error::operation_aborted)
+				{
+					LogPrint (eLogError, "TorrentsRPC: Accept error: ", ecode.message ());
+					m_AcceptRetry.Start (GetService (), [this]() { Accept (); });
+				}
 			});
 	}
 }

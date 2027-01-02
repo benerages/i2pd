@@ -560,6 +560,7 @@ namespace http
 			/* redirect */
 			case 301: ptr = "Moved Permanently"; break;
 			case 302: ptr = "Found"; break;
+			case 303: ptr = "See Other"; break;
 			case 304: ptr = "Not Modified"; break;
 			case 307: ptr = "Temporary Redirect"; break;
 			/* client error */

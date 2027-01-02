@@ -29,8 +29,8 @@ SendSIGKILL=yes
 #KillSignal=SIGINT
 #TimeoutStopSec=10m
 
-# If you have problems with hanging i2pd, you can try increase this
-LimitNOFILE=8192
+# Every connection and open file takes one. If i2pd runs out of them, it accepts no connections until some are closed
+LimitNOFILE=65536
 # To enable write of coredump uncomment this
 #LimitCORE=infinity
 #hardening

@@ -1,3 +1,31 @@
+i2pd (3.0.0+git20270102-1+deb13u19) trixie; urgency=medium
+
+  * Web console: sign-in page instead of the dialog of the browser, so password
+    managers like Bitwarden work. "Keep me signed in for 30 days" and "Sign out",
+    an ended session leads to the sign-in page. Works without JavaScript too.
+    User and password stay the same, scripts still use HTTP Basic auth
+  * Web console: start and cancel of a graceful shutdown lead to the main page,
+    the countdown there is live, and it says when i2pd has stopped
+  * Proxies, tunnels, torrents RPC, SAM, I2CP, BOB and I2PControl accept
+    connections again after i2pd ran out of file descriptors, some stayed dead
+    until restart. The web console waits a second instead of filling the log
+  * LimitNOFILE is 65536 now, was 8192
+  * Possible crashes if tunnels are reloaded while a destination is looked up, or
+    while a stream arrives
+  * At most 1024 packets without SYN are kept per destination, upstream allows
+    20480. They are released when the destination stops
+  * New UDP forward tunnels of upstream: received nothing after start with own
+    keys or reload, and a request without response took a socket for good
+  * Torrents: the message about a data directory i2pd can't use names AppArmor
+  * The AppArmor profile is loaded at installation, not only after reboot, and
+    allows to read memory usage and number of open files for the web console
+  * Merge upstream up to f63e34c0: a LeaseSet is checked against its own key,
+    errors of files in netdb and profiles don't stop i2pd, DHT announces are
+    accepted from the node which got the token only, ports in forwarded SAM 3.2
+    datagrams, UDP forward tunnels
+
+ -- benerages <97194040+benerages@users.noreply.github.com>  Sat, 02 Jan 2027 15:00:00 +0000
+
 i2pd (3.0.0+git20261229-1+deb13u18) trixie; urgency=medium
 
   * Torrents: torrents with the same name shared their files, removing one with

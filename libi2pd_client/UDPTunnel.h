@@ -32,6 +32,7 @@ namespace client
 	/** 2 minute timeout for udp sessions */
 	const uint64_t I2P_UDP_SESSION_TIMEOUT = 1000 * 60 * 2;
 	const int I2P_UDP_SESSION_CLEANUP_INTERVAL = 17; // in seconds
+	const size_t I2P_UDP_FORWARD_MAX_NUM_CONNECTIONS = 256; // waiting for response, per tunnel
 	const uint64_t I2P_UDP_REPLIABLE_DATAGRAM_INTERVAL = 100; // in milliseconds
 	const uint64_t I2P_UDP_MAX_UNACKED_DATAGRAM_TIME = 8000; // in milliseconds
 	const uint64_t I2P_UDP_MIN_ACK_TIMEOUT = 500; // in milliseconds
@@ -278,7 +279,7 @@ namespace client
 			bool isUpdated; // transient, used during reload only
 	};
 
-	class I2PUDPForwardTunnel
+	class I2PUDPForwardTunnel: public std::enable_shared_from_this<I2PUDPForwardTunnel>
 	{
 		 // UDP socket, i2p address where request came from, request from port, request to port. creation time in monotonic seconds
 		using Connection = std::tuple<boost::asio::ip::udp::socket, i2p::data::IdentHash, uint16_t, uint16_t, uint64_t>;
@@ -298,6 +299,7 @@ namespace client
 			void HandleDatagram (const i2p::data::IdentityEx& from, uint16_t fromPort, uint16_t toPort,
 				const uint8_t * buf, size_t len, const i2p::util::Mapping * options);
 			void RecieveResponse (std::shared_ptr<Connection>  conn);
+			void CloseConnection (std::shared_ptr<Connection> conn);
 
 			void ScheduleConnectionsCleanupTimer ();
 			void HandleConnectionsCleanupTimer (const boost::system::error_code& ecode);
@@ -308,8 +310,13 @@ namespace client
 			std::shared_ptr<i2p::client::ClientDestination> m_LocalDestination;
 			boost::asio::ip::udp::endpoint m_ForwardTo;
 			bool m_IsSilent;
+			bool m_IsStopped; // used in service thread only
 			std::list<std::shared_ptr<Connection> > m_Connections;
 			std::unique_ptr<boost::asio::steady_timer> m_ConnectionsCleanupTimer;
+
+		public:
+
+			bool isUpdated; // transient, used during reload only
 	};
 }
 }

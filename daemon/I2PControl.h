@@ -98,6 +98,7 @@ namespace client
 			std::unique_ptr<std::thread> m_Thread;
 
 			boost::asio::io_context m_Service;
+			i2p::util::RetryTimer m_AcceptRetry;
 			std::unique_ptr<boost::asio::ip::tcp::acceptor> m_Acceptor;
 #if defined(BOOST_ASIO_HAS_LOCAL_SOCKETS)
 			std::unique_ptr<boost::asio::local::stream_protocol::acceptor> m_LocalAcceptor;

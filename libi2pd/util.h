@@ -269,6 +269,43 @@ namespace util
 
 	void SetThreadName (const char *name);
 
+	// Tries something again after a pause, e.g. to accept after there were no file descriptors left.
+	// The handler is not called after Cancel () or once the timer is deleted
+	class RetryTimer
+	{
+		public:
+
+			template<typename Executor, typename Handler>
+			void Start (Executor&& executor, Handler&& handler)
+			{
+				auto timer = std::make_shared<boost::asio::steady_timer> (executor);
+				timer->expires_after (std::chrono::seconds (RETRY_INTERVAL));
+				{
+					std::lock_guard<std::mutex> l(m_Mutex);
+					m_Timer = timer;
+				}
+				timer->async_wait ([t = std::weak_ptr<boost::asio::steady_timer>(timer), handler = std::forward<Handler>(handler)]
+					(const boost::system::error_code& ecode) mutable
+					{
+						if (!ecode && !t.expired ()) handler ();
+					});
+			}
+
+			void Cancel ()
+			{
+				std::shared_ptr<boost::asio::steady_timer> timer;
+				std::lock_guard<std::mutex> l(m_Mutex);
+				m_Timer.swap (timer);
+			}
+
+		private:
+
+			static constexpr int RETRY_INTERVAL = 1; // in seconds
+
+			std::mutex m_Mutex;
+			std::shared_ptr<boost::asio::steady_timer> m_Timer;
+	};
+
 	template<typename T>
 	class SaveStateHelper
 	{

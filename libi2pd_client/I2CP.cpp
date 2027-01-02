@@ -1258,6 +1258,7 @@ namespace client
 
 	void I2CPServer::Stop ()
 	{
+		m_AcceptRetry.Cancel ();
 		m_Acceptor.cancel ();
 
 		decltype(m_Sessions) sessions;
@@ -1297,8 +1298,10 @@ namespace client
 		else
 			LogPrint (eLogError, "I2CP: Accept error: ", ecode.message ());
 
-		if (ecode != boost::asio::error::operation_aborted)
+		if (!ecode)
 			Accept ();
+		else if (ecode != boost::asio::error::operation_aborted)
+			m_AcceptRetry.Start (GetIOService (), [this]() { Accept (); });
 	}
 
 	bool I2CPServer::InsertSession (std::shared_ptr<I2CPSession> session)

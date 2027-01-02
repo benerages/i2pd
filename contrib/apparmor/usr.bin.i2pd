@@ -17,9 +17,16 @@ profile i2pd /{usr/,}bin/i2pd {
   /{usr/,}bin/i2pd mr,
   @{system_share_dirs}/i2pd/** r,
 
+  # memory usage and number of open files in the web console
+  owner @{PROC}/@{pid}/statm r,
+  owner @{PROC}/@{pid}/fd/ r,
+
   # user homedir (if started not by init.d or systemd)
   owner @{HOME}/.i2pd/   rw,
   owner @{HOME}/.i2pd/** rwk,
 
+  # other directories, e.g. for downloads:
+  # /srv/downloads/ r,
+  # /srv/downloads/** rwk,
   #include if exists <local/usr.bin.i2pd>
 }

@@ -975,13 +975,14 @@ namespace client
 		std::shared_ptr<i2p::client::ClientDestination> localDestination,
 		const boost::asio::ip::udp::endpoint& forwardTo, bool silent):
 		m_Name (name), m_LocalDestination (localDestination), m_ForwardTo (forwardTo),
-		m_IsSilent (silent)
+		m_IsSilent (silent), m_IsStopped (false), isUpdated (true)
 	{
+		if (m_LocalDestination) m_LocalDestination->Acquire ();
 	}
 
 	I2PUDPForwardTunnel::~I2PUDPForwardTunnel ()
 	{
-		Stop ();
+		if (m_LocalDestination) m_LocalDestination->Release ();
 	}
 
 	void I2PUDPForwardTunnel::Start ()
@@ -991,67 +992,102 @@ namespace client
 		if (dgramDest)
 		{
 			m_LocalDestination->SetNumRatchetInboundTags (prevNumRatchetInboundTags); // we don't need to overwrite number of tags
-			dgramDest->SetReceiver (std::bind_front (&I2PUDPForwardTunnel::HandleDatagram, this));
+			// the tunnel might be deleted by another thread while a datagram is handled
+			dgramDest->SetReceiver ([t = weak_from_this ()](const i2p::data::IdentityEx& from, uint16_t fromPort, uint16_t toPort,
+				const uint8_t * buf, size_t len, const i2p::util::Mapping * options)
+				{
+					if (auto s = t.lock (); s) s->HandleDatagram (from, fromPort, toPort, buf, len, options);
+				});
 		}
-		ScheduleConnectionsCleanupTimer ();
+		boost::asio::post (m_LocalDestination->GetService (), [s = shared_from_this ()]()
+			{
+				if (!s->m_IsStopped) s->ScheduleConnectionsCleanupTimer ();
+			});
 	}
 
 	void I2PUDPForwardTunnel::Stop ()
 	{
-		if (m_ConnectionsCleanupTimer) m_ConnectionsCleanupTimer->cancel ();
 		auto dgramDest = m_LocalDestination->GetDatagramDestination ();
 		if (dgramDest)
 			dgramDest->ResetReceiver ();
+		// sockets and timer belong to the service thread
+		boost::asio::post (m_LocalDestination->GetService (), [s = shared_from_this ()]()
+			{
+				s->m_IsStopped = true;
+				if (s->m_ConnectionsCleanupTimer) s->m_ConnectionsCleanupTimer->cancel ();
+				for (auto& it: s->m_Connections)
+				{
+					boost::system::error_code ec;
+					std::get<0>(*it).close (ec);
+				}
+				s->m_Connections.clear ();
+			});
 	}
 
 	void I2PUDPForwardTunnel::HandleDatagram (const i2p::data::IdentityEx& from, uint16_t fromPort, uint16_t toPort,
 		const uint8_t * buf, size_t len, const i2p::util::Mapping * options)
 	{
-		if (!m_LocalDestination) return;
-		auto msg = std::make_unique<std::vector<uint8_t> >(buf, buf + len);
+		if (!m_LocalDestination || m_IsStopped) return;
+		if (m_Connections.size () >= I2P_UDP_FORWARD_MAX_NUM_CONNECTIONS) // each one takes a socket
+		{
+			LogPrint (eLogDebug, "UDP Forward: Too many requests without response");
+			return;
+		}
+		auto msg = std::make_shared<std::vector<uint8_t> >(buf, buf + len);
 		auto conn = std::make_shared<Connection>(boost::asio::ip::udp::socket (m_LocalDestination->GetService ()),
 			from.GetIdentHash (), fromPort, toPort, i2p::util::GetMonotonicSeconds ());
+		m_Connections.emplace_back (conn);
 		std::get<0>(*conn).async_connect (m_ForwardTo,
-		[conn, msg = std::move (msg), this](const boost::system::error_code& ecode) mutable
+		[conn, msg, s = shared_from_this ()](const boost::system::error_code& ecode)
 		{
 			if (!ecode)
 			{
 				std::vector<boost::asio::const_buffer> bufs;
-				if (!m_IsSilent)
+				if (!s->m_IsSilent)
 					bufs.push_back (boost::asio::buffer (std::get<1>(*conn).data (), i2p::data::IdentHash::len));
 				bufs.push_back (boost::asio::buffer (*msg));
 				std::get<0>(*conn).async_send (bufs,
-				[conn, msg = std::move (msg), this](const boost::system::error_code& ecode, std::size_t bytes_transferred)
+				[conn, msg, s](const boost::system::error_code& ecode, std::size_t bytes_transferred)
 				{
 					if (!ecode)
-					{
-						m_Connections.emplace_back (conn);
-						RecieveResponse (conn);
-					}
+						s->RecieveResponse (conn);
 					else
+					{
 						LogPrint (eLogWarning, "UDP Forward: Failed to send packet ", ecode.message ());
-                });
+						s->CloseConnection (conn);
+					}
+				});
 			}
 			else
+			{
 				LogPrint (eLogWarning, "UDP Forward: Can't connect ", ecode.message ());
+				s->CloseConnection (conn);
+			}
 		});
 	}
 
 	void I2PUDPForwardTunnel::RecieveResponse (std::shared_ptr<Connection> conn)
 	{
-		auto buf = std::make_unique<std::array<uint8_t, I2P_UDP_MAX_MTU> >();
+		auto buf = std::make_shared<std::array<uint8_t, I2P_UDP_MAX_MTU> >();
 		std::get<0>(*conn).async_receive (boost::asio::buffer(*buf),
-		[conn, buf = std::move (buf), this](const boost::system::error_code& ecode, std::size_t bytes_transferred)
+		[conn, buf, s = shared_from_this ()](const boost::system::error_code& ecode, std::size_t bytes_transferred)
 		{
-			auto& [s, ident, fromPort, toPort, ts] = *conn;
-			if (!ecode)
+			if (!ecode && !s->m_IsStopped)
 			{
-				auto dgramDest = m_LocalDestination->GetDatagramDestination ();
+				auto dgramDest = s->m_LocalDestination->GetDatagramDestination ();
 				if (dgramDest)
-					dgramDest->SendRawDatagramTo (buf->data (), bytes_transferred, ident, toPort, fromPort); // ports are inverted
+					dgramDest->SendRawDatagramTo (buf->data (), bytes_transferred, std::get<1>(*conn),
+						std::get<3>(*conn), std::get<2>(*conn)); // ports are inverted
 			}
-			s.close ();
+			s->CloseConnection (conn);
 		});
+	}
+
+	void I2PUDPForwardTunnel::CloseConnection (std::shared_ptr<Connection> conn)
+	{
+		boost::system::error_code ec;
+		std::get<0>(*conn).close (ec);
+		m_Connections.remove (conn);
 	}
 
 	void I2PUDPForwardTunnel::ScheduleConnectionsCleanupTimer ()
@@ -1062,19 +1098,23 @@ namespace client
 
 		m_ConnectionsCleanupTimer->cancel ();
 		m_ConnectionsCleanupTimer->expires_after (std::chrono::seconds(I2P_UDP_SESSION_CLEANUP_INTERVAL));
-		m_ConnectionsCleanupTimer->async_wait (std::bind_front (&I2PUDPForwardTunnel::HandleConnectionsCleanupTimer, this));
+		m_ConnectionsCleanupTimer->async_wait ([t = weak_from_this ()](const boost::system::error_code& ecode)
+			{
+				if (auto s = t.lock (); s) s->HandleConnectionsCleanupTimer (ecode);
+			});
 	}
 
 	void I2PUDPForwardTunnel::HandleConnectionsCleanupTimer (const boost::system::error_code& ecode)
 	{
-		if (ecode != boost::asio::error::operation_aborted)
+		if (ecode != boost::asio::error::operation_aborted && !m_IsStopped)
 		{
 			auto ts = i2p::util::GetMonotonicSeconds ();
 			std::erase_if (m_Connections, [ts](const std::shared_ptr<Connection>& conn)->bool
 			{
-				if (!conn) return true;
-				if (!std::get<0>(*conn).is_open ()) return true;
-				return ts > std::get<4>(*conn) + I2P_UDP_SESSION_CLEANUP_INTERVAL;
+				if (ts <= std::get<4>(*conn) + I2P_UDP_SESSION_CLEANUP_INTERVAL) return false;
+				boost::system::error_code ec;
+				std::get<0>(*conn).close (ec); // a pending receive would keep the socket
+				return true;
 			});
 			ScheduleConnectionsCleanupTimer ();
 		}

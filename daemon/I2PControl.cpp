@@ -124,6 +124,7 @@ namespace client
 		if (m_IsRunning)
 		{
 			m_IsRunning = false;
+			m_AcceptRetry.Cancel ();
 			if (m_Acceptor) m_Acceptor->cancel ();
 #if defined(BOOST_ASIO_HAS_LOCAL_SOCKETS)
 			if (m_LocalAcceptor)
@@ -184,8 +185,10 @@ namespace client
 	void I2PControlService::HandleAccepted (const boost::system::error_code& ecode,
 		std::shared_ptr<ssl_socket> newSocket)
 	{
-		if (ecode != boost::asio::error::operation_aborted)
+		if (!ecode)
 			Accept ();
+		else if (ecode != boost::asio::error::operation_aborted)
+			m_AcceptRetry.Start (m_Service, [this]() { Accept (); });
 
 		if (ecode)
 		{

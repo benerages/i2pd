@@ -276,6 +276,7 @@ namespace client
 			}
 			void Stop () override
 			{
+				m_AcceptRetry.Cancel ();
 				if (m_Acceptor)
 				{
 					m_Acceptor->close();
@@ -296,6 +297,7 @@ namespace client
 
 			void Accept()
 			{
+				if (!m_Acceptor) return; // stopped
 				auto newSocket = std::make_shared<typename Protocol::socket> (GetService ());
 				m_Acceptor->async_accept (*newSocket,
 					[newSocket, this](const boost::system::error_code& ecode)
@@ -315,7 +317,12 @@ namespace client
 							Accept();
 						}
 						else
-							LogPrint (eLogError, "ServiceAcceptor: ", GetName(), " closing socket on accept because: ", ecode.message ());
+						{
+							// most likely no file descriptors left
+							LogPrint (eLogError, "ServiceAcceptor: ", GetName(), " accept error: ", ecode.message ());
+							if (m_Acceptor)
+								m_AcceptRetry.Start (GetService (), [this]() { Accept (); });
+						}
 					});
 			}
 
@@ -323,6 +330,7 @@ namespace client
 
 			typename Protocol::endpoint m_LocalEndpoint;
 			std::unique_ptr<typename Protocol::acceptor> m_Acceptor;
+			i2p::util::RetryTimer m_AcceptRetry;
 	};
 
 	class TCPIPAcceptor: public ServiceAcceptor<boost::asio::ip::tcp>

@@ -332,6 +332,7 @@ namespace transport
 
 			boost::asio::steady_timer m_TerminationTimer;
 			std::unique_ptr<boost::asio::ip::tcp::acceptor> m_NTCP2Acceptor, m_NTCP2V6Acceptor;
+			bool m_IsAcceptorPaused = false, m_IsAcceptorV6Paused = false; // no descriptors, started again by the termination timer
 			std::map<i2p::data::IdentHash, std::shared_ptr<NTCP2Session> > m_NTCP2Sessions;
 			std::map<boost::asio::ip::address, std::shared_ptr<NTCP2Session> > m_PendingIncomingSessions;
 

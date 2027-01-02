@@ -7,6 +7,7 @@
 */
 
 #include <time.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -27,6 +28,7 @@
 #include <boost/algorithm/string.hpp>
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
@@ -114,6 +116,8 @@ namespace http {
 	const char HTTP_PAGE_LEASESETS[] = "leasesets";
 	const char HTTP_PAGE_LOGS[] = "logs";
 	const char HTTP_PAGE_API_STATS[] = "api_stats";
+	const char HTTP_PAGE_LOGIN[] = "login";
+	const char HTTP_PAGE_LOGOUT[] = "logout";
 	const char HTTP_PAGE_ADDRESSBOOK[] = "addressbook";
 	const char HTTP_COMMAND_ENABLE_TRANSIT[] = "enable_transit";
 	const char HTTP_COMMAND_DISABLE_TRANSIT[] = "disable_transit";
@@ -746,9 +750,8 @@ namespace http {
 		i2p::log::Logger().Reopen ();
 	}
 
-	static void ShowPageHead (std::stringstream& s, std::string_view activePage = "")
+	static void ShowHTMLHead (std::stringstream& s, std::string_view title, bool isRefreshed = false)
 	{
-		std::string webroot; i2p::config::GetOption("http.webroot", webroot);
 		std::string theme; i2p::config::GetOption("http.theme", theme);
 
 		if (theme != "light" && theme != "dark" && theme != "system" && theme != "black" && theme != "white")
@@ -765,11 +768,6 @@ namespace http {
 		bool rtl = i2p::client::context.GetLanguage ()->GetRTL();
 
 		std::string dataTheme = (theme == "dark" || theme == "light" || theme == "black" || theme == "white") ? theme : "system";
-		auto health = EvaluateRouterHealth ();
-		std::string healthPillClass = "pill-ok";
-		if (health.overall == "starting") healthPillClass = "pill-info";
-		else if (health.overall == "degraded") healthPillClass = "pill-warn";
-		else if (health.overall == "error") healthPillClass = "pill-err";
 
 		s <<
 			"<!DOCTYPE html>\r\n"
@@ -778,19 +776,35 @@ namespace http {
 			"  <meta charset=\"UTF-8\">\r\n"
 			"  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\r\n"
 			"  <link rel=\"shortcut icon\" href=\"" << itoopieFavicon << "\">\r\n"
-			"  <title>" << tr(/* tr: Webconsole page title */ "Purple I2P Webconsole") << "</title>\r\n";
-		if (activePage.empty () && g_RefreshInterval.load () > 0)
+			"  <title>" << title << "</title>\r\n";
+		if (isRefreshed && g_RefreshInterval.load () > 0)
 			s << "  <noscript><meta http-equiv=\"refresh\" content=\"" << g_RefreshInterval.load () << "\"></noscript>\r\n";
 		GetStyles(s);
+		s << "</head>\r\n";
+	}
+
+	static void ShowPageHead (std::stringstream& s, std::string_view activePage, bool canSignOut)
+	{
+		std::string webroot; i2p::config::GetOption("http.webroot", webroot);
+		auto health = EvaluateRouterHealth ();
+		std::string healthPillClass = "pill-ok";
+		if (health.overall == "starting") healthPillClass = "pill-info";
+		else if (health.overall == "degraded") healthPillClass = "pill-warn";
+		else if (health.overall == "error") healthPillClass = "pill-err";
+
+		ShowHTMLHead (s, tr(/* tr: Webconsole page title */ "Purple I2P Webconsole"), activePage.empty ());
 		s <<
-			"</head>\r\n"
 			"<body>\r\n"
 			"<header class=\"topbar\">\r\n"
 			"  <div class=\"brand\"><a href=\"" << webroot << "\"><b>i2pd</b> console</a>"
 			" <span class=\"brand-badge\">v" VERSION "</span></div>\r\n"
 			"  <div class=\"topbar-meta\">\r\n"
 			"    <span id=\"top-health-pill\" class=\"pill " << healthPillClass << "\">" << HtmlEscape (health.headline) << "</span>\r\n"
-			"    <span class=\"pill pill-muted\">" << (i2p::context.IsFloodfill () ? "Floodfill" : "Standard") << "</span>\r\n"
+			"    <span class=\"pill pill-muted\">" << (i2p::context.IsFloodfill () ? "Floodfill" : "Standard") << "</span>\r\n";
+		if (canSignOut)
+			s << "    <form class=\"inline-form\" method=\"post\" action=\"" << webroot << "?page=" << HTTP_PAGE_LOGOUT << "\">"
+			     "<button type=\"submit\" class=\"btn btn-sm\" id=\"sign-out\">" << tr("Sign out") << "</button></form>\r\n";
+		s <<
 			"  </div>\r\n"
 			"</header>\r\n"
 			"<div class=\"wrapper\">\r\n"
@@ -837,6 +851,32 @@ namespace http {
 			"</main>\r\n</div>\r\n"
 			"</body>\r\n"
 			"</html>\r\n";
+	}
+
+	static void ShowLoginPage (std::stringstream& s, std::string_view username, std::string_view next,
+		std::string_view notice, std::string_view error)
+	{
+		std::string webroot; i2p::config::GetOption("http.webroot", webroot);
+		ShowHTMLHead (s, tr("Sign in to i2pd console"));
+		// a plain form with the usual names, so password managers fill it in and offer to save it
+		s << "<body class=\"login\">\r\n<main class=\"login-box\">\r\n"
+		  << R"HTML(  <h1><svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 1h6v6H1zM9 1h6v6H9zM1 9h6v6H1zM9 9h6v6H9zM17 9h6v6h-6zM1 17h6v6H1z"/><path class="mark-open" d="M17 1h6v6h-6zM9 17h6v6H9zM17 17h6v6h-6z"/></svg> i2pd console</h1>)HTML" << "\r\n";
+		if (!notice.empty ())
+			s << "  <p class=\"notice\" role=\"status\">" << notice << "</p>\r\n";
+		s << "  <form id=\"login-form\" method=\"post\" action=\"" << webroot << "?page=" << HTTP_PAGE_LOGIN << "\" autocomplete=\"on\">\r\n"
+		  << "    <input type=\"hidden\" name=\"next\" value=\"" << HtmlEscape (next) << "\">\r\n"
+		  << "    <div class=\"field\"><label for=\"login-username\">" << tr("Username") << "</label>\r\n"
+		  << "      <input id=\"login-username\" name=\"username\" type=\"text\" autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" required"
+		  << (username.empty () ? " autofocus" : "") << " value=\"" << HtmlEscape (username) << "\"></div>\r\n"
+		  << "    <div class=\"field\"><label for=\"login-password\">" << tr("Password") << "</label>\r\n"
+		  << "      <input id=\"login-password\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required"
+		  << (username.empty () ? "" : " autofocus") << "></div>\r\n"
+		  << "    <label class=\"check\"><input id=\"login-remember\" name=\"remember\" type=\"checkbox\" value=\"1\"> <span>"
+		  << tr("Keep me signed in for 30 days") << "</span></label>\r\n";
+		if (!error.empty ())
+			s << "    <p id=\"login-error\" class=\"field-error\" role=\"alert\">" << error << "</p>\r\n";
+		s << "    <button type=\"submit\" class=\"btn btn-primary\" id=\"login-submit\">" << tr("Sign in") << "</button>\r\n"
+		  << "  </form>\r\n</main>\r\n</body>\r\n</html>\r\n";
 	}
 
 	static void ShowError(std::stringstream& s, std::string_view string)
@@ -986,12 +1026,11 @@ namespace http {
 			s << "    <span class=\"pill " << pcls << "\"><strong>" << HtmlEscape (c.label) << ":</strong> " << HtmlEscape (c.detail) << "</span>\r\n";
 		}
 		s << "  </div>\r\n";
-		if (remains > 0)
-		{
-			s << "  <div class=\"notice notice-err\"><strong>" << tr("Stopping in") << ":</strong> <span id=\"st-shutdown\">";
-			ShowUptime (s, remains);
-			s << "</span></div>\r\n";
-		}
+		// console.js keeps it up to date
+		s << "  <div class=\"notice notice-err\" id=\"shutdown-notice\" data-left=\"" << remains << "\" data-stopped=\""
+		  << tr("i2pd has stopped.") << "\"" << (remains > 0 ? "" : " hidden") << "><strong>" << tr("Stopping in") << ":</strong> <span id=\"st-shutdown\">";
+		ShowUptime (s, remains);
+		s << "</span></div>\r\n";
 		s << "</section>\r\n";
 
 		// 2. KPI Grid
@@ -2568,7 +2607,7 @@ namespace http {
 		m_Socket->close ();
 	}
 
-	// Basic auth brute force protection, per client address (only touched from the webconsole thread)
+	// password brute force protection for Basic auth and sign-in page, per client address (only touched from the webconsole thread)
 	struct AuthFailureEntry
 	{
 		int count = 0;
@@ -2602,13 +2641,160 @@ namespace http {
 		return it->second.lockedUntil > now ? it->second.lockedUntil - now : 0;
 	}
 
-	bool HTTPConnection::CheckAuth (const HTTPReq & req, const std::string& client)
-	{
-		// credentials are accepted from the Authorization header only (never from the URL)
-		auto provided = req.GetHeader ("Authorization");
-		if (provided.empty ())
-			return false; // first browser probe, not a failed attempt
+	// signed in browsers: SHA-256 of the cookie's token -> expiration time (only touched from the webconsole thread)
+	static std::unordered_map<std::string, uint64_t> g_Sessions;
+	constexpr std::string_view WEBCONSOLE_SESSION_COOKIE = "i2pd_console";
+	constexpr uint64_t WEBCONSOLE_SESSION_TTL = 24*3600; // cookie is deleted with the browser session
+	constexpr uint64_t WEBCONSOLE_SESSION_PERSISTENT_TTL = 30*24*3600; // "keep me signed in"
+	constexpr size_t WEBCONSOLE_MAX_SESSIONS = 256;
 
+	static std::string HashSessionToken (std::string_view token)
+	{
+		uint8_t hash[SHA256_DIGEST_LENGTH];
+		SHA256 ((const uint8_t *)token.data (), token.size (), hash);
+		return std::string ((const char *)hash, sizeof (hash)); // lookup timing reveals nothing about the token
+	}
+
+	static std::string CreateSession (bool isPersistent)
+	{
+		auto now = i2p::util::GetSecondsSinceEpoch ();
+		std::erase_if (g_Sessions, [now](const auto& it) { return it.second <= now; });
+		if (g_Sessions.size () >= WEBCONSOLE_MAX_SESSIONS)
+			g_Sessions.erase (std::min_element (g_Sessions.begin (), g_Sessions.end (),
+				[](const auto& a, const auto& b) { return a.second < b.second; }));
+		uint8_t random[32];
+		if (RAND_bytes (random, sizeof (random)) != 1) return "";
+		std::string token;
+		for (auto it: random)
+		{
+			token += "0123456789abcdef"[it >> 4];
+			token += "0123456789abcdef"[it & 0x0F];
+		}
+		g_Sessions[HashSessionToken (token)] = now + (isPersistent ? WEBCONSOLE_SESSION_PERSISTENT_TTL : WEBCONSOLE_SESSION_TTL);
+		return token;
+	}
+
+	static std::vector<std::string> GetSessionHashes (const HTTPReq& req) // of all our cookies
+	{
+		std::vector<std::string> hashes;
+		auto cookies = req.GetHeader ("Cookie");
+		std::string_view rest (cookies);
+		while (!rest.empty ())
+		{
+			auto sep = rest.find (';');
+			auto item = rest.substr (0, sep);
+			while (item.starts_with (' ')) item.remove_prefix (1);
+			if (item.starts_with (WEBCONSOLE_SESSION_COOKIE) && item.substr (WEBCONSOLE_SESSION_COOKIE.size ()).starts_with ('='))
+				hashes.push_back (HashSessionToken (item.substr (WEBCONSOLE_SESSION_COOKIE.size () + 1)));
+			if (sep == std::string_view::npos) break;
+			rest.remove_prefix (sep + 1);
+		}
+		return hashes;
+	}
+
+	static bool CheckSession (const HTTPReq& req)
+	{
+		auto now = i2p::util::GetSecondsSinceEpoch ();
+		for (const auto& it: GetSessionHashes (req))
+			if (auto session = g_Sessions.find (it); session != g_Sessions.end () && session->second > now)
+				return true;
+		return false;
+	}
+
+	static void AddSessionCookie (const HTTPReq& req, HTTPRes& res, std::string_view token, uint64_t maxAge, bool hasMaxAge)
+	{
+		std::string webroot; i2p::config::GetOption("http.webroot", webroot);
+		std::string cookie (WEBCONSOLE_SESSION_COOKIE);
+		cookie += "=" + std::string (token) + "; Path=" + webroot + "; HttpOnly; SameSite=Strict";
+		if (hasMaxAge) cookie += "; Max-Age=" + std::to_string (maxAge);
+		if (boost::iequals (req.GetHeader ("X-Forwarded-Proto"), "https")) cookie += "; Secure";
+		res.add_header ("Set-Cookie", cookie);
+	}
+
+	// where to go after sign-in: query string of an own page or nothing. It always gets appended to webroot
+	static std::string CheckNextPage (std::string_view next)
+	{
+		if (!next.starts_with ("page=") || next.size () > 1024 ||
+			!std::all_of (next.begin (), next.end (), [](unsigned char ch)
+				{ return ch < 0x80 && (std::isalnum (ch) || (ch && strchr ("_=&%.~-", ch))); }))
+			return "";
+		auto page = next.substr (5, next.find ('&') - 5); // npos - 5 is fine, it's up to the end
+		if (page == HTTP_PAGE_LOGIN || page == HTTP_PAGE_LOGOUT || page == HTTP_PAGE_API_STATS) return "";
+		return std::string (next);
+	}
+
+	void HTTPConnection::SendRedirect (HTTPRes&& res, const std::string& query)
+	{
+		std::string webroot; i2p::config::GetOption("http.webroot", webroot);
+		res.code = 303;
+		res.add_header ("Location", query.empty () ? webroot : webroot + "?" + query);
+		SendReply (std::move (res), "", "text/plain; charset=utf-8");
+	}
+
+	static std::string LoginQuery (std::string_view reason, std::string_view next)
+	{
+		std::string query = std::string ("page=") + HTTP_PAGE_LOGIN;
+		if (!reason.empty ()) query.append ("&reason=").append (reason);
+		if (!next.empty ())
+		{
+			query += "&next=";
+			for (auto ch: next) // others are not in there, see CheckNextPage
+				if (ch == '&') query += "%26";
+				else if (ch == '=') query += "%3D";
+				else if (ch == '%') query += "%25";
+				else query += ch;
+		}
+		return query;
+	}
+
+	void HTTPConnection::HandleLogin (const HTTPReq& req, std::string_view body, const std::string& client,
+		const std::map<std::string, std::string>& query, HTTPRes& res)
+	{
+		auto param = [](const std::map<std::string, std::string>& params, const char * name)
+		{
+			auto it = params.find (name);
+			return it != params.end () ? it->second : std::string ();
+		};
+		std::string username, next, notice, error;
+		bool isLockedOut = GetAuthLockoutRemaining (client) > 0;
+		res.code = 200;
+		if (req.method == "POST")
+		{
+			std::map<std::string, std::string> params;
+			ParseFormUrlEncoded (body, params);
+			username = param (params, "username");
+			next = CheckNextPage (param (params, "next"));
+			if (!isLockedOut && CheckAuth (i2p::http::CreateBasicAuthorizationString (username, param (params, "password")), client))
+			{
+				bool isPersistent = param (params, "remember") == "1";
+				for (const auto& it: GetSessionHashes (req)) g_Sessions.erase (it);
+				AddSessionCookie (req, res, CreateSession (isPersistent), WEBCONSOLE_SESSION_PERSISTENT_TTL, isPersistent);
+				SendRedirect (std::move (res), next);
+				return;
+			}
+			res.code = 401;
+			error = tr("Wrong username or password.");
+		}
+		else
+		{
+			next = CheckNextPage (i2p::http::UrlDecode (param (query, "next")));
+			auto reason = param (query, "reason");
+			if (reason == "expired") notice = tr("Your session has expired. Sign in again.");
+			else if (reason == "signed-out") notice = tr("You are signed out.");
+		}
+		if (isLockedOut)
+		{
+			res.code = 429;
+			res.add_header ("Retry-After", std::to_string (GetAuthLockoutRemaining (client)));
+			error = tr("Too many failed attempts. Try again in a few minutes.");
+		}
+		std::stringstream s;
+		ShowLoginPage (s, username, next, notice, error);
+		SendReply (std::move (res), s.str ());
+	}
+
+	bool HTTPConnection::CheckAuth (const std::string& provided, const std::string& client)
+	{
 		std::string expected = i2p::http::CreateBasicAuthorizationString (user, pass);
 		if (provided.size () == expected.size () &&
 			!CRYPTO_memcmp (provided.data (), expected.data (), expected.size ()))
@@ -2687,26 +2873,6 @@ namespace http {
 			return;
 		}
 
-		if (needAuth)
-		{
-			auto client = GetClientAddress (req);
-			auto lockout = GetAuthLockoutRemaining (client);
-			if (lockout > 0)
-			{
-				res.code = 429;
-				res.add_header("Retry-After", std::to_string (lockout));
-				SendReply(std::move (res), "too many failed login attempts, try again later", "text/plain; charset=utf-8");
-				return;
-			}
-			if (!CheckAuth(req, client))
-			{
-				res.code = 401;
-				res.add_header("WWW-Authenticate", "Basic realm=\"WebAdmin\", charset=\"UTF-8\"");
-				SendReply(std::move (res), "");
-				return;
-			}
-		}
-
 		bool strictheaders;
 		i2p::config::GetOption("http.strictheaders", strictheaders);
 		if (strictheaders)
@@ -2741,6 +2907,59 @@ namespace http {
 			return;
 		}
 
+		// the sign-in page needs styles and scripts, there is nothing private in them
+		bool isSignedIn = needAuth && CheckSession (req);
+		if (needAuth)
+		{
+			auto client = GetClientAddress (req);
+			// credentials are accepted from the sign-in form and the Authorization header only (never from the URL)
+			auto authHeader = req.GetHeader ("Authorization");
+			bool isAuthorized = isSignedIn;
+			if (!isAuthorized && !authHeader.empty ())
+			{
+				auto lockout = GetAuthLockoutRemaining (client);
+				if (lockout > 0)
+				{
+					res.code = 429;
+					res.add_header("Retry-After", std::to_string (lockout));
+					SendReply(std::move (res), "too many failed login attempts, try again later", "text/plain; charset=utf-8");
+					return;
+				}
+				isAuthorized = CheckAuth (authHeader, client);
+			}
+			if (page == HTTP_PAGE_LOGOUT && req.method == "POST")
+			{
+				for (const auto& it: GetSessionHashes (req)) g_Sessions.erase (it);
+				AddSessionCookie (req, res, "", 0, true);
+				SendRedirect (std::move (res), LoginQuery ("signed-out", ""));
+				return;
+			}
+			if (page == HTTP_PAGE_LOGIN && (!isAuthorized || req.method == "POST"))
+			{
+				HandleLogin (req, body, client, queryParams, res);
+				return;
+			}
+			if (!isAuthorized)
+			{
+				if (authHeader.empty () && req.GetHeader ("Accept").find ("text/html") != std::string::npos)
+				{
+					// browser, a command can't be repeated after sign-in
+					SendRedirect (std::move (res), LoginQuery ("", CheckNextPage (req.method == "GET" ? parsedUrl.query : "page=commands")));
+					return;
+				}
+				res.code = 401;
+				if (req.GetHeader ("X-Requested-With") != "i2pd-web") // our script, browser would show its own dialog
+					res.add_header("WWW-Authenticate", "Basic realm=\"WebAdmin\", charset=\"UTF-8\"");
+				SendReply(std::move (res), "");
+				return;
+			}
+		}
+		if (page == HTTP_PAGE_LOGIN || page == HTTP_PAGE_LOGOUT)
+		{
+			SendRedirect (std::move (res), ""); // nothing to sign in to, or signed in already
+			return;
+		}
+
 		if (page == HTTP_PAGE_API_STATS)
 		{
 			res.code = 200;
@@ -2760,16 +2979,37 @@ namespace http {
 
 		res.code = 200;
 		std::stringstream s;
-		ShowPageHead (s, activePage);
-		if (isCommand && req.method != "POST")
+		if (isCommand && req.method == "POST")
+		{
+			std::stringstream content;
+			if (!HandleCommand (req, body, res, content))
+			{
+				if (Daemon.GetGracefulShutdownInterval () <= 0)
+				{
+					SendRedirect (std::move (res), "");
+					return;
+				}
+				// shows the countdown. Not a redirect, i2pd might be gone before the browser follows it
+				ShowPageHead (s, "", isSignedIn);
+				ShowStatus (s, true, i2p::http::OutputFormatEnum::forWebConsole);
+			}
+			else
+			{
+				ShowPageHead (s, activePage, isSignedIn);
+				s << content.str ();
+			}
+			ShowPageTail (s);
+			SendReply (std::move (res), s.str ());
+			return;
+		}
+		ShowPageHead (s, activePage, isSignedIn);
+		if (isCommand)
 		{
 			// state-changing commands are never accepted from links or GET forms
 			res.code = 405;
 			res.add_header ("Allow", "POST");
 			ShowError (s, tr("Commands must be submitted with POST"));
 		}
-		else if (isCommand)
-			HandleCommand (req, body, res, s);
 		else if (!page.empty ())
 			HandlePage (req, res, s);
 		else
@@ -2798,6 +3038,7 @@ namespace http {
 		j << std::fixed << std::setprecision (2);
 		j << "{";
 		j << "\"version\":\"" << JsonEscape (VERSION) << "\",";
+		j << "\"shutdownIn\":" << Daemon.GetGracefulShutdownInterval () << ",";
 		j << "\"uptime\":" << i2p::context.GetUptime () << ",";
 		j << "\"uptimeStr\":\"" << JsonEscape (upStr.str ()) << "\",";
 		j << "\"net4\":\"" << JsonEscape (net4Str.str ()) << "\",";
@@ -2942,7 +3183,8 @@ namespace http {
 		}
 	}
 
-	void HTTPConnection::HandleCommand (const HTTPReq& req, std::string_view body, HTTPRes& res, std::stringstream& s)
+	// returns false if the main page is to be shown instead of a result
+	bool HTTPConnection::HandleCommand (const HTTPReq& req, std::string_view body, HTTPRes& res, std::stringstream& s)
 	{
 		std::map<std::string, std::string> params;
 		URL url;
@@ -2959,14 +3201,14 @@ namespace http {
 		if (token.empty ())
 		{
 			ShowError(s, tr("Invalid token"));
-			return;
+			return true;
 		}
 		int tokenValue;
 		try { tokenValue = std::stoi (token); }
 		catch (std::exception&)
 		{
 			ShowError(s, tr("Invalid token"));
-			return;
+			return true;
 		}
 		auto tokenIt = m_Tokens.find (tokenValue);
 		auto now = i2p::util::GetSecondsSinceEpoch ();
@@ -2975,7 +3217,7 @@ namespace http {
 			if (tokenIt != m_Tokens.end ())
 				m_Tokens.erase (tokenIt);
 			ShowError(s, tr("Invalid token"));
-			return;
+			return true;
 		}
 		m_Tokens.erase (tokenIt); // single-use CSRF token
 
@@ -2997,6 +3239,7 @@ namespace http {
 #elif defined(WIN32_APP)
 			i2p::win32::GracefulShutdown ();
 #endif
+			return false;
 		}
 		else if (cmd == HTTP_COMMAND_SHUTDOWN_CANCEL)
 		{
@@ -3006,6 +3249,7 @@ namespace http {
 #elif defined(WIN32_APP)
 			i2p::win32::StopGracefulShutdown ();
 #endif
+			return false;
 		}
 		else if (cmd == HTTP_COMMAND_SHUTDOWN_NOW)
 		{
@@ -3054,7 +3298,7 @@ namespace http {
 				redirect = std::to_string(COMMAND_REDIRECT_TIMEOUT) + "; url=" + webroot + "?page=local_destination&b32=" + ident.ToBase32 ();
 				res.add_header("Refresh", redirect.c_str());
 			}
-			return;
+			return true;
 		}
 		else if (cmd == HTTP_COMMAND_EXPIRELEASE)
 		{
@@ -3088,7 +3332,7 @@ namespace http {
 				redirect = std::to_string(COMMAND_REDIRECT_TIMEOUT) + "; url=" + webroot + "?page=local_destination&b32=" + ident.ToBase32 ();
 				res.add_header("Refresh", redirect.c_str());
 			}
-			return;
+			return true;
 		}
 		else if (cmd == HTTP_COMMAND_LIMITTRANSIT)
 		{
@@ -3103,7 +3347,7 @@ namespace http {
 				s << "<a href=\"" << webroot << "?page=commands\">" << tr("Back to commands list") << "</a>\r\n<br>\r\n";
 				s << "<p>" << tr("You will be redirected in %d seconds", COMMAND_REDIRECT_TIMEOUT) << "</b>";
 				res.add_header("Refresh", redirect.c_str());
-				return;
+				return true;
 			}
 		}
 		else if (cmd == HTTP_COMMAND_GET_REG_STRING)
@@ -3157,7 +3401,7 @@ namespace http {
 				s << "<b>" << tr("ERROR") << "</b>:&nbsp;" << tr("Such destination is not found") << "\r\n<br>\r\n<br>\r\n";
 
 			s << "<a href=\"" << webroot << "?page=local_destination&b32=" << HtmlEscape (b32) << "\">" << tr("Return to destination page") << "</a>\r\n";
-			return;
+			return true;
 		}
 		else if (cmd == HTTP_COMMAND_SETLANGUAGE)
 		{
@@ -3180,7 +3424,7 @@ namespace http {
 			{
 				s << "<div class=\"notice notice-err\"><strong>" << tr("ERROR") << ":</strong> A reseed is already in progress.</div>\r\n";
 				s << "<a class=\"btn\" href=\"" << webroot << "?page=commands\">" << tr("Back to commands list") << "</a>\r\n";
-				return;
+				return true;
 			}
 		}
 		else if (cmd == HTTP_COMMAND_CLEAR_LOGS)
@@ -3194,7 +3438,7 @@ namespace http {
 			{
 				s << "<div class=\"notice notice-err\"><strong>" << tr("ERROR") << ":</strong> Failed to remove saved overrides file.</div>\r\n";
 				s << "<a class=\"btn\" href=\"" << webroot << "?page=commands\">" << tr("Back to commands list") << "</a>\r\n";
-				return;
+				return true;
 			}
 		}
 		else if (cmd == HTTP_COMMAND_SAVE_SETTINGS)
@@ -3271,7 +3515,7 @@ namespace http {
 				res.code = 400;
 				s << "<div class=\"notice notice-err\"><strong>" << tr("ERROR") << ":</strong> " << HtmlEscape (validationErr) << "</div>\r\n";
 				s << "<a class=\"btn\" href=\"" << webroot << "?page=commands\">" << tr("Back to commands list") << "</a>\r\n";
-				return;
+				return true;
 			}
 
 			bool persist = (params.count ("persist") && params["persist"] == "1");
@@ -3286,7 +3530,7 @@ namespace http {
 			  << "<a class=\"btn btn-primary\" href=\"" << webroot << "?page=commands\">Back to settings</a> "
 			  << "<a class=\"btn\" href=\"" << webroot << "\">Dashboard</a></section>\r\n";
 			res.add_header("Refresh", redirect.c_str());
-			return;
+			return true;
 		}
 		else if (cmd == HTTP_COMMAND_ADDRESSBOOK_ADD_SUBSCRIPTION || cmd == HTTP_COMMAND_ADDRESSBOOK_REMOVE_SUBSCRIPTION ||
 			cmd == HTTP_COMMAND_ADDRESSBOOK_FETCH_SUBSCRIPTION)
@@ -3316,20 +3560,20 @@ namespace http {
 				res.code = 400;
 				s << "<section class=\"card\"><div class=\"notice notice-err\"><strong>" << tr("ERROR") << ":</strong> " << HtmlEscape (err) << "</div>\r\n"
 				  << "<a class=\"btn btn-primary\" href=\"" << HtmlEscape (back) << "\">Back to subscriptions</a></section>\r\n";
-				return;
+				return true;
 			}
 			s << "<section class=\"card\"><div class=\"notice notice-ok\"><strong>" << tr("SUCCESS") << ":</strong> " << HtmlEscape (message) << "</div>\r\n"
 			  << "<a class=\"btn btn-primary\" href=\"" << HtmlEscape (back) << "\">Back to subscriptions</a>\r\n"
 			  << "<p class=\"field-hint\">" << tr("You will be redirected in %d seconds", COMMAND_REDIRECT_TIMEOUT) << "</p></section>\r\n";
 			redirect = std::to_string (COMMAND_REDIRECT_TIMEOUT) + "; url=" + back;
 			res.add_header ("Refresh", redirect.c_str ());
-			return;
+			return true;
 		}
 		else
 		{
 			res.code = 400;
 			ShowError(s, std::string (tr("Unknown command")) + ": " + HtmlEscape (cmd));
-			return;
+			return true;
 		}
 
 		s << "<section class=\"card\"><div class=\"notice notice-ok\"><strong>" << tr("SUCCESS") << ":</strong>&nbsp;" << tr("Command accepted") << "</div>\r\n";
@@ -3337,6 +3581,7 @@ namespace http {
 		s << "<a class=\"btn\" href=\"" << webroot << "\">" << tr("Main page") << "</a>\r\n";
 		s << "<p class=\"field-hint\">" << tr("You will be redirected in %d seconds", COMMAND_REDIRECT_TIMEOUT) << "</p></section>";
 		res.add_header("Refresh", redirect.c_str());
+		return true;
 	}
 
 	void HTTPConnection::SendReply (HTTPRes&& reply, std::string_view content, std::string_view contentType)
@@ -3447,6 +3692,7 @@ namespace http {
 
 		boost::system::error_code ec;
 		m_MetricsTimer.cancel ();
+		m_AcceptRetry.Cancel ();
 		m_Acceptor.cancel(ec);
 		if (ec)
 			LogPrint (eLogDebug, "HTTPServer: Error while cancelling operations on acceptor: ", ec.message ());
@@ -3492,10 +3738,16 @@ namespace http {
 		else
 		{
 			if (newSocket) newSocket->close();
-			LogPrint(eLogError, "HTTP Server: Error handling accept: ", ecode.message());
+			if (ecode != boost::asio::error::operation_aborted)
+				LogPrint(eLogError, "HTTP Server: Error handling accept: ", ecode.message());
 		}
 		if (m_IsRunning)
-			Accept ();
+		{
+			if (!ecode)
+				Accept ();
+			else // most likely no file descriptors left
+				m_AcceptRetry.Start (m_Service, [this]() { Accept (); });
+		}
 	}
 
 	void HTTPServer::CreateConnection(std::shared_ptr<boost::asio::ip::tcp::socket> newSocket)

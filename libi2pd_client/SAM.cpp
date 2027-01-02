@@ -1709,6 +1709,7 @@ namespace client
 
 	void SAMBridge::Stop ()
 	{
+		m_AcceptRetry.Cancel ();
 		try
 		{
 			if (m_Acceptor)
@@ -1768,8 +1769,10 @@ namespace client
 		else if (ecode != boost::asio::error::operation_aborted)
 			LogPrint (eLogError, "SAM: Accept error: ", ecode.message ());
 
-		if (ecode != boost::asio::error::operation_aborted)
+		if (!ecode || ecode == boost::asio::error::not_connected) // client is gone already
 			Accept ();
+		else if (ecode != boost::asio::error::operation_aborted)
+			m_AcceptRetry.Start (GetIOService (), [this]() { Accept (); });
 	}
 
 	// A SAM client may only reuse an existing local destination if it proves possession of

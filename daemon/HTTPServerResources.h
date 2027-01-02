@@ -448,7 +448,7 @@ a.button.selected, .btn.selected {
 	color: #ffffff;
 }
 .btn-sm { padding: 4px 9px; font-size: 12px; }
-input[type="text"], input[type="search"], input[type="number"], input[type="url"], select {
+input[type="text"], input[type="password"], input[type="search"], input[type="number"], input[type="url"], select {
 	background: var(--surface-alt);
 	color: var(--text);
 	border: 1px solid var(--border);
@@ -480,6 +480,18 @@ input:focus, select:focus { outline: 2px solid var(--accent-soft); border-color:
 	align-items: center;
 }
 .inline-form { display: inline-flex; margin: 0; }
+.notice[hidden] { display: none; }
+.login { display: grid; place-items: center; padding: 20px; }
+.login-box { display: grid; gap: 24px; width: min(100%, 352px); }
+.login-box h1 { display: flex; align-items: center; gap: 12px; margin: 0; font-size: 24px; }
+.login-box .mark { width: 32px; height: 32px; fill: var(--accent); }
+.login-box .mark-open { opacity: 0.35; }
+.login-box .notice, .login-box .field-error { margin: 0; }
+.login-box form { display: grid; gap: 18px; }
+.login-box input[type="text"], .login-box input[type="password"], .login-box button { min-height: 44px; font-size: 16px; }
+.login-box .field label { font-size: 14px; }
+.login-box .check { display: flex; align-items: center; gap: 8px; }
+.field-error { color: var(--err); }
 .notice {
 	padding: 10px 14px;
 	border-radius: 8px;
@@ -646,6 +658,48 @@ function bar(id, pct, level) {
 	r.setAttribute("class", "bar-fill " + level);
 }
 
+// our requests are marked, so the browser doesn't show its own sign-in dialog
+function api(url) {
+	return fetch(url, { credentials: "same-origin", cache: "no-store", headers: { "X-Requested-With": "i2pd-web" } })
+		.then(function (r) {
+			if (r.status === 401)
+				location.replace(location.pathname + "?page=login&reason=expired&next=" + encodeURIComponent(location.search.slice(1)));
+			return r.ok ? r.json() : null;
+		});
+}
+
+// countdown of graceful shutdown, independent of refresh interval
+var shutdown = { left: 0, timer: null, stopped: false, url: "" };
+function setShutdown(left) {
+	var n = $("shutdown-notice"); if (!n) return;
+	if (shutdown.stopped) { location.reload(); return; } // it runs again
+	shutdown.left = left;
+	n.hidden = !(left > 0);
+	if (left > 0) {
+		setText("st-shutdown", Math.floor(left / 60) + ":" + ("0" + left % 60).slice(-2));
+		if (!shutdown.timer) shutdown.timer = setInterval(tickShutdown, 1000);
+	} else if (shutdown.timer) {
+		clearInterval(shutdown.timer); shutdown.timer = null;
+	}
+}
+var ticks = 0;
+function tickShutdown() {
+	if (!shutdown.stopped) setShutdown(Math.max(1, shutdown.left - 1));
+	if (++ticks % 3) return;
+	api(shutdown.url).then(function (d) { if (d) setShutdown(d.shutdownIn); }, function () {
+		var n = $("shutdown-notice");
+		shutdown.stopped = true;
+		n.textContent = n.getAttribute("data-stopped");
+	});
+}
+function initShutdown() {
+	var n = $("shutdown-notice"), hb = $("health-banner"); if (!n || !hb) return;
+	shutdown.url = hb.getAttribute("data-api");
+	setShutdown(parseInt(n.getAttribute("data-left"), 10) || 0);
+	// the answer to the command is the main page, reload must not send it again
+	if (shutdown.left > 0) history.replaceState(null, "", location.pathname);
+}
+
 function initDashboard() {
 	var hb = $("health-banner");
 	if (!hb || !hb.hasAttribute("data-api")) return;
@@ -719,9 +773,8 @@ function initDashboard() {
 
 	function poll() {
 		if (paused || document.hidden) return;
-		fetch(apiUrl, { credentials: "same-origin", cache: "no-store" })
-			.then(function (r) { return r.ok ? r.json() : null; })
-			.then(function (d) { if (d) update(d); })
+		api(apiUrl)
+			.then(function (d) { if (d) { update(d); setShutdown(d.shutdownIn); } })
 			.catch(function () {});
 	}
 	function schedule() {
@@ -740,7 +793,7 @@ function initDashboard() {
 	schedule();
 }
 
-function init() { fixTorrentsLinks(); initLogFilter(); initDashboard(); }
+function init() { fixTorrentsLinks(); initLogFilter(); initShutdown(); initDashboard(); }
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
 else init();
 })();

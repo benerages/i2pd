@@ -146,6 +146,7 @@ namespace client
 		private:
 
 			boost::asio::ip::tcp::acceptor m_Acceptor;
+			i2p::util::RetryTimer m_AcceptRetry;
 	};
 
 	class BOBI2POutboundTunnel: public BOBI2PTunnel
@@ -311,6 +312,7 @@ namespace client
 		private:
 
 			boost::asio::ip::tcp::acceptor m_Acceptor;
+			i2p::util::RetryTimer m_AcceptRetry;
 			std::map<std::string, std::shared_ptr<BOBDestination> > m_Destinations;
 			std::map<std::string_view, BOBCommandHandler> m_CommandHandlers;
 			std::map<std::string_view, std::string_view> m_HelpStrings;

@@ -323,6 +323,7 @@ namespace client
 
 			bool m_IsSingleThread;
 			std::unique_ptr<Acceptor> m_Acceptor;
+			i2p::util::RetryTimer m_AcceptRetry;
 			boost::asio::ip::udp::endpoint m_DatagramEndpoint, m_SenderEndpoint;
 			std::unique_ptr<boost::asio::ip::udp::socket> m_DatagramSocket;
 			mutable std::mutex m_SessionsMutex;

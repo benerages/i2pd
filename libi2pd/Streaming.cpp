@@ -2210,12 +2210,15 @@ namespace stream
 
 	StreamingDestination::~StreamingDestination ()
 	{
+		DeleteSavedPackets ();
+	}
+
+	void StreamingDestination::DeleteSavedPackets ()
+	{
 		for (auto& it: m_SavedPackets)
-		{
 			for (auto it1: it.second) DeletePacket (it1);
-			it.second.clear ();
-		}
 		m_SavedPackets.clear ();
+		m_NumSavedPackets = 0;
 	}
 
 	void StreamingDestination::Start ()
@@ -2228,6 +2231,7 @@ namespace stream
 		ResetPongHandler ();
 		m_PendingIncomingTimer.cancel ();
 		m_PendingIncomingStreams.clear ();
+		DeleteSavedPackets ();
 		{
 			std::lock_guard<std::mutex> l(m_StreamsMutex);
 			for (auto it: m_Streams)
@@ -2336,14 +2340,16 @@ namespace stream
 					if (it != m_SavedPackets.end ())
 					{
 						LogPrint (eLogDebug, "Streaming: Processing ", it->second.size (), " saved packets for rSID=", receiveStreamID);
-						for (auto it1: it->second)
-							incomingStream->HandleNextPacket (it1);
+						auto packets = std::move (it->second);
+						m_NumSavedPackets -= packets.size ();
 						m_SavedPackets.erase (it);
+						for (auto it1: packets)
+							incomingStream->HandleNextPacket (it1);
 					}
 				}
 				// accept
-				if (m_Acceptor != nullptr)
-					m_Acceptor (incomingStream);
+				if (auto acceptor = GetAcceptor (); acceptor)
+					acceptor (incomingStream);
 				else
 				{
 					LogPrint (eLogWarning, "Streaming: Acceptor for incoming stream is not set");
@@ -2376,20 +2382,30 @@ namespace stream
 				}
 				// save follow on packet
 				packet->from = nullptr; // session might be invalid when saved packet gets handled
+				if (m_NumSavedPackets >= MAX_NUM_SAVED_PACKETS)
+				{
+					LogPrint (eLogDebug, "Streaming: Number of packets without SYN exceeds ", MAX_NUM_SAVED_PACKETS);
+					DeletePacket (packet);
+					return;
+				}
 				auto it = m_SavedPackets.find (receiveStreamID);
 				if (it != m_SavedPackets.end ())
 				{
 					if (it->second.size () < 2*INITIAL_WINDOW_SIZE)
+					{
 						it->second.push_back (packet);
+						m_NumSavedPackets++;
+					}
 					else
 					{
-						LogPrint (eLogWarning, "Streaming: Too many saved packets for incoming stream ", receiveStreamID);
+						LogPrint (eLogDebug, "Streaming: Too many saved packets for incoming stream ", receiveStreamID);
 						DeletePacket (packet);
 					}
 				}
 				else if (m_SavedPackets.size () < MAX_PENDING_INCOMING_BACKLOG)
 				{
 					m_SavedPackets.emplace (receiveStreamID, std::list<Packet *>{ packet });
+					m_NumSavedPackets++;
 					auto timer = std::make_shared<boost::asio::steady_timer> (m_Owner->GetService ());
 					timer->expires_after (std::chrono::seconds(PENDING_INCOMING_TIMEOUT));
 					auto s = shared_from_this ();
@@ -2401,7 +2417,7 @@ namespace stream
 							if (it != s->m_SavedPackets.end ())
 							{
 								for (auto it1: it->second) s->DeletePacket (it1);
-								it->second.clear ();
+								s->m_NumSavedPackets -= it->second.size ();
 								s->m_SavedPackets.erase (it);
 							}
 						}
@@ -2409,7 +2425,7 @@ namespace stream
 				}
 				else
 				{
-					LogPrint (eLogWarning, "Streaming: Incoming streams without SYN exceeds ", MAX_PENDING_INCOMING_BACKLOG);
+					LogPrint (eLogDebug, "Streaming: Incoming streams without SYN exceeds ", MAX_PENDING_INCOMING_BACKLOG);
 					DeletePacket (packet);
 				}
 			}
@@ -2503,23 +2519,36 @@ namespace stream
 
 	void StreamingDestination::SetAcceptor (const Acceptor& acceptor)
 	{
-		m_Acceptor = acceptor; // we must set it immediately for IsAcceptorSet
+		{
+			std::lock_guard<std::mutex> l(m_AcceptorMutex);
+			m_Acceptor = acceptor; // we must set it immediately for IsAcceptorSet
+		}
 		auto s = shared_from_this ();
 		boost::asio::post (m_Owner->GetService (), [s](void)
 			{
 				// take care about incoming queue
-				for (auto& it: s->m_PendingIncomingStreams)
-					if (it->GetStatus () == eStreamStatusOpen) // still open?
-						s->m_Acceptor (it);
+				auto acceptor = s->GetAcceptor ();
+				if (!acceptor) return; // reset already, the queue waits for the next one
+				auto streams = std::move (s->m_PendingIncomingStreams);
 				s->m_PendingIncomingStreams.clear ();
 				s->m_PendingIncomingTimer.cancel ();
+				for (auto& it: streams)
+					if (it->GetStatus () == eStreamStatusOpen) // still open?
+						acceptor (it);
 			});
 	}
 
 	void StreamingDestination::ResetAcceptor ()
 	{
-		if (m_Acceptor) m_Acceptor (nullptr);
+		if (auto acceptor = GetAcceptor (); acceptor) acceptor (nullptr);
+		std::lock_guard<std::mutex> l(m_AcceptorMutex);
 		m_Acceptor = nullptr;
+	}
+
+	StreamingDestination::Acceptor StreamingDestination::GetAcceptor () const
+	{
+		std::lock_guard<std::mutex> l(m_AcceptorMutex);
+		return m_Acceptor;
 	}
 
 	void StreamingDestination::SetPongHandler (const PongHandler& handler)
@@ -2545,6 +2574,7 @@ namespace stream
 				}
 				else // we must save old acceptor and set it back
 				{
+					std::lock_guard<std::mutex> l(m_AcceptorMutex);
 					m_Acceptor = std::bind (&StreamingDestination::AcceptOnceAcceptor, this,
 						std::placeholders::_1, acceptor, m_Acceptor);
 				}
@@ -2553,7 +2583,10 @@ namespace stream
 
 	void StreamingDestination::AcceptOnceAcceptor (std::shared_ptr<Stream> stream, Acceptor acceptor, Acceptor prev)
 	{
-		m_Acceptor = prev;
+		{
+			std::lock_guard<std::mutex> l(m_AcceptorMutex);
+			m_Acceptor = prev;
+		}
 		acceptor (stream);
 	}
 

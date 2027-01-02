@@ -36,6 +36,13 @@ namespace torrents
 	constexpr std::string_view KEY_UP_LIMIT = "up-limit";
 	constexpr std::string_view KEY_DOWN_LIMIT = "down-limit";
 
+	// for folders which can't be accessed although their permissions are right
+#if defined(__linux__)
+	constexpr char APPARMOR_HINT[] = " If its permissions are right, AppArmor might block it: allow it in /etc/apparmor.d/local/usr.bin.i2pd.";
+#else
+	constexpr char APPARMOR_HINT[] = "";
+#endif
+
 	struct TorrentsTracker
 	{
 		std::string name, website, announce;

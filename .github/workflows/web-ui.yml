@@ -7,6 +7,7 @@ on:
     paths:
     - .github/workflows/web-ui.yml
     - contrib/torrents/web/**
+    - daemon/**
     - libi2pd_client/TorrentsRPC.cpp
     - tests/web/**
   pull_request:
@@ -37,5 +38,14 @@ jobs:
         npm ci
         npx playwright install --with-deps chromium
 
+    - name: Build i2pd for the web console tests
+      working-directory: .
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential libboost-all-dev libminiupnpc-dev libssl-dev zlib1g-dev
+        make USE_UPNP=yes DEBUG=no -j4
+
     - name: Run tests
+      env:
+        I2PD: ${{ github.workspace }}/i2pd
       run: npm test

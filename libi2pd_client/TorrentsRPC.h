@@ -118,6 +118,7 @@ namespace torrents
 			};
 
 			boost::asio::ip::tcp::acceptor m_Acceptor;
+			i2p::util::RetryTimer m_AcceptRetry;
 			std::map<std::string, std::weak_ptr<TorrentsTunnel>, std::less<> > m_Tunnels; // path->tunnel
 			std::mutex m_SessionsMutex;
 			std::unordered_map<std::string, WebSession> m_WebSessions; // sha256 (token) -> session

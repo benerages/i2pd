@@ -52,6 +52,7 @@ namespace client
 
 	void BOBI2PInboundTunnel::Stop ()
 	{
+		m_AcceptRetry.Cancel ();
 		m_Acceptor.close();
 		ClearHandlers ();
 	}
@@ -70,6 +71,11 @@ namespace client
 		{
 			Accept ();
 			ReceiveAddress (receiver);
+		}
+		else if (ecode != boost::asio::error::operation_aborted && m_Acceptor.is_open ())
+		{
+			LogPrint (eLogError, "BOB: Inbound tunnel accept error: ", ecode.message ());
+			m_AcceptRetry.Start (GetService (), [this]() { Accept (); });
 		}
 	}
 
@@ -1063,6 +1069,7 @@ namespace client
 	{
 		for (auto& it: m_Destinations)
 			it.second->Stop ();
+		m_AcceptRetry.Cancel ();
 		m_Acceptor.cancel ();
 		StopIOService ();
 	}
@@ -1117,8 +1124,10 @@ namespace client
 
 	void BOBCommandChannel::HandleAccept(const boost::system::error_code& ecode, std::shared_ptr<BOBCommandSession> session)
 	{
-		if (ecode != boost::asio::error::operation_aborted)
+		if (!ecode)
 			Accept ();
+		else if (ecode != boost::asio::error::operation_aborted)
+			m_AcceptRetry.Start (GetIOService (), [this]() { Accept (); });
 
 		if (!ecode)
 		{

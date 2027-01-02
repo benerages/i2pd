@@ -121,7 +121,8 @@ namespace torrents
 			if (m_Settings)
 			{
 				m_Settings->AddProblem ("The data directory " + m_TorrentsDir.string () + " was not available when i2pd started, "
-					"so no torrents are loaded. Make it available and restart i2pd.");
+					"so no torrents are loaded. Make it available and restart i2pd." +
+					(dirEc == std::errc::permission_denied ? APPARMOR_HINT : ""));
 				// e.g. disk is not mounted. Don't write to the directory below
 				if (m_Settings->IsDataDirChanged ()) m_CanAddTorrents = false;
 			}
