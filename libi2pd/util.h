@@ -10,6 +10,7 @@
 #define UTIL_H
 
 #include <inttypes.h>
+#include <atomic>
 #include <string>
 #include <map>
 #include <functional>
@@ -248,7 +249,7 @@ namespace util
 		private:
 
 			std::string m_Name;
-			volatile bool m_IsRunning;
+			std::atomic<bool> m_IsRunning;
 			std::unique_ptr<std::thread> m_Thread;
 			boost::asio::io_context m_Service;
 	};

@@ -15,7 +15,8 @@ i2pd (3.0.0+git20270102-1+deb13u19) trixie; urgency=medium
   * At most 1024 packets without SYN are kept per destination, upstream allows
     20480. They are released when the destination stops
   * New UDP forward tunnels of upstream: received nothing after start with own
-    keys or reload, and a request without response took a socket for good
+    keys or reload, and a request without response took a socket for good. A
+    changed host, port or silent is used after reload
   * Torrents: the message about a data directory i2pd can't use names AppArmor
   * The AppArmor profile is loaded at installation, not only after reboot, and
     allows to read memory usage and number of open files for the web console

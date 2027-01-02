@@ -975,14 +975,14 @@ namespace client
 		std::shared_ptr<i2p::client::ClientDestination> localDestination,
 		const boost::asio::ip::udp::endpoint& forwardTo, bool silent):
 		m_Name (name), m_LocalDestination (localDestination), m_ForwardTo (forwardTo),
-		m_IsSilent (silent), m_IsStopped (false), isUpdated (true)
+		m_IsSilent (silent), m_IsReleased (false), m_IsStopped (false), isUpdated (true)
 	{
 		if (m_LocalDestination) m_LocalDestination->Acquire ();
 	}
 
 	I2PUDPForwardTunnel::~I2PUDPForwardTunnel ()
 	{
-		if (m_LocalDestination) m_LocalDestination->Release ();
+		if (m_LocalDestination && !m_IsReleased.exchange (true)) m_LocalDestination->Release ();
 	}
 
 	void I2PUDPForwardTunnel::Start ()
@@ -999,9 +999,9 @@ namespace client
 					if (auto s = t.lock (); s) s->HandleDatagram (from, fromPort, toPort, buf, len, options);
 				});
 		}
-		boost::asio::post (m_LocalDestination->GetService (), [s = shared_from_this ()]()
+		boost::asio::post (m_LocalDestination->GetService (), [t = weak_from_this ()]()
 			{
-				if (!s->m_IsStopped) s->ScheduleConnectionsCleanupTimer ();
+				if (auto s = t.lock (); s && !s->m_IsStopped) s->ScheduleConnectionsCleanupTimer ();
 			});
 	}
 
@@ -1010,8 +1010,13 @@ namespace client
 		auto dgramDest = m_LocalDestination->GetDatagramDestination ();
 		if (dgramDest)
 			dgramDest->ResetReceiver ();
-		// sockets and timer belong to the service thread
-		boost::asio::post (m_LocalDestination->GetService (), [s = shared_from_this ()]()
+		// released right now, so a reload can delete the destination
+		if (!m_IsReleased.exchange (true)) m_LocalDestination->Release ();
+		// sockets and timer belong to the service thread. Handlers below don't keep us: they stay
+		// in a stopped service, which belongs to our destination
+		auto& service = m_LocalDestination->GetService ();
+		if (service.stopped ()) return; // nobody would run it, everything gets closed with the service
+		boost::asio::post (service, [s = shared_from_this ()]()
 			{
 				s->m_IsStopped = true;
 				if (s->m_ConnectionsCleanupTimer) s->m_ConnectionsCleanupTimer->cancel ();
@@ -1038,8 +1043,10 @@ namespace client
 			from.GetIdentHash (), fromPort, toPort, i2p::util::GetMonotonicSeconds ());
 		m_Connections.emplace_back (conn);
 		std::get<0>(*conn).async_connect (m_ForwardTo,
-		[conn, msg, s = shared_from_this ()](const boost::system::error_code& ecode)
+		[conn, msg, t = weak_from_this ()](const boost::system::error_code& ecode)
 		{
+			auto s = t.lock ();
+			if (!s) return;
 			if (!ecode)
 			{
 				std::vector<boost::asio::const_buffer> bufs;
@@ -1047,8 +1054,10 @@ namespace client
 					bufs.push_back (boost::asio::buffer (std::get<1>(*conn).data (), i2p::data::IdentHash::len));
 				bufs.push_back (boost::asio::buffer (*msg));
 				std::get<0>(*conn).async_send (bufs,
-				[conn, msg, s](const boost::system::error_code& ecode, std::size_t bytes_transferred)
+				[conn, msg, t](const boost::system::error_code& ecode, std::size_t bytes_transferred)
 				{
+					auto s = t.lock ();
+					if (!s) return;
 					if (!ecode)
 						s->RecieveResponse (conn);
 					else
@@ -1070,8 +1079,10 @@ namespace client
 	{
 		auto buf = std::make_shared<std::array<uint8_t, I2P_UDP_MAX_MTU> >();
 		std::get<0>(*conn).async_receive (boost::asio::buffer(*buf),
-		[conn, buf, s = shared_from_this ()](const boost::system::error_code& ecode, std::size_t bytes_transferred)
+		[conn, buf, t = weak_from_this ()](const boost::system::error_code& ecode, std::size_t bytes_transferred)
 		{
+			auto s = t.lock ();
+			if (!s) return;
 			if (!ecode && !s->m_IsStopped)
 			{
 				auto dgramDest = s->m_LocalDestination->GetDatagramDestination ();

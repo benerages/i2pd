@@ -163,7 +163,7 @@ namespace client
 			void VisitTunnels (bool clean);
 
 			void CreateNewSharedLocalDestination ();
-			void AddLocalDestination (std::shared_ptr<ClientDestination> localDestination);
+			std::shared_ptr<ClientDestination> AddLocalDestination (std::shared_ptr<ClientDestination> localDestination); // returns the existing one if there is
 
 #ifndef NO_TORRENTS
 			std::shared_ptr<i2p::torrents::TorrentsRPCServer> CreateTorrentsRPCServer (std::string_view address, uint16_t port);
@@ -186,7 +186,7 @@ namespace client
 			mutable std::mutex m_ForwardsMutex;
 			std::map<boost::asio::ip::udp::endpoint, std::shared_ptr<I2PUDPClientTunnel> > m_ClientForwards; // local endpoint -> udp tunnel
 			std::map<std::pair<i2p::data::IdentHash, int>, std::shared_ptr<I2PUDPServerTunnel> > m_ServerForwards; // <destination,port> -> udp tunnel
-			std::map<std::pair<i2p::data::IdentHash, int>, std::shared_ptr<I2PUDPForwardTunnel> > m_UDPForwardTunnels; // <destination,port> -> udp forward
+			std::map<i2p::data::IdentHash, std::shared_ptr<I2PUDPForwardTunnel> > m_UDPForwardTunnels; // destination -> udp forward, it takes all datagrams
 
 #ifndef NO_TORRENTS
 			std::unordered_map<i2p::data::IdentHash, std::shared_ptr<i2p::torrents::TorrentsTunnel> > m_TorrentsTunnels; // local destination -> torrents tunnel

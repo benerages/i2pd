@@ -137,6 +137,21 @@ test("scripts use the Authorization header as before", options, t => run(t, [], 
     assert.equal((await get(url + "?asset=other")).status, 404);
 }));
 
+test("the session is found in any Cookie header", options, t => run(t, [], async (page, { url, port }, context) => {
+    await page.goto(url);
+    await signIn(page);
+    await page.waitForSelector(".topbar");
+    const [{ value }] = await context.cookies();
+    const status = (...cookies) => new Promise((resolve, reject) => {
+        let data = "";
+        const s = net.connect(port, "127.0.0.1", () => s.write("GET / HTTP/1.1\r\nHost: localhost\r\n" + cookies.map(c => `Cookie: ${c}\r\n`).join("") + "\r\n"));
+        s.on("data", d => data += d).on("end", () => resolve(data.slice(9, 12))).on("error", reject);
+    });
+    assert.equal(await status("a=b", `i2pd_console=${value}`), "200");
+    assert.equal(await status(`a=b;\ti2pd_console=${value} ; c=d`), "200");
+    assert.equal(await status(`xi2pd_console=${value}`, `i2pd_console=${value}0`, "i2pd_console="), "401");
+}));
+
 test("redirects stay inside of the console", options, t => run(t, [], async (page, { url }) => {
     const login = next => get(url + "?page=login", { ...html, "Content-Type": "application/x-www-form-urlencoded" },
         { method: "POST", body: new URLSearchParams({ username: "admin", password: PASS, next }) });
@@ -197,7 +212,7 @@ test("graceful shutdown leads to the main page, which says when i2pd has stopped
     await signIn(page);
     page.on("dialog", d => d.accept());
     await page.click("button:text('Start graceful shutdown')");
-    await page.waitForSelector("#st-shutdown:not([hidden])", { timeout: 12000 });
+    await page.waitForSelector("#shutdown-notice:not([hidden])", { timeout: 12000 });
     assert.equal(new URL(page.url()).search, "");
     // without transit tunnels i2pd stops at once
     await ended;
@@ -223,14 +238,24 @@ test("countdown of a longer shutdown, cancelled by somebody else", options, t =>
     assert.ok(await page.isVisible("#shutdown-notice"), await shown());
     left = 0;
     await page.waitForSelector("#shutdown-notice", { state: "hidden" });
+    // a proxy answers when i2pd is gone
+    left = 5;
+    await page.reload();
+    await page.waitForSelector("#shutdown-notice:not([hidden])");
+    await page.route("**/?page=api_stats", route => route.fulfill({ status: 502, body: "Bad Gateway" }));
+    await page.waitForFunction(() => document.getElementById("shutdown-notice").textContent === "i2pd has stopped.");
 }));
 
 test("no file descriptors: the console waits and goes on", options, t => run(t, [], async (page, { url, port, log, child }) => {
-    const num = fs.readdirSync(`/proc/${child.pid}/fd`).length;
-    execFileSync("prlimit", ["--pid", String(child.pid), `--nofile=${num}:65536`]);
+    const soft = /Max open files\s+(\d+)/.exec(fs.readFileSync(`/proc/${child.pid}/limits`, "utf8"))[1];
+    const used = new Set(fs.readdirSync(`/proc/${child.pid}/fd`).map(Number));
+    let free = 0;
+    while (used.has(free)) free++;
+    execFileSync("prlimit", ["--pid", String(child.pid), `--nofile=${free}:`]); // soft limit only
     const answer = get(url, basic());
     await new Promise(r => setTimeout(r, 2500));
-    assert.ok((fs.readFileSync(log, "utf8").match(/handling accept/g) || []).length <= 4);
-    execFileSync("prlimit", ["--pid", String(child.pid), "--nofile=8192:65536"]);
+    const errors = (fs.readFileSync(log, "utf8").match(/handling accept/g) || []).length;
+    assert.ok(errors >= 1 && errors <= 4, `${errors} errors`);
+    execFileSync("prlimit", ["--pid", String(child.pid), `--nofile=${soft}:`]);
     assert.equal((await answer).status, 200);
 }));

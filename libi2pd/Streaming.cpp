@@ -2540,9 +2540,13 @@ namespace stream
 
 	void StreamingDestination::ResetAcceptor ()
 	{
-		if (auto acceptor = GetAcceptor (); acceptor) acceptor (nullptr);
-		std::lock_guard<std::mutex> l(m_AcceptorMutex);
-		m_Acceptor = nullptr;
+		Acceptor acceptor;
+		{
+			// taken off first, so it gets no stream anymore, and the next one can be set meanwhile
+			std::lock_guard<std::mutex> l(m_AcceptorMutex);
+			m_Acceptor.swap (acceptor);
+		}
+		if (acceptor) acceptor (nullptr);
 	}
 
 	StreamingDestination::Acceptor StreamingDestination::GetAcceptor () const
@@ -2583,6 +2587,7 @@ namespace stream
 
 	void StreamingDestination::AcceptOnceAcceptor (std::shared_ptr<Stream> stream, Acceptor acceptor, Acceptor prev)
 	{
+		if (stream) // otherwise the acceptor is reset, including the previous one
 		{
 			std::lock_guard<std::mutex> l(m_AcceptorMutex);
 			m_Acceptor = prev;

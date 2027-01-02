@@ -662,9 +662,12 @@ function bar(id, pct, level) {
 function api(url) {
 	return fetch(url, { credentials: "same-origin", cache: "no-store", headers: { "X-Requested-With": "i2pd-web" } })
 		.then(function (r) {
-			if (r.status === 401)
+			if (r.status === 401) {
 				location.replace(location.pathname + "?page=login&reason=expired&next=" + encodeURIComponent(location.search.slice(1)));
-			return r.ok ? r.json() : null;
+				return null;
+			}
+			if (!r.ok) throw new Error("HTTP " + r.status); // e.g. of a proxy, if i2pd has stopped
+			return r.json();
 		});
 }
 

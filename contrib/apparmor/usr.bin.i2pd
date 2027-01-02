@@ -18,7 +18,7 @@ profile i2pd /{usr/,}bin/i2pd {
   @{system_share_dirs}/i2pd/** r,
 
   # memory usage and number of open files in the web console
-  owner @{PROC}/@{pid}/statm r,
+  owner @{PROC}/@{pid}/status r,
   owner @{PROC}/@{pid}/fd/ r,
 
   # user homedir (if started not by init.d or systemd)

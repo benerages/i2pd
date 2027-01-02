@@ -2677,13 +2677,16 @@ namespace http {
 	static std::vector<std::string> GetSessionHashes (const HTTPReq& req) // of all our cookies
 	{
 		std::vector<std::string> hashes;
-		auto cookies = req.GetHeader ("Cookie");
+		std::string cookies;
+		for (const auto& it: req.headers)
+			if (boost::iequals (it.first, "Cookie")) cookies += it.second + ";";
 		std::string_view rest (cookies);
 		while (!rest.empty ())
 		{
 			auto sep = rest.find (';');
 			auto item = rest.substr (0, sep);
-			while (item.starts_with (' ')) item.remove_prefix (1);
+			while (item.starts_with (' ') || item.starts_with ('\t')) item.remove_prefix (1);
+			while (item.ends_with (' ') || item.ends_with ('\t')) item.remove_suffix (1);
 			if (item.starts_with (WEBCONSOLE_SESSION_COOKIE) && item.substr (WEBCONSOLE_SESSION_COOKIE.size ()).starts_with ('='))
 				hashes.push_back (HashSessionToken (item.substr (WEBCONSOLE_SESSION_COOKIE.size () + 1)));
 			if (sep == std::string_view::npos) break;

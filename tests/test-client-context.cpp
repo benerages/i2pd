@@ -98,16 +98,16 @@ static void StopDuringReload ()
 	CHECK (!context.FindLocalDestination (ident));
 }
 
-static void WriteTunnels (bool withForward)
+static void WriteTunnels (std::string_view forward)
 {
 	std::ofstream f (g_Dir / "tunnels.conf");
-	if (withForward) f << "[fwd]\ntype = udpforward\nhost = 127.0.0.1\nport = 9\nkeys = fwd.dat\n";
+	if (!forward.empty ()) f << "[fwd]\ntype = udpforward\nhost = 127.0.0.1\nkeys = fwd.dat\n" << forward << "\n";
 }
 
 static void UDPForward ()
 {
 	// still receives after reload
-	WriteTunnels (true);
+	WriteTunnels ("port = 9");
 	context.ReloadConfig ();
 	CHECK (context.m_UDPForwardTunnels.size () == 1);
 	auto tunnel = context.m_UDPForwardTunnels.begin ()->second;
@@ -116,6 +116,18 @@ static void UDPForward ()
 	context.ReloadConfig ();
 	CHECK (context.m_UDPForwardTunnels.size () == 1 && context.m_UDPForwardTunnels.begin ()->second == tunnel);
 	CHECK (datagram->m_DefaultReceiver);
+
+	// changes are used
+	for (std::string_view changed: { "port = 10", "port = 10\nsilent = true" })
+	{
+		WriteTunnels (changed);
+		context.ReloadConfig ();
+		CHECK (context.m_UDPForwardTunnels.size () == 1);
+		CHECK (context.m_UDPForwardTunnels.begin ()->second != tunnel);
+		tunnel = context.m_UDPForwardTunnels.begin ()->second;
+		CHECK (tunnel->m_ForwardTo.port () == 10 && tunnel->m_IsSilent == changed.ends_with ("true"));
+		CHECK (datagram->m_DefaultReceiver);
+	}
 
 	// a server which doesn't answer must not take a socket for good
 	boost::asio::io_context service;
@@ -131,12 +143,14 @@ static void UDPForward ()
 		done.get_future ().wait ();
 	};
 	run ([&] { tunnel->HandleDatagram (*from.GetPublic (), 1, 2, data, 4, nullptr); });
+	std::array<uint8_t, 64> buf; boost::asio::ip::udp::endpoint ep;
+	CHECK (server.receive_from (boost::asio::buffer (buf), ep) == 4);
 	std::shared_ptr<I2PUDPForwardTunnel::Connection> conn;
 	CHECK (WaitFor ([&] { run ([&] { if (!tunnel->m_Connections.empty ()) conn = tunnel->m_Connections.front (); }); return (bool)conn; }));
 	run ([&]
 		{
 			CHECK (std::get<0>(*conn).is_open ());
-			std::get<4>(*conn) -= 1000; // a while ago
+			std::get<4>(*conn) = 0; // a while ago
 			tunnel->HandleConnectionsCleanupTimer (boost::system::error_code ());
 			CHECK (tunnel->m_Connections.empty ());
 			CHECK (!std::get<0>(*conn).is_open ());
@@ -145,11 +159,10 @@ static void UDPForward ()
 
 	// removed from the config while it waits for an answer, which arrives afterwards
 	run ([&] { tunnel->HandleDatagram (*from.GetPublic (), 1, 2, data, 4, nullptr); });
-	std::array<uint8_t, 64> buf; boost::asio::ip::udp::endpoint ep;
-	CHECK (server.receive_from (boost::asio::buffer (buf), ep) == 36); // ident and data
+	CHECK (server.receive_from (boost::asio::buffer (buf), ep) == 4);
 	auto dest = tunnel->m_LocalDestination;
 	dest->Acquire (); // to keep it running
-	WriteTunnels (false);
+	WriteTunnels ("");
 	tunnel = nullptr;
 	context.ReloadConfig ();
 	CHECK (context.m_UDPForwardTunnels.empty ());
@@ -157,7 +170,48 @@ static void UDPForward ()
 	server.send_to (boost::asio::buffer (data), ep, 0, ec);
 	std::this_thread::sleep_for (200ms);
 	dest->Release ();
+
+	// destination goes with its tunnel, also if a response is missing. Checked for leaks at the end
+	WriteTunnels ("port = 9");
 	context.ReloadConfig ();
+	tunnel = context.m_UDPForwardTunnels.begin ()->second;
+	tunnel->m_ForwardTo = server.local_endpoint ();
+	auto ident = tunnel->m_LocalDestination->GetIdentHash ();
+	std::promise<void> sent;
+	boost::asio::post (tunnel->m_LocalDestination->GetService (), [&]
+		{
+			tunnel->HandleDatagram (*from.GetPublic (), 1, 2, data, 4, nullptr);
+			sent.set_value ();
+		});
+	sent.get_future ().wait ();
+	CHECK (server.receive_from (boost::asio::buffer (buf), ep) == 36); // ident and data
+	WriteTunnels ("");
+	tunnel = nullptr; dest = nullptr; datagram = nullptr;
+	context.ReloadConfig ();
+	CHECK (!context.FindLocalDestination (ident));
+}
+
+// two threads want a destination with the same keys
+static void SameKeys ()
+{
+	for (int i = 0; i < 50; i++)
+	{
+		boost::asio::io_context service;
+		auto keys = i2p::data::PrivateKeys::CreateRandomKeys ();
+		std::shared_ptr<ClientDestination> dest[2];
+		std::atomic<int> numReady { 0 };
+		auto create = [&](int n)
+		{
+			numReady++;
+			while (numReady < 2) {}
+			dest[n] = context.CreateNewLocalDestination (service, keys, false);
+		};
+		std::thread t (create, 0);
+		create (1); t.join ();
+		CHECK (dest[0] == dest[1]);
+		service.stop (); // it never ran, nobody is to wait for it
+		context.DeleteLocalDestination (dest[0]);
+	}
 }
 
 #ifndef _WIN32
@@ -228,6 +282,18 @@ static void Acceptors ()
 	}
 	acceptor = nullptr;
 	std::this_thread::sleep_for (1500ms);
+	// stopped and deleted while the service thread accepts
+	for (int i = 0; i < 200; i++)
+	{
+		acceptor = std::make_shared<TestAcceptor>(dest);
+		acceptor->Start ();
+		client.close ();
+		client.open (boost::asio::ip::tcp::v4 ());
+		client.connect (acceptor->GetLocalEndpoint ());
+		std::this_thread::sleep_for (std::chrono::microseconds (i));
+		acceptor->Stop ();
+		acceptor = nullptr;
+	}
 	dest->Release ();
 
 #ifndef NO_TORRENTS
@@ -271,6 +337,7 @@ int main (int argc, char * argv[])
 	run ("lookups", Lookups);
 	run ("stop", StopDuringReload);
 	run ("udp", UDPForward);
+	run ("keys", SameKeys);
 #ifndef _WIN32
 	run ("acceptors", Acceptors);
 #endif

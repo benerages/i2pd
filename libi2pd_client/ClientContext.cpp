@@ -396,8 +396,7 @@ namespace client
 	{
 		i2p::data::PrivateKeys keys = i2p::data::PrivateKeys::CreateRandomKeys (sigType, cryptoType, true);
 		auto localDestination = std::make_shared<RunnableClientDestination> (keys, isPublic, params);
-		AddLocalDestination (localDestination);
-		return localDestination;
+		return AddLocalDestination (localDestination);
 	}
 
 	std::shared_ptr<ClientDestination> ClientContext::CreateNewLocalDestination (
@@ -407,27 +406,25 @@ namespace client
 	{
 		i2p::data::PrivateKeys keys = i2p::data::PrivateKeys::CreateRandomKeys (sigType, cryptoType, true);
 		auto localDestination = std::make_shared<ClientDestination> (service, keys, isPublic, params);
-		AddLocalDestination (localDestination);
-		return localDestination;
+		return AddLocalDestination (localDestination);
 	}
 
 	std::shared_ptr<ClientDestination> ClientContext::CreateNewMatchedTunnelDestination(const i2p::data::PrivateKeys &keys,
 		const std::string & name, const i2p::util::Mapping * params)
 	{
 		auto localDestination = std::make_shared<MatchedTunnelDestination>(keys, name, params);
-		AddLocalDestination (localDestination);
-		return localDestination;
+		return AddLocalDestination (localDestination);
 	}
 
-	void ClientContext::AddLocalDestination (std::shared_ptr<ClientDestination> localDestination)
+	std::shared_ptr<ClientDestination> ClientContext::AddLocalDestination (std::shared_ptr<ClientDestination> localDestination)
 	{
-		bool added = false;
 		{
 			std::unique_lock<std::mutex> l(m_DestinationsMutex);
-			added = m_Destinations.emplace (localDestination->GetIdentHash (), localDestination).second;
+			auto [it, added] = m_Destinations.emplace (localDestination->GetIdentHash (), localDestination);
+			if (!added) return it->second; // another thread was faster
 		}
-		if (added)
-			localDestination->Start ();
+		localDestination->Start ();
+		return localDestination;
 	}
 
 	void ClientContext::DeleteLocalDestination (std::shared_ptr<ClientDestination> destination)
@@ -467,8 +464,7 @@ namespace client
 			return dest;
 		}
 		auto localDestination = std::make_shared<RunnableClientDestination> (keys, isPublic, params);
-		AddLocalDestination (localDestination);
-		return localDestination;
+		return AddLocalDestination (localDestination);
 	}
 
 	std::shared_ptr<ClientDestination> ClientContext::CreateNewLocalDestination (boost::asio::io_context& service,
@@ -483,8 +479,7 @@ namespace client
 			return dest;
 		}
 		auto localDestination = std::make_shared<ClientDestination> (service, keys, isPublic, params);
-		AddLocalDestination (localDestination);
-		return localDestination;
+		return AddLocalDestination (localDestination);
 	}
 
 	void ClientContext::CreateNewSharedLocalDestination ()
@@ -1010,10 +1005,20 @@ namespace client
 						bool silent = section.second.get (UDP_FORWARD_TUNNEL_SILENT, false);
 						boost::asio::ip::udp::endpoint endpoint(boost::asio::ip::make_address(host), port);
 						std::lock_guard<std::mutex> lock(m_ForwardsMutex);
-						auto& tunnel = m_UDPForwardTunnels[std::make_pair(localDestination->GetIdentHash(), port)];
+						auto& tunnel = m_UDPForwardTunnels[localDestination->GetIdentHash()];
+						if (tunnel && tunnel->isUpdated)
+						{
+							LogPrint(eLogError, "Clients: UDP forward tunnel ", name, " has the same keys as ", tunnel->GetName (), ". Ignored");
+							continue;
+						}
+						if (tunnel && !tunnel->IsSame (endpoint, silent))
+						{
+							// stop before the new one starts, a destination has one receiver only
+							tunnel->Stop ();
+							tunnel = nullptr;
+						}
 						if (!tunnel)
 						{
-							// created only if new, another one would take the datagrams from the running one
 							tunnel = std::make_shared<I2PUDPForwardTunnel>(name, localDestination, endpoint, silent);
 							tunnel->Start();
 						}

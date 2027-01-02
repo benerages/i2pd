@@ -94,6 +94,16 @@ static int Acceptors (boost::asio::io_context& service, std::shared_ptr<Streamin
 	dest->ResetAcceptor ();
 	service.restart (); service.run_for (std::chrono::milliseconds (10)); // threw bad_function_call
 	CHECK (dest->m_PendingIncomingStreams.size () == 1);
+	// the next acceptor might be set while the old one is told about the end
+	dest->SetAcceptor ([&](std::shared_ptr<Stream> s) { if (!s) dest->SetAcceptor ([](std::shared_ptr<Stream>) {}); });
+	dest->ResetAcceptor ();
+	CHECK (dest->IsAcceptorSet ());
+	// but the one before AcceptOnce doesn't come back
+	dest->AcceptOnce ([](std::shared_ptr<Stream>) {});
+	dest->m_PendingIncomingStreams.clear ();
+	service.restart (); service.run_for (std::chrono::milliseconds (10));
+	dest->ResetAcceptor ();
+	CHECK (!dest->IsAcceptorSet ());
 	dest->Stop ();
 	return 0;
 }

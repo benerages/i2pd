@@ -15,6 +15,7 @@
 #include <memory>
 #include <thread>
 #include <vector>
+#include <atomic>
 #include <list>
 #include <tuple>
 #include <unordered_map>
@@ -293,6 +294,8 @@ namespace client
 			void Stop ();
 
 			std::string_view GetName () const { return m_Name; }
+			bool IsSame (const boost::asio::ip::udp::endpoint& forwardTo, bool silent) const
+				{ return forwardTo == m_ForwardTo && silent == m_IsSilent; }
 
 		private:
 
@@ -310,6 +313,7 @@ namespace client
 			std::shared_ptr<i2p::client::ClientDestination> m_LocalDestination;
 			boost::asio::ip::udp::endpoint m_ForwardTo;
 			bool m_IsSilent;
+			std::atomic<bool> m_IsReleased; // local destination
 			bool m_IsStopped; // used in service thread only
 			std::list<std::shared_ptr<Connection> > m_Connections;
 			std::unique_ptr<boost::asio::steady_timer> m_ConnectionsCleanupTimer;

@@ -145,6 +145,7 @@ namespace client
 
 		private:
 
+			std::mutex m_AcceptorMutex; // used by service thread, stopped by others
 			boost::asio::ip::tcp::acceptor m_Acceptor;
 			i2p::util::RetryTimer m_AcceptRetry;
 	};
