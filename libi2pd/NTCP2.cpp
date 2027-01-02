@@ -2064,6 +2064,7 @@ namespace transport
 			if (error == boost::asio::error::no_descriptors)
 			{
 				i2p::context.SetError (eRouterErrorNoDescriptors);
+				m_IsAcceptorPaused = true;
 				return;
 			}
 		}
@@ -2113,6 +2114,7 @@ namespace transport
 			if (error == boost::asio::error::no_descriptors)
 			{
 				i2p::context.SetErrorV6 (eRouterErrorNoDescriptors);
+				m_IsAcceptorV6Paused = true;
 				return;
 			}
 		}
@@ -2168,16 +2170,20 @@ namespace transport
 
 			// try to restart acceptors if no description
 			// we do it after timer to let timer take descriptor first
-			if (i2p::context.GetError () == eRouterErrorNoDescriptors)
+			if (m_IsAcceptorPaused)
 			{
-				i2p::context.SetError (eRouterErrorNone);
+				m_IsAcceptorPaused = false;
+				if (i2p::context.GetError () == eRouterErrorNoDescriptors)
+					i2p::context.SetError (eRouterErrorNone);
 				auto conn = std::make_shared<NTCP2Session> (*this);
 				m_NTCP2Acceptor->async_accept(conn->GetSocket (), std::bind (&NTCP2Server::HandleAccept, this,
 					conn, std::placeholders::_1));
 			}
-			if (i2p::context.GetErrorV6 () == eRouterErrorNoDescriptors)
+			if (m_IsAcceptorV6Paused)
 			{
-				i2p::context.SetErrorV6 (eRouterErrorNone);
+				m_IsAcceptorV6Paused = false;
+				if (i2p::context.GetErrorV6 () == eRouterErrorNoDescriptors)
+					i2p::context.SetErrorV6 (eRouterErrorNone);
 				auto conn = std::make_shared<NTCP2Session> (*this);
 				m_NTCP2V6Acceptor->async_accept(conn->GetSocket (), std::bind (&NTCP2Server::HandleAcceptV6, this,
 					conn, std::placeholders::_1));

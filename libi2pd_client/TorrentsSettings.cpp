@@ -402,7 +402,8 @@ namespace torrents
 			return fail ("This folder contains files of i2pd. Choose another one.");
 		if (isLoading) return value; // might be not mounted yet
 		std::error_code ec;
-		if (!std::filesystem::is_directory (path, ec)) return fail ("The folder doesn't exist.");
+		if (!std::filesystem::is_directory (path, ec))
+			return fail (ec == std::errc::permission_denied ? std::string ("i2pd can't access this folder.") + APPARMOR_HINT : "The folder doesn't exist.");
 		auto probe = path / ".i2pd-write-test";
 		bool isWritable = false;
 		{
@@ -410,7 +411,7 @@ namespace torrents
 			isWritable = f && f.put ('0') && f.flush ();
 		}
 		std::filesystem::remove (probe, ec);
-		if (!isWritable) return fail ("i2pd can't write to this folder.");
+		if (!isWritable) return fail (std::string ("i2pd can't write to this folder.") + APPARMOR_HINT);
 		return value;
 	}
 

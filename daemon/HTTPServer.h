@@ -57,13 +57,16 @@ namespace http
 			void Terminate     (const boost::system::error_code& ecode);
 
 			bool RunRequest ();
-			bool CheckAuth     (const HTTPReq & req, const std::string& client);
+			bool CheckAuth     (const std::string& provided, const std::string& client); // value of Authorization header
 			std::string GetClientAddress (const HTTPReq & req) const;
 			uint64_t GetAuthLockoutRemaining (const std::string& client) const;
 			void HandleRequest (const HTTPReq & req, std::string_view body = {});
 			void HandlePage    (const HTTPReq & req, HTTPRes & res, std::stringstream& data);
-			void HandleCommand (const HTTPReq & req, std::string_view body, HTTPRes & res, std::stringstream& data);
+			bool HandleCommand (const HTTPReq & req, std::string_view body, HTTPRes & res, std::stringstream& data);
 			void HandleApiStats(HTTPRes & res);
+			void HandleLogin   (const HTTPReq & req, std::string_view body, const std::string& client,
+				const std::map<std::string, std::string>& query, HTTPRes & res);
+			void SendRedirect  (HTTPRes&& res, const std::string& query);
 			void HandleAsset   (const std::string& name, const std::string& version, HTTPRes & res);
 			void SendReply     (HTTPRes&& res, std::string_view content, std::string_view contentType = "text/html; charset=utf-8");
 			uint32_t CreateToken ();
@@ -110,6 +113,7 @@ namespace http
 			boost::asio::executor_work_guard<boost::asio::io_context::executor_type> m_Work;
 			boost::asio::ip::tcp::acceptor m_Acceptor;
 			boost::asio::steady_timer m_MetricsTimer;
+			i2p::util::RetryTimer m_AcceptRetry;
 			std::string m_Hostname;
 	};
 

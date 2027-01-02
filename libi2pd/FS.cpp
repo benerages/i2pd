@@ -232,19 +232,35 @@ namespace fs
 		auto t = std::filesystem::last_write_time (path, ec);
 		if (ec) return 0;
 #if __cpp_lib_chrono >= 201907L // std::chrono::clock_cast
-		const auto sctp = std::chrono::clock_cast<std::chrono::system_clock>(t);
-#else
+		try
+		{
+			const auto sctp = std::chrono::clock_cast<std::chrono::system_clock>(t);
+			return std::chrono::system_clock::to_time_t(sctp);
+		}
+		catch (std::exception& ex)
+		{
+			// older version of Windows might not support clock_cast
+			LogPrint (eLogInfo, "FS: Can't invoke std::chrono::clock_cast. Use fallback");
+		}
+#endif
+		// fallback
 		const auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
 		    t - decltype(t)::clock::now() + std::chrono::system_clock::now());
-#endif
 		return std::chrono::system_clock::to_time_t(sctp);
 	}
 
 	bool Remove(const std::filesystem::path& path)
 	{
-		if (!std::filesystem::exists(path))
+		std::error_code ec;
+		if (!std::filesystem::exists(path, ec))
 			return false;
-		return std::filesystem::remove(path);
+		bool removed = std::filesystem::remove(path, ec);
+		if (ec)
+		{
+			LogPrint (eLogError, "FS: Can't remove ", path, ": ", ec.message ());
+			return false;
+		}
+		return removed;
 	}
 
 	bool Rename (std::string_view from, std::string_view to)
@@ -372,9 +388,12 @@ namespace fs
 	void HashedStorage::Remove(const std::string& ident)
 	{
 		auto p = Path (ident);
-		if (!std::filesystem::exists(p))
+		std::error_code ec;
+		if (!std::filesystem::exists(p, ec))
 			return;
-		std::filesystem::remove(p);
+		std::filesystem::remove(p, ec);
+		if (ec)
+			LogPrint (eLogError, "FS: Can't remove ", p, ": ", ec.message ());
 	}
 
 	std::vector<std::filesystem::path> HashedStorage::Traverse ()
@@ -389,14 +408,24 @@ namespace fs
 
 	void HashedStorage::Iterate(FilenameVisitor v)
 	{
-		std::filesystem::recursive_directory_iterator it (root);
+		std::error_code ec;
+		std::filesystem::recursive_directory_iterator it (root,
+			std::filesystem::directory_options::skip_permission_denied, ec);
 		std::filesystem::recursive_directory_iterator end;
-
-		for ( ; it != end; it++)
+		if (ec)
 		{
-			if (!std::filesystem::is_regular_file (it->status()))
-				continue;
-			v(it->path ());
+			LogPrint (eLogError, "FS: Can't iterate ", root, ": ", ec.message ());
+			return;
+		}
+		for ( ; it != end; it.increment (ec))
+		{
+			if (ec)
+			{
+				LogPrint (eLogError, "FS: Can't iterate ", root, ": ", ec.message ());
+				return;
+			}
+			if (it->is_regular_file (ec))
+				v(it->path ());
 		}
 	}
 } // fs

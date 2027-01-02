@@ -268,18 +268,25 @@ namespace client
 			void Start () override
 			{
 				I2PService::Start ();
-				m_Acceptor.reset (new typename Protocol::acceptor (GetService (), m_LocalEndpoint));
-				// update the local end point in case port has been set zero and got updated now
-				m_LocalEndpoint = m_Acceptor->local_endpoint();
-				m_Acceptor->listen ();
+				{
+					std::lock_guard<std::mutex> l(m_AcceptorMutex);
+					m_Acceptor.reset (new typename Protocol::acceptor (GetService (), m_LocalEndpoint));
+					// update the local end point in case port has been set zero and got updated now
+					m_LocalEndpoint = m_Acceptor->local_endpoint();
+					m_Acceptor->listen ();
+				}
 				Accept ();
 			}
 			void Stop () override
 			{
-				if (m_Acceptor)
 				{
-					m_Acceptor->close();
-					m_Acceptor.reset (nullptr);
+					std::lock_guard<std::mutex> l(m_AcceptorMutex);
+					m_AcceptRetry.Cancel ();
+					if (m_Acceptor)
+					{
+						m_Acceptor->close();
+						m_Acceptor.reset (nullptr);
+					}
 				}
 				ClearHandlers();
 				I2PService::Stop ();
@@ -297,10 +304,14 @@ namespace client
 			void Accept()
 			{
 				auto newSocket = std::make_shared<typename Protocol::socket> (GetService ());
+				std::lock_guard<std::mutex> l(m_AcceptorMutex);
+				if (!m_Acceptor) return; // stopped
+				// the service might go on after we are stopped and deleted by another thread
 				m_Acceptor->async_accept (*newSocket,
-					[newSocket, this](const boost::system::error_code& ecode)
+					[newSocket, this, service = weak_from_this ()](const boost::system::error_code& ecode)
 				    {
-						if (ecode == boost::asio::error::operation_aborted) return;
+						auto s = service.lock ();
+						if (!s || ecode == boost::asio::error::operation_aborted) return;
 						if (!ecode)
 						{
 							LogPrint(eLogDebug, "ServiceAcceptor: ", GetName(), " accepted");
@@ -315,14 +326,25 @@ namespace client
 							Accept();
 						}
 						else
-							LogPrint (eLogError, "ServiceAcceptor: ", GetName(), " closing socket on accept because: ", ecode.message ());
+						{
+							// most likely no file descriptors left
+							LogPrint (eLogError, "ServiceAcceptor: ", GetName(), " accept error: ", ecode.message ());
+							std::lock_guard<std::mutex> l(m_AcceptorMutex);
+							if (m_Acceptor)
+								m_AcceptRetry.Start (GetService (), [this, service]()
+									{
+										if (auto s = service.lock (); s) Accept ();
+									});
+						}
 					});
 			}
 
 		private:
 
 			typename Protocol::endpoint m_LocalEndpoint;
+			std::mutex m_AcceptorMutex; // used by service thread, stopped by others
 			std::unique_ptr<typename Protocol::acceptor> m_Acceptor;
+			i2p::util::RetryTimer m_AcceptRetry;
 	};
 
 	class TCPIPAcceptor: public ServiceAcceptor<boost::asio::ip::tcp>

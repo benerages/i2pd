@@ -1434,9 +1434,18 @@ namespace client
 			if (ep)
 			{
 				// udp forward enabled
-				const char lf = '\n';
-				// send to remote endpoint, { destination, linefeed, payload }
-				m_Owner.SendTo({ {(const uint8_t *)base64.c_str(), base64.size()}, {(const uint8_t *)&lf, 1}, {buf, len} }, *ep);
+				if (m_Version >= SAM_VERSION_32)
+				{
+					// SAM 3.2 carries FROM_PORT and TO_PORT in the forwarded datagram header
+					std::string header = base64 + " FROM_PORT=" + std::to_string (fromPort) + " TO_PORT=" + std::to_string (toPort) + "\n";
+					m_Owner.SendTo({ {(const uint8_t *)header.c_str (), header.size ()}, {buf, len} }, *ep);
+				}
+				else
+				{
+					// send to remote endpoint, { destination, linefeed, payload }
+					const char lf = '\n';
+					m_Owner.SendTo({ {(const uint8_t *)base64.c_str(), base64.size()}, {(const uint8_t *)&lf, 1}, {buf, len} }, *ep);
+				}
 			}
 			else
 			{
@@ -1700,6 +1709,7 @@ namespace client
 
 	void SAMBridge::Stop ()
 	{
+		m_AcceptRetry.Cancel ();
 		try
 		{
 			if (m_Acceptor)
@@ -1759,8 +1769,10 @@ namespace client
 		else if (ecode != boost::asio::error::operation_aborted)
 			LogPrint (eLogError, "SAM: Accept error: ", ecode.message ());
 
-		if (ecode != boost::asio::error::operation_aborted)
+		if (!ecode || ecode == boost::asio::error::not_connected) // client is gone already
 			Accept ();
+		else if (ecode != boost::asio::error::operation_aborted)
+			m_AcceptRetry.Start (GetIOService (), [this]() { Accept (); });
 	}
 
 	// A SAM client may only reuse an existing local destination if it proves possession of

@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2013-2026, The PurpleI2P Project
+* Copyright (c) 2013-2027, The PurpleI2P Project
 *
 * This file is part of Purple i2pd project and licensed under BSD3
 *
@@ -219,6 +219,9 @@ namespace client
 			std::lock_guard<std::mutex> lock(m_ForwardsMutex);
 			m_ServerForwards.clear();
 			m_ClientForwards.clear();
+			for (auto& it: m_UDPForwardTunnels)
+				it.second->Stop ();
+			m_UDPForwardTunnels.clear();
 		}
 
 #ifndef NO_TORRENTS
@@ -249,10 +252,10 @@ namespace client
 		{
 			// stop destinations
 			LogPrint(eLogInfo, "Clients: Stopping Destinations");
-			std::lock_guard<std::mutex> lock(m_DestinationsMutex);
-			for (auto& it: m_Destinations)
+			for (auto& it: GetDestinationsList ()) // without lock, they might look for another one meanwhile
 				it.second->Stop ();
 			LogPrint(eLogInfo, "Clients: Stopping Destinations - Clear");
+			std::lock_guard<std::mutex> lock(m_DestinationsMutex);
 			m_Destinations.clear ();
 		}
 
@@ -302,17 +305,21 @@ namespace client
 		socksProxy = nullptr;
 
 		// delete unused destinations
-		std::unique_lock<std::mutex> l(m_DestinationsMutex);
-		for (auto it = m_Destinations.begin (); it != m_Destinations.end ();)
+		std::vector<std::shared_ptr<ClientDestination> > unused;
 		{
-			auto dest = it->second;
-			if (dest->GetRefCounter () > 0) ++it; // skip
-			else
+			std::lock_guard<std::mutex> l(m_DestinationsMutex);
+			for (auto it = m_Destinations.begin (); it != m_Destinations.end ();)
 			{
-				dest->Stop ();
-				it = m_Destinations.erase (it);
+				if (it->second->GetRefCounter () > 0) ++it; // skip
+				else
+				{
+					unused.push_back (it->second);
+					it = m_Destinations.erase (it);
+				}
 			}
 		}
+		for (auto& it: unused)
+			it->Stop (); // without lock, it waits for handlers which might look for a destination
 	}
 
 	bool ClientContext::LoadPrivateKeys (i2p::data::PrivateKeys& keys, std::string_view filename,
@@ -364,19 +371,19 @@ namespace client
 	{
 		std::vector<std::shared_ptr<DatagramSessionInfo> > infos;
 		std::lock_guard<std::mutex> lock(m_ForwardsMutex);
-		for(const auto & c : m_ClientForwards)
+		for(const auto& [ep, tunnel]: m_ClientForwards)
 		{
-			if (c.second->IsLocalDestination(destination))
+			if (tunnel->IsLocalDestination(destination))
 			{
-				for (auto & i : c.second->GetSessions()) infos.push_back(i);
+				for (auto& i: tunnel->GetSessions()) infos.push_back(i);
 				break;
 			}
 		}
-		for(const auto & s : m_ServerForwards)
+		for(const auto& [destport, tunnel]: m_ServerForwards)
 		{
-			if(std::get<0>(s.first) == destination)
+			if (destport.first == destination)
 			{
-				for( auto & i : s.second->GetSessions()) infos.push_back(i);
+				for( auto& i: tunnel->GetSessions()) infos.push_back(i);
 				break;
 			}
 		}
@@ -389,8 +396,7 @@ namespace client
 	{
 		i2p::data::PrivateKeys keys = i2p::data::PrivateKeys::CreateRandomKeys (sigType, cryptoType, true);
 		auto localDestination = std::make_shared<RunnableClientDestination> (keys, isPublic, params);
-		AddLocalDestination (localDestination);
-		return localDestination;
+		return AddLocalDestination (localDestination);
 	}
 
 	std::shared_ptr<ClientDestination> ClientContext::CreateNewLocalDestination (
@@ -400,27 +406,39 @@ namespace client
 	{
 		i2p::data::PrivateKeys keys = i2p::data::PrivateKeys::CreateRandomKeys (sigType, cryptoType, true);
 		auto localDestination = std::make_shared<ClientDestination> (service, keys, isPublic, params);
-		AddLocalDestination (localDestination);
-		return localDestination;
+		return AddLocalDestination (localDestination);
 	}
 
 	std::shared_ptr<ClientDestination> ClientContext::CreateNewMatchedTunnelDestination(const i2p::data::PrivateKeys &keys,
 		const std::string & name, const i2p::util::Mapping * params)
 	{
 		auto localDestination = std::make_shared<MatchedTunnelDestination>(keys, name, params);
-		AddLocalDestination (localDestination);
+		return AddLocalDestination (localDestination);
+	}
+
+	std::shared_ptr<ClientDestination> ClientContext::AddLocalDestination (std::shared_ptr<ClientDestination> localDestination)
+	{
+		// not m_DestinationsMutex: a destination might look for an address when it starts
+		std::lock_guard<std::mutex> l(m_StartMutex);
+		{
+			std::lock_guard<std::mutex> l1(m_DestinationsMutex);
+			auto [it, added] = m_Destinations.emplace (localDestination->GetIdentHash (), localDestination);
+			if (!added) return it->second; // another thread was faster
+		}
+		localDestination->Start ();
 		return localDestination;
 	}
 
-	void ClientContext::AddLocalDestination (std::shared_ptr<ClientDestination> localDestination)
+	std::shared_ptr<ClientDestination> ClientContext::StartExistingLocalDestination (const i2p::data::PrivateKeys& keys)
 	{
-		bool added = false;
-		{
-			std::unique_lock<std::mutex> l(m_DestinationsMutex);
-			added = m_Destinations.emplace (localDestination->GetIdentHash (), localDestination).second;
-		}
-		if (added)
-			localDestination->Start ();
+		std::lock_guard<std::mutex> l(m_StartMutex);
+		auto dest = FindLocalDestination (keys.GetPublic ()->GetIdentHash ());
+		if (!dest) return nullptr;
+		LogPrint (eLogWarning, "Clients: Local destination ", m_AddressBook.ToAddress(keys.GetPublic ()->GetIdentHash ()), " exists");
+		if (keys.IsOfflineSignature ())
+			dest->UpdateOfflineSignature (keys);
+		dest->Start (); // make sure to start
+		return dest;
 	}
 
 	void ClientContext::DeleteLocalDestination (std::shared_ptr<ClientDestination> destination)
@@ -451,35 +469,17 @@ namespace client
 	std::shared_ptr<ClientDestination> ClientContext::CreateNewLocalDestination (const i2p::data::PrivateKeys& keys, bool isPublic,
 		const i2p::util::Mapping * params)
 	{
-		auto it = m_Destinations.find (keys.GetPublic ()->GetIdentHash ());
-		if (it != m_Destinations.end ())
-		{
-			LogPrint (eLogWarning, "Clients: Local destination ", m_AddressBook.ToAddress(keys.GetPublic ()->GetIdentHash ()), " exists");
-			if (keys.IsOfflineSignature ())
-				it->second->UpdateOfflineSignature (keys);
-			it->second->Start (); // make sure to start
-			return it->second;
-		}
+		if (auto dest = StartExistingLocalDestination (keys); dest) return dest;
 		auto localDestination = std::make_shared<RunnableClientDestination> (keys, isPublic, params);
-		AddLocalDestination (localDestination);
-		return localDestination;
+		return AddLocalDestination (localDestination);
 	}
 
 	std::shared_ptr<ClientDestination> ClientContext::CreateNewLocalDestination (boost::asio::io_context& service,
 		const i2p::data::PrivateKeys& keys, bool isPublic, const i2p::util::Mapping * params)
 	{
-		auto it = m_Destinations.find (keys.GetPublic ()->GetIdentHash ());
-		if (it != m_Destinations.end ())
-		{
-			LogPrint (eLogWarning, "Clients: Local destination ", m_AddressBook.ToAddress(keys.GetPublic ()->GetIdentHash ()), " exists");
-			if (keys.IsOfflineSignature ())
-				it->second->UpdateOfflineSignature (keys);
-			it->second->Start (); // make sure to start
-			return it->second;
-		}
+		if (auto dest = StartExistingLocalDestination (keys); dest) return dest;
 		auto localDestination = std::make_shared<ClientDestination> (service, keys, isPublic, params);
-		AddLocalDestination (localDestination);
-		return localDestination;
+		return AddLocalDestination (localDestination);
 	}
 
 	void ClientContext::CreateNewSharedLocalDestination ()
@@ -495,6 +495,7 @@ namespace client
 
 	std::shared_ptr<ClientDestination> ClientContext::FindLocalDestination (const i2p::data::IdentHash& destination) const
 	{
+		std::lock_guard<std::mutex> l(m_DestinationsMutex);
 		auto it = m_Destinations.find (destination);
 		if (it != m_Destinations.end ())
 			return it->second;
@@ -906,7 +907,8 @@ namespace client
 				else if (type == I2P_TUNNELS_SECTION_TYPE_SERVER
 					|| type == I2P_TUNNELS_SECTION_TYPE_HTTP
 					|| type == I2P_TUNNELS_SECTION_TYPE_IRC
-					|| type == I2P_TUNNELS_SECTION_TYPE_UDPSERVER)
+					|| type == I2P_TUNNELS_SECTION_TYPE_UDPSERVER
+					|| type == I2P_TUNNELS_SECTION_TYPE_UDPFORWARD)
 				{
 					// mandatory params
 					std::string host = section.second.get<std::string> (I2P_SERVER_TUNNEL_HOST);
@@ -984,20 +986,44 @@ namespace client
 							serverTunnel->SetUniqueLocal(isUniqueLocal);
 						}
 						std::lock_guard<std::mutex> lock(m_ForwardsMutex);
-						auto ins = m_ServerForwards.insert(std::make_pair(
-							std::make_pair(localDestination->GetIdentHash(), port),
-							serverTunnel));
-						if (ins.second)
+						auto [it, inserted] = m_ServerForwards.emplace(std::make_pair(localDestination->GetIdentHash(), port), serverTunnel);
+						if (inserted)
 						{
 							serverTunnel->Start();
 							LogPrint(eLogInfo, "Clients: I2P Server Forward created for UDP Endpoint ", host, ":", port, " bound on ", address, " for ",localDestination->GetIdentHash().ToBase32());
 						}
 						else
 						{
-							ins.first->second->isUpdated = true;
+							it->second->isUpdated = true;
 							LogPrint(eLogError, "Clients: I2P Server Forward for destination/port ", m_AddressBook.ToAddress(localDestination->GetIdentHash()), "/", port, " already exists");
 						}
-
+						continue;
+					}
+					if (type == I2P_TUNNELS_SECTION_TYPE_UDPFORWARD)
+					{
+						// udp forward tunnel
+						bool silent = section.second.get (UDP_FORWARD_TUNNEL_SILENT, false);
+						boost::asio::ip::udp::endpoint endpoint(boost::asio::ip::make_address(host), port);
+						std::lock_guard<std::mutex> lock(m_ForwardsMutex);
+						auto& tunnel = m_UDPForwardTunnels[localDestination->GetIdentHash()];
+						if (tunnel && tunnel->isUpdated)
+						{
+							LogPrint(eLogError, "Clients: UDP forward tunnel ", name, " has the same keys as ", tunnel->GetName (), ". Ignored");
+							continue;
+						}
+						if (tunnel && !tunnel->IsSame (endpoint, silent))
+						{
+							// stop before the new one starts, a destination has one receiver only
+							tunnel->Stop ();
+							tunnel = nullptr;
+						}
+						if (!tunnel)
+						{
+							tunnel = std::make_shared<I2PUDPForwardTunnel>(name, localDestination, endpoint, silent);
+							tunnel->Start();
+						}
+						else
+							tunnel->isUpdated = true;
 						continue;
 					}
 
@@ -1364,6 +1390,17 @@ namespace client
 				if(clean && !it->second->isUpdated) {
 					it->second->Stop ();
 					it = m_ServerForwards.erase(it);
+				} else {
+					it->second->isUpdated = false;
+					it++;
+				}
+			}
+
+			for (auto it = m_UDPForwardTunnels.begin (); it != m_UDPForwardTunnels.end ();)
+			{
+				if(clean && !it->second->isUpdated) {
+					it->second->Stop ();
+					it = m_UDPForwardTunnels.erase(it);
 				} else {
 					it->second->isUpdated = false;
 					it++;

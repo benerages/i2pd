@@ -254,6 +254,7 @@ namespace client
 			std::map<uint16_t, std::shared_ptr<I2CPSession> > m_Sessions;
 
 			boost::asio::ip::tcp::acceptor m_Acceptor;
+			i2p::util::RetryTimer m_AcceptRetry;
 
 		public:
 

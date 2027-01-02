@@ -216,6 +216,14 @@ static void DataDirectory ()
 	CHECK (set (dir / "missing") == field);
 	std::ofstream (dir / "file") << "x";
 	CHECK (set (dir / "file") == field);
+#ifdef __linux__
+	{
+		// even root can't write there
+		TorrentsSettings::Errors errors;
+		CHECK (!s.Set ({{ "data-directory", "/proc" }}, errors));
+		CHECK (errors[field].find ("/etc/apparmor.d/local/usr.bin.i2pd") != std::string::npos);
+	}
+#endif
 	fs::create_directories (dir / "torrents" / "web" / "sub");
 	fs::create_directories (dir / "torrents-settings");
 	CHECK (set (dir / "torrents" / "web") == field);

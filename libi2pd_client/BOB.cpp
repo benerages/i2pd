@@ -52,7 +52,11 @@ namespace client
 
 	void BOBI2PInboundTunnel::Stop ()
 	{
-		m_Acceptor.close();
+		{
+			std::lock_guard<std::mutex> l(m_AcceptorMutex);
+			m_AcceptRetry.Cancel ();
+			m_Acceptor.close();
+		}
 		ClearHandlers ();
 	}
 
@@ -60,8 +64,13 @@ namespace client
 	{
 		auto receiver = std::make_shared<AddressReceiver> ();
 		receiver->socket = std::make_shared<boost::asio::ip::tcp::socket> (GetService ());
-		m_Acceptor.async_accept (*receiver->socket, std::bind (&BOBI2PInboundTunnel::HandleAccept, this,
-			std::placeholders::_1, receiver));
+		std::lock_guard<std::mutex> l(m_AcceptorMutex);
+		if (!m_Acceptor.is_open ()) return; // stopped
+		// destination's service might go on after we are stopped and deleted
+		m_Acceptor.async_accept (*receiver->socket, [this, receiver, tunnel = weak_from_this ()](const boost::system::error_code& ecode)
+			{
+				if (auto s = tunnel.lock (); s) HandleAccept (ecode, receiver);
+			});
 	}
 
 	void BOBI2PInboundTunnel::HandleAccept (const boost::system::error_code& ecode, std::shared_ptr<AddressReceiver> receiver)
@@ -70,6 +79,16 @@ namespace client
 		{
 			Accept ();
 			ReceiveAddress (receiver);
+		}
+		else if (ecode != boost::asio::error::operation_aborted)
+		{
+			LogPrint (eLogError, "BOB: Inbound tunnel accept error: ", ecode.message ());
+			std::lock_guard<std::mutex> l(m_AcceptorMutex);
+			if (m_Acceptor.is_open ())
+				m_AcceptRetry.Start (GetService (), [this, tunnel = weak_from_this ()]()
+					{
+						if (auto s = tunnel.lock (); s) Accept ();
+					});
 		}
 	}
 
@@ -1063,6 +1082,7 @@ namespace client
 	{
 		for (auto& it: m_Destinations)
 			it.second->Stop ();
+		m_AcceptRetry.Cancel ();
 		m_Acceptor.cancel ();
 		StopIOService ();
 	}
@@ -1117,8 +1137,10 @@ namespace client
 
 	void BOBCommandChannel::HandleAccept(const boost::system::error_code& ecode, std::shared_ptr<BOBCommandSession> session)
 	{
-		if (ecode != boost::asio::error::operation_aborted)
+		if (!ecode)
 			Accept ();
+		else if (ecode != boost::asio::error::operation_aborted)
+			m_AcceptRetry.Start (GetIOService (), [this]() { Accept (); });
 
 		if (!ecode)
 		{

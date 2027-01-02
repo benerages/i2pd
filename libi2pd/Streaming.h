@@ -71,6 +71,7 @@ namespace stream
 	const int MIN_SEND_ACK_TIMEOUT = 2; // in milliseconds
 	const int SYN_TIMEOUT = 200; // how long we wait for SYN after follow-on, in milliseconds
 	const size_t MAX_PENDING_INCOMING_BACKLOG = 1024;
+	const size_t MAX_NUM_SAVED_PACKETS = 1024; // without SYN, all streams of a destination together
 	const int PENDING_INCOMING_TIMEOUT = 10; // in seconds
 	const int MAX_RECEIVE_TIMEOUT = 90; // in seconds
 	const uint16_t DELAY_CHOKING = 60000; // in milliseconds
@@ -347,7 +348,7 @@ namespace stream
 			size_t GetNumStreams () const { return m_Streams.size (); };
 			void SetAcceptor (const Acceptor& acceptor);
 			void ResetAcceptor ();
-			bool IsAcceptorSet () const { return m_Acceptor != nullptr; };
+			bool IsAcceptorSet () const { return GetAcceptor () != nullptr; };
 			void AcceptOnce (const Acceptor& acceptor);
 			void AcceptOnceAcceptor (std::shared_ptr<Stream> stream, Acceptor acceptor, Acceptor prev);
 			std::shared_ptr<Stream> AcceptStream (int timeout = 0); // sync
@@ -371,6 +372,9 @@ namespace stream
 			std::shared_ptr<Stream> CreateNewIncomingStream (uint32_t receiveStreamID);
 			void HandlePendingIncomingTimer (const boost::system::error_code& ecode);
 
+			Acceptor GetAcceptor () const; // copy, to be called without lock
+			void DeleteSavedPackets ();
+
             void CleanupExpiredNumConnectionsPerSecond (std::list<uint64_t>& numConnectionsList, uint64_t ts);
 
 		private:
@@ -385,11 +389,13 @@ namespace stream
 			std::unordered_map<uint32_t, std::shared_ptr<Stream> > m_Streams; // sendStreamID->stream
 			std::unordered_map<uint32_t, std::shared_ptr<Stream> > m_IncomingStreams; // receiveStreamID->stream
 			std::shared_ptr<Stream> m_LastStream;
+			mutable std::mutex m_AcceptorMutex; // set by other threads
 			Acceptor m_Acceptor;
 			PongHandler m_PongHandler;
 			std::list<std::shared_ptr<Stream> > m_PendingIncomingStreams;
 			boost::asio::steady_timer m_PendingIncomingTimer;
 			std::unordered_map<uint32_t, std::list<Packet *> > m_SavedPackets; // receiveStreamID->packets, arrived before SYN
+			size_t m_NumSavedPackets = 0; // in m_SavedPackets
 
 			uint64_t m_LastCleanupTime; // in seconds
 			std::unordered_map<i2p::data::Tag<32>, std::list<uint64_t> > m_NumIncomingConnectionsPerSecond; // static key -> list of timestamps in seconds

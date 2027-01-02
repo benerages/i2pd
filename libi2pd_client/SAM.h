@@ -105,6 +105,7 @@ namespace client
 	constexpr int MAX_SAM_VERSION_VALUE = 99999; // stop parsing digits above that, any such version is out of range anyway
 	constexpr int MIN_SAM_VERSION = MAKE_SAM_VERSION_NUMBER (3, 0);
 	constexpr int MAX_SAM_VERSION = MAKE_SAM_VERSION_NUMBER (3, 3);
+	constexpr int SAM_VERSION_32 = MAKE_SAM_VERSION_NUMBER (3, 2); // SAM 3.2
 	constexpr int SAM_VERSION_33 = MAKE_SAM_VERSION_NUMBER (3, 3); // SAM 3.3
 
 	enum class SAMSocketType
@@ -322,6 +323,7 @@ namespace client
 
 			bool m_IsSingleThread;
 			std::unique_ptr<Acceptor> m_Acceptor;
+			i2p::util::RetryTimer m_AcceptRetry;
 			boost::asio::ip::udp::endpoint m_DatagramEndpoint, m_SenderEndpoint;
 			std::unique_ptr<boost::asio::ip::udp::socket> m_DatagramSocket;
 			mutable std::mutex m_SessionsMutex;

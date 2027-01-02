@@ -13,4 +13,4 @@
 #I2PD_ARGS="--floodfill"
 
 # Max number of open files (ex. for floodfill)
-#rc_ulimit="-n 4096"
+#rc_ulimit="-n 65536"
